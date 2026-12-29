@@ -1,0 +1,88 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: search-gateway-db-migrate
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: search-gateway-migrate
+    app.kubernetes.io/component: migration
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 3600
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: search-gateway-migrate
+        app.kubernetes.io/component: migration
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: db-migrate
+          # Pin to an immutable version tag or @sha256 digest via overlay Kustomize `images:`.
+          image: registry.example.com/aginix/search-gateway:latest
+          imagePullPolicy: IfNotPresent
+          # IMPORTANT: `search-gateway migrate` acquires a session-level PostgreSQL advisory lock
+          # (`pg_advisory_lock`) and builds DDL/HNSW indexes, so it MUST connect directly to
+          # PostgreSQL with `[database].pgbouncer_compat = false`. When using `addons/pgbouncer`
+          # for runtime traffic, patch this Job to mount a direct-PG `gateway.toml` / `database_url`.
+          args:
+            - "migrate"
+            - "--config"
+            - "/etc/aginix/gateway.toml"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/aginix/gateway.toml
+              subPath: gateway.toml
+              readOnly: true
+            - name: secrets
+              mountPath: /run/secrets
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: search-gateway-config
+            defaultMode: 0444
+        - name: secrets
+          secret:
+            secretName: aginix-secrets
+            defaultMode: 0444
+            items:
+              - key: aginix_search_api_key
+                path: aginix_search_api_key
+              - key: aginix_audit_api_key
+                path: aginix_audit_api_key
+              - key: aginix_control_plane_api_key
+                path: aginix_control_plane_api_key
+              - key: aginix_api_key_hmac.key
+                path: aginix_api_key_hmac.key
+              - key: database_url
+                path: database_url
+              - key: postgres_password
+                path: postgres_password

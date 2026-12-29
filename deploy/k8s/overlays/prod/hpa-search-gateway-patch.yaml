@@ -1,0 +1,9 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: search-gateway
+  namespace: aginix
+spec:
+  # Respect DB budget: 10 replicas * (16 search + 4 audit) = 200 max connections.
+  minReplicas: 3
+  maxReplicas: 10

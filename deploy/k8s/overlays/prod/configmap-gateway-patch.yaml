@@ -1,0 +1,53 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: search-gateway-config
+  namespace: aginix
+data:
+  gateway.toml: |
+    # Production environment configuration for `search-gateway`.
+    #
+    # Connection budget with Prod HPA (maxReplicas = 10):
+    #   10 * (database.pool_max 16 + audit.pool_max 4) = 200 max DB connections.
+    # When routing through `deploy/k8s/addons/pgbouncer/` (transaction pooling),
+    # point `database_url` at `pgbouncer.aginix.svc.cluster.local:6432` and set
+    # `pgbouncer_compat = true`.
+
+    [server]
+    bind_addr = "0.0.0.0:8443"
+    tls_cert_path = "/certs/tls.crt"
+    tls_key_path = "/certs/tls.key"
+    max_concurrency = 256
+    max_body_bytes = 1048576
+    read_timeout_secs = 10
+    write_timeout_secs = 30
+    pre_drain_delay_secs = 5
+    drain_timeout_secs = 20
+    max_connection_age_secs = 60
+
+    [auth]
+    api_key_ref = "file:/run/secrets/aginix_search_api_key"
+
+    [search]
+    backend_name = "pgvector-search"
+    index_version = "pgvector-v1"
+
+    [database]
+    url_ref = "file:/run/secrets/database_url"
+    password_ref = "file:/run/secrets/postgres_password"
+    pool_min = 4
+    pool_max = 16
+    connect_timeout_secs = 5
+    statement_timeout_ms = 5000
+    pgbouncer_compat = false
+
+    [audit]
+    api_key_ref = "file:/run/secrets/aginix_audit_api_key"
+    max_concurrency = 24
+    pool_min = 2
+    pool_max = 4
+    statement_timeout_ms = 2000
+
+    [control_plane]
+    api_key_ref = "file:/run/secrets/aginix_control_plane_api_key"
+    api_key_hmac_key_ref = "file:/run/secrets/aginix_api_key_hmac.key"

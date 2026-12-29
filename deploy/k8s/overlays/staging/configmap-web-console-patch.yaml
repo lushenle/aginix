@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-console-config
+  namespace: aginix
+data:
+  console.toml: |
+    env = "production"
+
+    [server]
+    bind_addr = "0.0.0.0:8090"
+    max_body_bytes = 262144
+    read_timeout_secs = 10
+    write_timeout_secs = 20
+    pre_drain_delay_secs = 5
+    drain_timeout_secs = 20
+    max_connections = 256
+
+    [upstream.aginix]
+    base_url = "http://aginix-server.aginix.svc.cluster.local:8080"
+    allowed_hosts = ["aginix-server.aginix.svc.cluster.local"]
+    forwarded_host = "search-staging.example.com"
+    timeout_secs = 20
+
+    [upstream.search_gateway]
+    base_url = "https://search-gateway.aginix.svc.cluster.local:8443"
+    allowed_hosts = ["search-gateway.aginix.svc.cluster.local"]
+    ca_cert_path = "/etc/web-console/certs/ca.pem"
+    search_api_key_ref = "file:/run/secrets/aginix_search_api_key"
+    audit_api_key_ref = "file:/run/secrets/aginix_audit_api_key"
+    control_plane_api_key_ref = "file:/run/secrets/aginix_control_plane_api_key"
+    timeout_secs = 15
+    max_kb_body_bytes = 4194304
+    max_kb_upload_bytes = 12582912
+
+    [auth]
+    cookie_name = "aginix_console_session"
+    csrf_cookie_name = "aginix_console_csrf"
+    cookie_secure = true
+    cookie_aes_key_ref = "file:/run/secrets/web_console_cookie_aes.key"
+    allowed_origins = ["https://search-staging.example.com"]
+    dev_session_login = false

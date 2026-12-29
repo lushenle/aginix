@@ -1,0 +1,83 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: search-gateway-config
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: search-gateway
+    app.kubernetes.io/component: gateway
+data:
+  gateway.toml: |
+    # Stateless multi-replica Kubernetes configuration for `search-gateway`.
+    #
+    # All secrets use `file:/run/secrets/...` mounted from the `aginix-secrets` Secret.
+    # `auth.api_key_ref` and `audit.api_key_ref` must resolve to distinct credentials.
+
+    [server]
+    bind_addr = "0.0.0.0:8443"
+    tls_cert_path = "/certs/tls.crt"
+    tls_key_path = "/certs/tls.key"
+    max_concurrency = 128
+    max_body_bytes = 1048576
+    read_timeout_secs = 10
+    write_timeout_secs = 30
+    pre_drain_delay_secs = 5
+    drain_timeout_secs = 20
+    max_connection_age_secs = 60
+
+    [auth]
+    api_key_ref = "file:/run/secrets/aginix_search_api_key"
+
+    [search]
+    backend_name = "pgvector-search"
+    index_version = "pgvector-v1"
+
+    [database]
+    url_ref = "file:/run/secrets/database_url"
+    password_ref = "file:/run/secrets/postgres_password"
+    pool_min = 2
+    pool_max = 16
+    connect_timeout_secs = 5
+    statement_timeout_ms = 5000
+    pgbouncer_compat = false
+
+    [audit]
+    api_key_ref = "file:/run/secrets/aginix_audit_api_key"
+    max_concurrency = 16
+    pool_min = 1
+    pool_max = 4
+    statement_timeout_ms = 2000
+
+    # Dynamic control-plane, tenant API keys, model pricing, token usage ledger, and embedding jobs.
+    # `api_key_ref` must be distinct from `[auth].api_key_ref` and `[audit].api_key_ref`.
+    # `api_key_hmac_key_ref` must reference the same 32-byte key mounted on `aginix-server`.
+    [control_plane]
+    api_key_ref = "file:/run/secrets/aginix_control_plane_api_key"
+    api_key_hmac_key_ref = "file:/run/secrets/aginix_api_key_hmac.key"
+    # Optional global allowlist for tenant fallback chat models:
+    # [control_plane.allowed_chat_models]
+    # default = ["gpt-4.1-mini", "gpt-4o-mini"]
+
+    # Optional fixed pgvector dimension for `document_chunks.embedding` (64..=2000, default 1536).
+    # Must match the dimension used when running `deploy/k8s/jobs/db-migrate/job-db-migrate.yaml`.
+    # [vector]
+    # embedding_dims = 1536
+
+    # Optional bounded document upload & parsing limits (`POST /v1/documents/upload`).
+    # [ingest]
+    # max_concurrency = 8
+    # max_file_bytes = 10485760
+    # max_zip_expand_ratio = 20
+    # max_zip_uncompressed_bytes = 52428800
+    # max_pages = 300
+    # max_chunks = 1000
+    # parse_timeout_secs = 15
+    # chunk_max_chars = 1000
+    # chunk_overlap_chars = 150
+
+    # Optional OpenAI-compatible embeddings provider for pgvector hybrid search.
+    # [embedding]
+    # endpoint = "https://api.openai.com/v1/embeddings"
+    # model = "text-embedding-3-small"
+    # api_key_ref = "file:/run/secrets/embedding_api_key"
+    # timeout_secs = 5

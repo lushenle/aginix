@@ -1,0 +1,56 @@
+groups:
+  - name: aginix-slo-alerts
+    rules:
+      - alert: AginixRequiredAuditFailures
+        expr: increase(aginix_audit_failures_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Aginix required audit writes are failing"
+          description: "Check search-gateway audit pool and PostgreSQL health immediately."
+
+      - alert: AginixRevokeOutboxDeadLetters
+        expr: increase(aginix_revoke_outbox_dead_letters_total[15m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GitHub OAuth token revocation records entered the dead-letter queue"
+          description: "Verify outbound HTTPS access to GitHub API and inspect /ops."
+
+      - alert: AginixSearchHighP95Latency
+        expr: histogram_quantile(0.95, sum by (le) (rate(aginix_request_duration_seconds_bucket[5m]))) > 3.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Aginix search P95 latency exceeded 3.5s SLO"
+          description: "Inspect stage breakdown in /ops or Grafana exemplars to isolate slow stages."
+
+      - alert: SearchGatewayEmbeddingFallbacks
+        expr: increase(search_gateway_embedding_fallbacks_total[5m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Search Gateway is falling back from embeddings to full-text search"
+          description: "Verify upstream embedding provider availability and timeout configuration."
+
+      - alert: SearchGatewaySlowQueries
+        expr: increase(search_gateway_pg_slow_queries_total[5m]) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL slow queries elevated on search-gateway"
+          description: "Inspect HNSW/FTS indexes, pgxpool saturation, and trace spans."
+
+      - alert: AginixTelemetryBackpressureDrops
+        expr: increase(aginix_telemetry_dropped_total[5m]) > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Aginix telemetry exporter is dropping spans due to backpressure"
+          description: "Check OTLP collector or PostgreSQL trace_spans ingestion throughput."

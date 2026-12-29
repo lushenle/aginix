@@ -1,0 +1,48 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: aginix-server
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: aginix-server
+    app.kubernetes.io/part-of: aginix
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aginix-server
+  namespaceSelector:
+    matchNames:
+      - aginix
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: search-gateway
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: search-gateway
+    app.kubernetes.io/part-of: aginix
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: search-gateway
+  namespaceSelector:
+    matchNames:
+      - aginix
+  endpoints:
+    - port: https
+      scheme: https
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+      tlsConfig:
+        serverName: search-gateway.aginix.svc.cluster.local
+        ca:
+          secret:
+            name: aginix-internal-ca
+            key: ca.pem

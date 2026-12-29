@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-console
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: web-console
+    app.kubernetes.io/component: console
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: web-console
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http
+      protocol: TCP

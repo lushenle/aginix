@@ -1,0 +1,145 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${AGINIX_REDIS_PASSWORD:-local-dev-redis-password}
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${AGINIX_REDIS_PASSWORD:-local-dev-redis-password}\" redis-cli ping | grep -q PONG"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    environment:
+      AGINIX_REDIS_PASSWORD: ${AGINIX_REDIS_PASSWORD:-local-dev-redis-password}
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-aginix}
+      POSTGRES_USER: ${POSTGRES_USER:-aginix}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-pg-password}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER:-aginix}\" -d \"$${POSTGRES_DB:-aginix}\""]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - ./deploy/docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - postgres-data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  search-gateway:
+    build:
+      context: ./services/search-gateway
+      dockerfile: Dockerfile
+      args:
+        GOPROXY: ${GOPROXY:-}
+        APT_MIRROR: ${APT_MIRROR:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GATEWAY_CONFIG: /etc/search-gateway/gateway.toml
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-aginix}@postgres:5432/${POSTGRES_DB:-aginix}"
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-pg-password}
+      AGINIX_SEARCH_API_KEY: ${AGINIX_SEARCH_API_KEY:-local-dev-search-key}
+      AGINIX_AUDIT_API_KEY: ${AGINIX_AUDIT_API_KEY:-local-dev-audit-key}
+      AGINIX_CONTROL_PLANE_API_KEY: ${AGINIX_CONTROL_PLANE_API_KEY:-local-dev-control-plane-key}
+      AGINIX_API_KEY_HMAC_KEY: ${AGINIX_API_KEY_HMAC_KEY:-7777777777777777777777777777777777777777777777777777777777777777}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+    volumes:
+      - ./deploy/docker/gateway.toml:/etc/search-gateway/gateway.toml:ro
+      - ./deploy/docker/certs:/certs:ro
+    ports:
+      - "${SEARCH_GATEWAY_PORT:-8443}:8443"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--cacert", "/certs/ca.pem", "https://localhost:8443/readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  aginix:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: local-dev
+      args:
+        CARGO_MIRROR: ${CARGO_MIRROR:-}
+        APT_MIRROR: ${APT_MIRROR:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+      search-gateway:
+        condition: service_healthy
+    ports:
+      - "${AGINIX_PORT:-8080}:8080"
+    environment:
+      AGINIX_CONFIG: /etc/aginix/server.toml
+      AGINIX_SEARCH_API_KEY: ${AGINIX_SEARCH_API_KEY:-local-dev-search-key}
+      AGINIX_AUDIT_API_KEY: ${AGINIX_AUDIT_API_KEY:-local-dev-audit-key}
+      AGINIX_CONTROL_PLANE_API_KEY: ${AGINIX_CONTROL_PLANE_API_KEY:-local-dev-control-plane-key}
+      AGINIX_REDIS_PASSWORD: ${AGINIX_REDIS_PASSWORD:-local-dev-redis-password}
+      AGINIX_GITHUB_CLIENT_SECRET: ${AGINIX_GITHUB_CLIENT_SECRET:-local-dev-github-client-secret}
+      AGINIX_OPENAI_API_KEY: ${AGINIX_OPENAI_API_KEY:-}
+      AGINIX_RERANK_API_KEY: ${AGINIX_RERANK_API_KEY:-}
+      AGINIX_OAUTH_STATE_HMAC_KEY: ${AGINIX_OAUTH_STATE_HMAC_KEY:-1111111111111111111111111111111111111111111111111111111111111111}
+      AGINIX_OAUTH_STATE_AES_KEY: ${AGINIX_OAUTH_STATE_AES_KEY:-2222222222222222222222222222222222222222222222222222222222222222}
+      AGINIX_OAUTH_SESSION_HMAC_KEY: ${AGINIX_OAUTH_SESSION_HMAC_KEY:-3333333333333333333333333333333333333333333333333333333333333333}
+      AGINIX_OAUTH_SESSION_AES_KEY: ${AGINIX_OAUTH_SESSION_AES_KEY:-4444444444444444444444444444444444444444444444444444444444444444}
+      AGINIX_AUDIT_REDACTION_HMAC_KEY: ${AGINIX_AUDIT_REDACTION_HMAC_KEY:-6666666666666666666666666666666666666666666666666666666666666666}
+      AGINIX_API_KEY_HMAC_KEY: ${AGINIX_API_KEY_HMAC_KEY:-7777777777777777777777777777777777777777777777777777777777777777}
+    volumes:
+      - ./deploy/docker/server.toml:/etc/aginix/server.toml:ro
+      - ./deploy/docker/certs/ca.pem:/etc/aginix/certs/ca.pem:ro
+      - aginix-data:/var/lib/aginix
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  web-console:
+    profiles: ["console"]
+    build:
+      context: ./services/web-console
+      dockerfile: Dockerfile
+      args:
+        GOPROXY: ${GOPROXY:-}
+        APT_MIRROR: ${APT_MIRROR:-}
+    depends_on:
+      aginix:
+        condition: service_healthy
+      search-gateway:
+        condition: service_healthy
+    ports:
+      - "${WEB_CONSOLE_PORT:-8090}:8090"
+    environment:
+      AGINIX_CONSOLE_COOKIE_AES_KEY: ${AGINIX_CONSOLE_COOKIE_AES_KEY:-5555555555555555555555555555555555555555555555555555555555555555}
+      AGINIX_SEARCH_API_KEY: ${AGINIX_SEARCH_API_KEY:-local-dev-search-key}
+      AGINIX_AUDIT_API_KEY: ${AGINIX_AUDIT_API_KEY:-local-dev-audit-key}
+      AGINIX_CONTROL_PLANE_API_KEY: ${AGINIX_CONTROL_PLANE_API_KEY:-local-dev-control-plane-key}
+    command:
+      - "--config"
+      - "/etc/web-console/console.toml"
+    volumes:
+      - ./deploy/docker/console.toml:/etc/web-console/console.toml:ro
+      - ./deploy/docker/certs/ca.pem:/etc/web-console/certs/ca.pem:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  postgres-data:
+  aginix-data:

@@ -1,0 +1,148 @@
+# Local Docker Compose configuration for `aginix-server`.
+#
+# Direct HTTP mode (`[trusted_proxy]` omitted) so you can call http://127.0.0.1:8080
+# directly during local testing. Search and OpenAI-compatible synthesis still use
+# strict HTTPS with certificate + hostname verification against the local CA bundle.
+
+[server]
+bind_addr = "0.0.0.0:8080"
+max_header_bytes = 16384
+max_body_bytes = 262144
+read_timeout_secs = 10
+write_timeout_secs = 10
+drain_timeout_secs = 15
+force_stop_timeout_secs = 1
+max_connections = 256
+
+[metrics]
+enabled = true
+
+[policy]
+required_permission = "search:read"
+max_iterations = 3
+target_hits = 10
+max_tasks = 16
+max_candidates = 100
+max_cost_units = 10000
+max_input_tokens = 32768
+max_output_tokens = 8192
+max_concurrency = 4
+max_query_bytes = 16384
+max_limit = 100
+max_response_bytes = 1048576
+max_timeout_secs = 30
+require_grounding = true
+
+[search]
+endpoint = "https://search-gateway:8443/v1/query"
+backend_name = "pgvector-search"
+allowed_hosts = ["search-gateway"]
+secret_ref = "env:AGINIX_SEARCH_API_KEY"
+ca_cert_path = "/etc/aginix/certs/ca.pem"
+max_page_items = 50
+max_response_bytes = 1048576
+timeout_secs = 10
+max_attempts = 3
+
+[redis]
+topology = "standalone"
+endpoints = ["redis://redis:6379"]
+tls = false
+database = 0
+password_secret_ref = "env:AGINIX_REDIS_PASSWORD"
+timeout_secs = 2
+
+[redis.quota]
+window_secs = 60
+max_requests = 600
+max_active = 32
+reservation_ttl_secs = 120
+key_prefix = "aginix:local:quota"
+
+[github_oauth]
+client_id = "Iv1.0000000000000000"
+client_secret_ref = "env:AGINIX_GITHUB_CLIENT_SECRET"
+redirect_uri = "https://localhost:8080/auth/github/callback"
+scopes = ["read:user", "read:org"]
+state_ttl_secs = 300
+session_ttl_secs = 3600
+timeout_secs = 5
+state_prefix = "aginix:local:oauth:state"
+session_prefix = "aginix:local:oauth:session"
+state_hmac_key_ref = "env:AGINIX_OAUTH_STATE_HMAC_KEY"
+state_aes_key_ref = "env:AGINIX_OAUTH_STATE_AES_KEY"
+session_hmac_key_ref = "env:AGINIX_OAUTH_SESSION_HMAC_KEY"
+session_aes_key_ref = "env:AGINIX_OAUTH_SESSION_AES_KEY"
+revoke_outbox_path = "/var/lib/aginix/github-revoke-outbox.log"
+policy_version = "policy-v1"
+
+[[github_oauth.organization_mappings]]
+organization = "local-dev-org"
+tenant_id = "tenant-local"
+permissions = ["search:read"]
+data_scopes = ["docs", "wiki"]
+
+# Optional fail-safe HTTPS cross-encoder reranker (`[reranker]`).
+# [reranker]
+# endpoint = "https://rerank.example.internal/v1/rerank"
+# allowed_hosts = ["rerank.example.internal"]
+# api_key_ref = "env:AGINIX_RERANK_API_KEY"
+# model = "bge-reranker-v2-m3"
+# timeout_secs = 3
+# max_attempts = 2
+# max_response_bytes = 262144
+# top_n = 10
+# ca_cert_path = "/etc/aginix/certs/ca.pem"
+
+# Optional standard OIDC SSO providers (`[oidc]` + `[[oidc.providers]]`).
+# [oidc]
+# timeout_secs = 5
+# jwks_cache_ttl_secs = 600
+#
+# [[oidc.providers]]
+# provider_id = "okta"
+# display_name = "Enterprise SSO"
+# issuer = "https://idp.example.com"
+# discovery_url = "https://idp.example.com/.well-known/openid-configuration"
+# allowed_hosts = ["idp.example.com"]
+# client_id = "replace_with_oidc_client_id"
+# client_secret_ref = "env:AGINIX_OIDC_OKTA_CLIENT_SECRET"
+# redirect_uri = "https://localhost:8080/auth/oidc/okta/callback"
+# scopes = ["openid", "profile", "email", "groups"]
+# groups_claim = "groups"
+
+# Optional real OpenAI-compatible answer synthesis provider.
+# Uncomment and set your real HTTPS endpoint, allowed_hosts, model, and AGINIX_OPENAI_API_KEY in deploy/docker/.env.
+# [synthesis.openai]
+# endpoint = "https://api.openai.com/v1/chat/completions"
+# allowed_hosts = ["api.openai.com"]
+# model = "gpt-4.1-mini"
+# allowed_models = ["gpt-4.1-mini", "gpt-4o-mini"]
+# display_name = "Default OpenAI"
+# api_key_ref = "env:AGINIX_OPENAI_API_KEY"
+# timeout_secs = 20
+# max_attempts = 2
+# max_response_bytes = 1048576
+
+# Optional dynamic tenant/policy/API-key control-plane syncer pointing to search-gateway.
+# `api_key_hmac_key_ref` must match `search-gateway` `[control_plane].api_key_hmac_key_ref`.
+# [control_plane]
+# endpoint = "https://search-gateway:8443/internal/v1/control-plane/snapshot"
+# allowed_hosts = ["search-gateway"]
+# api_key_ref = "env:AGINIX_CONTROL_PLANE_API_KEY"
+# api_key_hmac_key_ref = "env:AGINIX_API_KEY_HMAC_KEY"
+# sync_interval_secs = 5
+# timeout_secs = 5
+# ca_cert_path = "/etc/aginix/certs/ca.pem"
+
+[audit.file]
+path = "/var/lib/aginix/audit.log"
+
+# Optional distributed tracing & observability configuration.
+# When [control_plane] or [audit.http] is configured, redacted trace spans are exported
+# asynchronously to search-gateway `/internal/v1/traces/batch` by default.
+# [observability]
+# otlp_endpoint = "http://otel-collector:4318/v1/traces"
+# sample_percent = 100
+# internal_trace_enabled = true
+# slow_request_ms = 1000

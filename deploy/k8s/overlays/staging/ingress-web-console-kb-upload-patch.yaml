@@ -1,0 +1,42 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-console-kb-upload
+  namespace: aginix
+spec:
+  tls:
+    - hosts:
+        - search-staging.example.com
+      secretName: aginix-public-tls
+  rules:
+    - host: search-staging.example.com
+      http:
+        paths:
+          - path: /api/kb/documents
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /api/kb/upload
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /api/v1/kb/upload
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /v1/documents/upload
+            pathType: Exact
+            backend:
+              service:
+                name: aginix-server
+                port:
+                  name: http

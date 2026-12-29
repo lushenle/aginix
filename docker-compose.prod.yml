@@ -1,0 +1,99 @@
+# Production / Demo override for `docker-compose.yml`.
+#
+# Pulls pre-built images from GHCR (never compiles Rust/Go on low-RAM VPS),
+# restricts internal service ports to loopback, and fronts `web-console` with
+# a containerized Caddy reverse proxy (automatic HTTPS, Zstd/Gzip, SSE zero-buffering)
+# on ports 80/443.
+#
+# Usage:
+#   docker compose --env-file deploy/docker/.env \
+#     -f docker-compose.yml -f docker-compose.observability.yml -f docker-compose.prod.yml \
+#     --profile console --profile observability pull
+#   docker compose --env-file deploy/docker/.env \
+#     -f docker-compose.yml -f docker-compose.observability.yml -f docker-compose.prod.yml \
+#     --profile console --profile observability up -d --no-build
+
+services:
+  redis:
+    mem_limit: 128m
+
+  postgres:
+    mem_limit: 512m
+
+  search-gateway:
+    image: ghcr.io/${GHCR_OWNER:-lushenle}/aginix-search-gateway:${IMAGE_TAG:-latest}
+    mem_limit: 256m
+    ports: !override
+      - "127.0.0.1:${SEARCH_GATEWAY_PORT:-8443}:8443"
+
+  aginix:
+    image: ghcr.io/${GHCR_OWNER:-lushenle}/aginix:${IMAGE_TAG:-latest}
+    mem_limit: 256m
+    ports: !override
+      - "127.0.0.1:${AGINIX_PORT:-8080}:8080"
+
+  web-console:
+    image: ghcr.io/${GHCR_OWNER:-lushenle}/aginix-web-console:${IMAGE_TAG:-latest}
+    mem_limit: 256m
+    ports: !override
+      - "127.0.0.1:${WEB_CONSOLE_PORT:-8090}:8090"
+
+  otel-collector:
+    mem_limit: 192m
+    cpus: 0.5
+    ports: !override
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+
+  tempo:
+    mem_limit: 256m
+    cpus: 0.5
+    ports: !override
+      - "127.0.0.1:3200:3200"
+
+  prometheus:
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--enable-feature=exemplar-storage"
+      - "--storage.tsdb.retention.time=3d"
+      - "--storage.tsdb.retention.size=512MB"
+    mem_limit: 256m
+    cpus: 0.5
+    ports: !override
+      - "127.0.0.1:9090:9090"
+
+  grafana:
+    mem_limit: 256m
+    cpus: 0.5
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GF_SECURITY_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD:?GF_SECURITY_ADMIN_PASSWORD must be set in deploy/docker/.env}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: https://aginix.shingaku.org/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+    ports: !override
+      - "127.0.0.1:3000:3000"
+
+  caddy:
+    profiles: ["console"]
+    image: caddy:2.9-alpine
+    mem_limit: 96m
+    depends_on:
+      web-console:
+        condition: service_healthy
+      grafana:
+        condition: service_started
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy-data:
+  caddy-config:

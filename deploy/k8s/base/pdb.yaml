@@ -1,0 +1,41 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aginix-server
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: aginix-server
+    app.kubernetes.io/component: availability
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aginix-server
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: search-gateway
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: search-gateway
+    app.kubernetes.io/component: availability
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: search-gateway
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web-console
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: web-console
+    app.kubernetes.io/component: availability
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: web-console

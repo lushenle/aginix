@@ -1,0 +1,132 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-console
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: web-console
+    app.kubernetes.io/component: console
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: web-console
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: web-console
+        app.kubernetes.io/component: console
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 35
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: web-console
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: web-console
+      containers:
+        - name: web-console
+          image: registry.example.com/aginix/web-console:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config"
+            - "/etc/web-console/console.toml"
+          ports:
+            - name: http
+              containerPort: 8090
+              protocol: TCP
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            successThreshold: 1
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/web-console/console.toml
+              subPath: console.toml
+              readOnly: true
+            - name: secrets
+              mountPath: /run/secrets
+              readOnly: true
+            - name: internal-ca
+              mountPath: /etc/web-console/certs
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: web-console-config
+            defaultMode: 0444
+        - name: secrets
+          secret:
+            secretName: aginix-secrets
+            defaultMode: 0444
+            items:
+              - key: web_console_cookie_aes.key
+                path: web_console_cookie_aes.key
+              - key: aginix_search_api_key
+                path: aginix_search_api_key
+              - key: aginix_audit_api_key
+                path: aginix_audit_api_key
+              - key: aginix_control_plane_api_key
+                path: aginix_control_plane_api_key
+                mode: 0444
+        - name: internal-ca
+          secret:
+            secretName: aginix-internal-ca
+            defaultMode: 0444

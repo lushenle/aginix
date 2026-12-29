@@ -1,0 +1,54 @@
+# Local Docker Compose configuration for `web-console` BFF (`docker compose --profile console up`).
+#
+# Copy to `deploy/docker/console.toml` (gitignored) before starting Docker Compose.
+# When running the BFF directly on your host instead of inside Compose (`go run ./cmd/web-console`),
+# change `base_url` to `http://127.0.0.1:8080` / `https://127.0.0.1:8443` and set
+# `ca_cert_path = "deploy/docker/certs/ca.pem"`.
+
+env = "local"
+
+[server]
+bind_addr = "0.0.0.0:8090"
+max_body_bytes = 262144
+read_timeout_secs = 10
+write_timeout_secs = 15
+pre_drain_delay_secs = 0
+drain_timeout_secs = 15
+max_connections = 256
+
+[upstream.aginix]
+base_url = "http://aginix:8080"
+allowed_hosts = ["aginix", "127.0.0.1", "localhost"]
+# In K8s production with [trusted_proxy], set forwarded_host = "search.example.com".
+forwarded_host = ""
+timeout_secs = 15
+
+# Optional search-gateway HTTPS upstream enabling /kb document management and /audit queries.
+[upstream.search_gateway]
+base_url = "https://search-gateway:8443"
+allowed_hosts = ["search-gateway", "127.0.0.1", "localhost"]
+ca_cert_path = "/etc/web-console/certs/ca.pem"
+search_api_key_ref = "env:AGINIX_SEARCH_API_KEY"
+audit_api_key_ref = "env:AGINIX_AUDIT_API_KEY"
+# Optional: enable Web Console /tenants, /policies, /models control-plane write & backfill APIs.
+# control_plane_api_key_ref = "env:AGINIX_CONTROL_PLANE_API_KEY"
+timeout_secs = 15
+max_kb_body_bytes = 4194304
+# Maximum multipart body size for unstructured KB uploads (`POST /api/v1/kb/upload`, 1..=32 MiB).
+max_kb_upload_bytes = 12582912
+
+[auth]
+cookie_name = "aginix_console_session"
+csrf_cookie_name = "aginix_console_csrf"
+cookie_secure = false
+cookie_aes_key_ref = "env:AGINIX_CONSOLE_COOKIE_AES_KEY"
+allowed_origins = ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8090", "http://127.0.0.1:8090"]
+# Local-only: allows pasting tokens issued by `examples/mint_local_session.rs`.
+# Production configs (`env = "production"`) fail-fast if this is true.
+dev_session_login = true
+
+# Optional OpenTelemetry export and built-in trace_spans batch reporting.
+# [observability]
+# otlp_endpoint = "http://otel-collector:4318/v1/traces"
+# sample_ratio = 1.0
+# internal_trace_enabled = true

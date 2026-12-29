@@ -1,0 +1,111 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fetch --locked
+      - run: echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
+      - run: cargo metadata --locked --offline --format-version 1
+      - run: cargo fmt --all -- --check
+      - run: cargo test --all-targets
+      - run: cargo test --doc
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo build --release
+
+  search-gateway:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/search-gateway
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/search-gateway/go.mod
+          cache-dependency-path: services/search-gateway/go.sum
+      - name: formatting
+        run: test -z "$(gofmt -l .)"
+      - name: static analysis
+        run: go vet ./...
+      - name: race tests
+        run: go test -race ./...
+      - name: build and config check
+        run: |
+          go build -o /tmp/search-gateway ./cmd/search-gateway
+          AGINIX_SEARCH_API_KEY=ci-check DATABASE_URL=postgresql://aginix@postgres:5432/aginix POSTGRES_PASSWORD=ci-check /tmp/search-gateway --config ../../deploy/docker/gateway.example.toml --check-config
+
+  web-console-bff:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/web-console/bff
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/web-console/bff/go.mod
+          cache-dependency-path: services/web-console/bff/go.sum
+      - name: formatting
+        run: test -z "$(gofmt -l .)"
+      - name: static analysis
+        run: go vet ./...
+      - name: race tests
+        run: go test -race ./...
+      - name: build
+        run: go build -o /tmp/web-console ./cmd/web-console
+
+  web-console-spa:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/web-console/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: services/web-console/web/package-lock.json
+      - name: install locked dependencies
+        run: npm ci
+      - name: lint and typecheck
+        run: |
+          npm run lint
+          npm run typecheck
+      - name: unit tests
+        run: npm test
+      - name: production build
+        run: npm run build
+
+  deploy-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: diff and shell syntax
+        run: |
+          git diff --check
+          bash -n deploy/docker/*.sh
+      - name: validate docker compose config
+        run: |
+          docker compose --env-file deploy/docker/env.example config --quiet
+          GF_SECURITY_ADMIN_PASSWORD=ci-check docker compose --env-file deploy/docker/env.example -f docker-compose.yml -f docker-compose.observability.yml -f docker-compose.prod.yml --profile console --profile observability config --quiet
+      - name: render kubernetes kustomize manifests
+        run: |
+          kubectl kustomize deploy/k8s/base > /dev/null
+          kubectl kustomize deploy/k8s/overlays/staging > /dev/null
+          kubectl kustomize deploy/k8s/overlays/prod > /dev/null
+          kubectl kustomize deploy/k8s/jobs/db-migrate > /dev/null
+          kubectl kustomize deploy/k8s/addons/cert-manager > /dev/null
+          kubectl kustomize deploy/k8s/addons/servicemonitor > /dev/null
+          kubectl kustomize deploy/k8s/addons/pgbouncer > /dev/null

@@ -1,0 +1,39 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aginix-search-stream
+  namespace: aginix
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "180"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "180"
+spec:
+  tls:
+    - hosts:
+        - search-staging.example.com
+      secretName: aginix-public-tls
+  rules:
+    - host: search-staging.example.com
+      http:
+        paths:
+          - path: /v1/search/stream
+            pathType: Exact
+            backend:
+              service:
+                name: aginix-server
+                port:
+                  name: http
+          - path: /api/search/stream
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /api/v1/search/stream
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http

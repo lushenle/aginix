@@ -1,0 +1,241 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aginix-server
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: aginix-server
+    app.kubernetes.io/component: ingress
+  annotations:
+    # Terminate external HTTPS at the single trusted edge Ingress and force HTTPS redirects.
+    #
+    # Controller-level forwarding header policy (NOT a per-Ingress annotation):
+    # `use-forwarded-headers` is an `ingress-nginx` Controller ConfigMap key, not an Ingress
+    # annotation. Ensure the Controller ConfigMap sets `use-forwarded-headers: "false"` so the
+    # controller always injects single-hop `X-Forwarded-Proto`/`X-Forwarded-Host` instead of
+    # trusting client headers, and strips any client RFC 7239 `Forwarded` header before
+    # forwarding upstream (or apply the equivalent Envoy Gateway header policy).
+    # See `deploy/k8s/README.md` for the required Controller ConfigMap snippet.
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "256k"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "30"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "15"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - search.example.com
+      secretName: aginix-public-tls
+  rules:
+    - host: search.example.com
+      http:
+        # Expose only public API and OAuth routes. `/metrics`, `/healthz`, and `/readyz`
+        # remain strictly internal to the cluster.
+        paths:
+          - path: /v1/search
+            pathType: Prefix
+            backend:
+              service:
+                name: aginix-server
+                port:
+                  name: http
+          - path: /v1/documents
+            pathType: Prefix
+            backend:
+              service:
+                name: aginix-server
+                port:
+                  name: http
+          - path: /v1/auth/providers
+            pathType: Exact
+            backend:
+              service:
+                name: aginix-server
+                port:
+                  name: http
+          - path: /rpc
+            pathType: Prefix
+            backend:
+              service:
+                name: aginix-server
+                port:
+                  name: http
+          # Programmatic Bearer clients keep direct access to logout; browser start/callback
+          # route through `web-console` BFF below so raw session tokens never reach browser JS.
+          - path: /auth/github/logout
+            pathType: Exact
+            backend:
+              service:
+                name: aginix-server
+                port:
+                  name: http
+          - path: /auth/oidc/logout
+            pathType: Exact
+            backend:
+              service:
+                name: aginix-server
+                port:
+                  name: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aginix-search-stream
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: aginix-server
+    app.kubernetes.io/component: ingress-stream
+  annotations:
+    # Dedicated SSE streaming Ingress: disable proxy buffering and extend read timeout so
+    # `text/event-stream` deltas flush immediately without nginx buffering or premature 504s.
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-body-size: "256k"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "180"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "180"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - search.example.com
+      secretName: aginix-public-tls
+  rules:
+    - host: search.example.com
+      http:
+        paths:
+          - path: /v1/search/stream
+            pathType: Exact
+            backend:
+              service:
+                name: aginix-server
+                port:
+                  name: http
+          - path: /api/search/stream
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /api/v1/search/stream
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-console
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: web-console
+    app.kubernetes.io/component: ingress
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "256k"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "30"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "15"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - search.example.com
+      secretName: aginix-public-tls
+  rules:
+    - host: search.example.com
+      http:
+        paths:
+          - path: /auth/github/start
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /auth/github/callback
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /auth/oidc
+            pathType: Prefix
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-console-kb-upload
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: web-console
+    app.kubernetes.io/component: ingress
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "12m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "30"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - search.example.com
+      secretName: aginix-public-tls
+  rules:
+    - host: search.example.com
+      http:
+        paths:
+          - path: /api/kb/documents
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /api/kb/upload
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /api/v1/kb/upload
+            pathType: Exact
+            backend:
+              service:
+                name: web-console
+                port:
+                  name: http
+          - path: /v1/documents/upload
+            pathType: Exact
+            backend:
+              service:
+                name: aginix-server
+                port:
+                  name: http

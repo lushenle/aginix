@@ -1,0 +1,7 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: search-gateway
+  namespace: aginix
+spec:
+  minAvailable: 2

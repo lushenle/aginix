@@ -1,0 +1,156 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aginix-server
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: aginix-server
+    app.kubernetes.io/component: server
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aginix-server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aginix-server
+        app.kubernetes.io/component: server
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: aginix-server
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: aginix-server
+      containers:
+        - name: aginix-server
+          image: registry.example.com/aginix/aginix-server:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config"
+            - "/etc/aginix/server.toml"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+              scheme: HTTP
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+              scheme: HTTP
+            periodSeconds: 5
+            timeoutSeconds: 3
+            successThreshold: 1
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: HTTP
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/aginix/server.toml
+              subPath: server.toml
+              readOnly: true
+            - name: secrets
+              mountPath: /run/secrets
+              readOnly: true
+            - name: internal-ca
+              mountPath: /etc/aginix/certs
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: aginix-server-config
+            defaultMode: 0444
+        - name: secrets
+          secret:
+            secretName: aginix-secrets
+            defaultMode: 0444
+            items:
+              - key: aginix_search_api_key
+                path: aginix_search_api_key
+              - key: aginix_audit_api_key
+                path: aginix_audit_api_key
+              - key: aginix_control_plane_api_key
+                path: aginix_control_plane_api_key
+              - key: aginix_api_key_hmac.key
+                path: aginix_api_key_hmac.key
+              - key: aginix_redis_password
+                path: aginix_redis_password
+              - key: aginix_github_client_secret
+                path: aginix_github_client_secret
+              - key: oauth_state_hmac.key
+                path: oauth_state_hmac.key
+              - key: oauth_state_aes.key
+                path: oauth_state_aes.key
+              - key: oauth_session_hmac.key
+                path: oauth_session_hmac.key
+              - key: oauth_session_aes.key
+                path: oauth_session_aes.key
+              - key: audit_redaction_hmac.key
+                path: audit_redaction_hmac.key
+              # Optional: uncomment when enabling `[reranker]` or `[[oidc.providers]]` in `configmap-server.yaml`.
+              # - key: aginix_rerank_api_key
+              #   path: aginix_rerank_api_key
+              # - key: oidc_okta_client_secret
+              #   path: oidc_okta_client_secret
+        - name: internal-ca
+          secret:
+            secretName: aginix-internal-ca
+            defaultMode: 0444
+            items:
+              - key: ca.pem
+                path: ca.pem

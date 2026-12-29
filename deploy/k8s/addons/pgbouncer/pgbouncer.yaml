@@ -1,0 +1,217 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pgbouncer-config
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: pgbouncer
+    app.kubernetes.io/part-of: aginix
+data:
+  pgbouncer.ini: |
+    [databases]
+    ; Replace host/port/dbname to match your managed PostgreSQL endpoint.
+    ; Credentials are supplied via the read-only `pgbouncer-auth` Secret (`userlist.txt`).
+    aginix = host=postgres.database.svc.cluster.local port=5432 dbname=aginix
+
+    [pgbouncer]
+    listen_addr = 0.0.0.0
+    listen_port = 6432
+    auth_type = scram-sha-256
+    auth_file = /etc/pgbouncer/auth/userlist.txt
+    pool_mode = transaction
+    max_client_conn = 500
+    default_pool_size = 40
+    reserve_pool_size = 10
+    reserve_pool_timeout = 3
+    server_idle_timeout = 300
+    server_reset_query = DISCARD ALL
+    ignore_startup_parameters = extra_float_digits, statement_timeout
+    server_tls_sslmode = require
+    client_tls_sslmode = require
+    client_tls_cert_file = /certs/tls.crt
+    client_tls_key_file = /certs/tls.key
+    pidfile = /var/run/pgbouncer/pgbouncer.pid
+    unix_socket_dir = /var/run/pgbouncer
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgbouncer
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: pgbouncer
+    app.kubernetes.io/part-of: aginix
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pgbouncer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pgbouncer
+        app.kubernetes.io/part-of: aginix
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: pgbouncer
+      containers:
+        - name: pgbouncer
+          image: registry.example.com/aginix/pgbouncer:1.23
+          imagePullPolicy: IfNotPresent
+          args:
+            - "/etc/pgbouncer/pgbouncer.ini"
+          ports:
+            - name: pgbouncer
+              containerPort: 6432
+              protocol: TCP
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            tcpSocket:
+              port: pgbouncer
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            tcpSocket:
+              port: pgbouncer
+            periodSeconds: 10
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pgbouncer/pgbouncer.ini
+              subPath: pgbouncer.ini
+              readOnly: true
+            - name: auth
+              mountPath: /etc/pgbouncer/auth
+              readOnly: true
+            - name: tls-certs
+              mountPath: /certs
+              readOnly: true
+            - name: run-dir
+              mountPath: /var/run/pgbouncer
+      volumes:
+        - name: config
+          configMap:
+            name: pgbouncer-config
+            defaultMode: 0444
+        - name: auth
+          secret:
+            secretName: pgbouncer-auth
+            defaultMode: 0444
+            items:
+              - key: userlist.txt
+                path: userlist.txt
+        - name: tls-certs
+          secret:
+            secretName: pgbouncer-tls
+            defaultMode: 0444
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: run-dir
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgbouncer
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: pgbouncer
+    app.kubernetes.io/part-of: aginix
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: pgbouncer
+  ports:
+    - name: pgbouncer
+      port: 6432
+      targetPort: pgbouncer
+      protocol: TCP
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pgbouncer
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: pgbouncer
+    app.kubernetes.io/part-of: aginix
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pgbouncer
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pgbouncer
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: pgbouncer
+    app.kubernetes.io/part-of: aginix
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pgbouncer
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Only `search-gateway` Pods in namespace `aginix` may connect to PgBouncer.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: search-gateway
+      ports:
+        - protocol: TCP
+          port: 6432
+  egress:
+    # Cluster DNS resolution.
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Upstream PostgreSQL connections.
+    - ports:
+        - protocol: TCP
+          port: 5432

@@ -1,0 +1,208 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: aginix
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aginix-server
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: aginix-server
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aginix-server
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Public traffic arrives through the trusted Ingress Controller namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Internal Console BFF calls (/v1/search, /v1/auth/me, /v1/admin/*, /auth/github/*, /metrics).
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web-console
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Cluster-internal Prometheus scraping of `/metrics`.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # Cluster DNS resolution.
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Internal HTTPS calls to `search-gateway` (/v1/query and /internal/v1/audit).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: search-gateway
+      ports:
+        - protocol: TCP
+          port: 8443
+    # Redis Sentinel / Standalone / Cluster TLS ports.
+    - ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 26379
+    # Outbound HTTPS (GitHub OAuth APIs and optional OpenAI-compatible synthesis).
+    - ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: search-gateway
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: search-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: search-gateway
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Only `aginix-server` and `web-console` BFF Pods may invoke search/document/audit endpoints.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aginix-server
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web-console
+      ports:
+        - protocol: TCP
+          port: 8443
+    # Cluster-internal Prometheus scraping of `/metrics`.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8443
+  egress:
+    # Cluster DNS resolution.
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # PostgreSQL (5432) and optional PgBouncer (6432).
+    - ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6432
+    # Optional outbound HTTPS for OpenAI-compatible embeddings.
+    - ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: search-gateway-migrate
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: search-gateway-migrate
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: search-gateway-migrate
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    # Cluster DNS resolution and direct PostgreSQL connection (never via PgBouncer).
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-console
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: web-console
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: web-console
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8090
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8090
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aginix-server
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: search-gateway
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090

@@ -1,0 +1,51 @@
+[package]
+name = "aginix"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "A modular, agentic search framework written in Rust"
+license = "MIT"
+readme = "README.md"
+
+[lib]
+name = "aginix"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aginix"
+path = "src/main.rs"
+
+[[bin]]
+name = "aginix-server"
+path = "src/bin/aginix-server.rs"
+
+[dependencies]
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc"] }
+axum = { version = "0.7.9", default-features = false, features = ["http1", "http2", "tokio"] }
+base64 = "0.22.1"
+hmac = "0.12.1"
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "rt-tokio"] }
+prometheus-client = "0.26.0"
+rand = "0.8.5"
+redis = { version = "0.25.4", default-features = false, features = ["cluster-async", "connection-manager", "sentinel", "tokio-comp", "tokio-rustls-comp"] }
+reqwest = { version = "0.11.27", default-features = false, features = ["rustls-tls"] }
+ring = "0.17.14"
+serde = { version = "1.0.215", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.140", default-features = false, features = ["std", "arbitrary_precision"] }
+sha2 = "0.10.8"
+tokio = { version = "1.38.0", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = "0.1.19"
+toml = { version = "0.8.19", default-features = false, features = ["parse"] }
+tracing = { version = "0.1.41", default-features = false, features = ["std"] }
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
+tracing-subscriber = { version = "0.3.19", default-features = false, features = ["env-filter", "fmt", "json", "std"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
