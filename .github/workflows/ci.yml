@@ -96,6 +96,7 @@ jobs:
         run: |
           git diff --check
           bash -n deploy/docker/*.sh
+          PYTHONPATH=deploy/docker python3 -m unittest deploy/docker/smoke_test_unit.py
       - name: validate docker compose config
         run: |
           docker compose --env-file deploy/docker/env.example config --quiet
