@@ -422,4 +422,48 @@ describe("KnowledgeSourcesPanel", () => {
       }),
     );
   });
+
+  it("defaults sitemap max_pages to 50 when editing a source with null max_pages", async () => {
+    const nullMaxPagesSource: IngestSourceRecord = {
+      ...sampleSource,
+      source_id: "src_sitemap",
+      name: "Docs Sitemap",
+      config: { mode: "sitemap", url: "https://docs.example.com/sitemap.xml", max_pages: null },
+    };
+    vi.spyOn(api, "fetchKBSources").mockResolvedValue([nullMaxPagesSource]);
+    vi.spyOn(api, "fetchKBSyncJobs").mockResolvedValue([]);
+    const updateSpy = vi.spyOn(api, "updateKBSource").mockResolvedValue(nullMaxPagesSource);
+
+    render(
+      <I18nProvider>
+        <KnowledgeSourcesPanel
+          spaces={sampleSpaces}
+          scopes={["docs"]}
+          selectedSpaceId="sp_docs"
+          selectedFolderId=""
+          canWrite
+        />
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText("Docs Sitemap")).toBeTruthy();
+    fireEvent.click(screen.getByText(/编辑|Edit/));
+    fireEvent.change(screen.getByPlaceholderText(/官方文档站点|Official Docs/), {
+      target: { value: "Docs Sitemap Renamed" },
+    });
+    fireEvent.click(screen.getByText(/保存修改|Save Changes/));
+
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    expect(updateSpy).toHaveBeenCalledWith(
+      "src_sitemap",
+      expect.objectContaining({
+        name: "Docs Sitemap Renamed",
+        config: {
+          mode: "sitemap",
+          url: "https://docs.example.com/sitemap.xml",
+          max_pages: 50,
+        },
+      }),
+    );
+  });
 });

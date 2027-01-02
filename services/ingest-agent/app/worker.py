@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import socket
 import threading
 import time
@@ -15,6 +17,19 @@ from app.models import IngestSourceRecord, SyncJobRecord, SyncStatus
 from app.safe_http import SafeHTTPClient
 from app.sink import SearchGatewaySink
 from app.store import IngestStore
+
+
+def _source_sync_fingerprint(source: IngestSourceRecord) -> str:
+    """Compute a stable fingerprint of source fields that affect extracted documents or target location."""
+    payload = {
+        "space_id": source.space_id,
+        "target_folder_id": source.target_folder_id or "",
+        "path_prefix": str((source.config or {}).get("path_prefix", "")).strip().strip("/"),
+        "extraction_mode": source.extraction_mode,
+        "llm_endpoint": source.llm_endpoint or "",
+        "llm_model": source.llm_model or "",
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
 class SyncWorker:
@@ -161,6 +176,7 @@ class SyncWorker:
                 source_id=source.source_id,
                 allowed_scopes=[source.data_scope],
             )
+            sync_fp = _source_sync_fingerprint(source)
             existing_by_ext: dict[str, str] = {}
             known_shas: dict[str, str] = {}
             for d in existing_docs:
@@ -169,7 +185,11 @@ class SyncWorker:
                     existing_by_ext[str(ext_id)] = str(d["id"])
                     if str(d.get("space_id") or "") == source.space_id:
                         meta = d.get("metadata") or {}
-                        if isinstance(meta, dict) and meta.get("github_sha"):
+                        if (
+                            isinstance(meta, dict)
+                            and meta.get("github_sha")
+                            and meta.get("sync_config_fingerprint") == sync_fp
+                        ):
                             known_shas[str(ext_id)] = str(meta["github_sha"])
 
             if source.kind == "web_url":
@@ -194,6 +214,7 @@ class SyncWorker:
                     continue
                 try:
                     extracted = extractor.extract(item)
+                    extracted.metadata["sync_config_fingerprint"] = sync_fp
                     if extracted.llm_degraded:
                         llm_degraded += 1
                     target_folder = source.target_folder_id

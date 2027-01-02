@@ -179,8 +179,17 @@ export function KnowledgeSourcesPanel({
     setWebMode(cfg.mode === "sitemap" ? "sitemap" : "single");
     setWebUrl(typeof cfg.url === "string" ? cfg.url : "");
     setWebUrlPrefix(typeof cfg.url_prefix === "string" ? cfg.url_prefix : "");
-    const rawMaxPages = typeof cfg.max_pages === "number" ? cfg.max_pages : Number(cfg.max_pages);
-    setWebMaxPages(Number.isFinite(rawMaxPages) ? Math.min(200, Math.max(1, Math.trunc(rawMaxPages))) : 50);
+    const rawMaxPages =
+      typeof cfg.max_pages === "number"
+        ? cfg.max_pages
+        : typeof cfg.max_pages === "string" && cfg.max_pages.trim() !== ""
+          ? Number(cfg.max_pages)
+          : NaN;
+    setWebMaxPages(
+      Number.isFinite(rawMaxPages) && rawMaxPages > 0
+        ? Math.min(200, Math.max(1, Math.trunc(rawMaxPages)))
+        : 50,
+    );
     const owner = typeof cfg.owner === "string" ? cfg.owner.trim() : "";
     const repo = typeof cfg.repo === "string" ? cfg.repo.trim() : "";
     setGhRepo(owner && repo ? `${owner}/${repo}` : repo);
