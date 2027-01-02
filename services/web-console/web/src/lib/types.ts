@@ -47,12 +47,17 @@ export interface SearchRequestPayload {
   answer_mode?: boolean;
   budget?: SearchBudgetOverride;
   data_scopes?: string[];
+  space_id?: string;
+  folder_path_prefix?: string;
 }
 
 export interface PublicSearchHit {
   id: string;
   title: string;
   content: string;
+  space_id?: string;
+  folder_id?: string;
+  source_url?: string;
   metadata: Record<string, string>;
   score: number;
 }
@@ -158,6 +163,11 @@ export interface DocumentSummary {
   id: string;
   tenant_id: string;
   data_scope: string;
+  space_id?: string;
+  folder_id?: string | null;
+  source_id?: string | null;
+  external_id?: string | null;
+  source_url?: string | null;
   title: string;
   content_preview: string;
   sensitivity: DataSensitivity;
@@ -173,6 +183,11 @@ export interface DocumentDetail {
   id: string;
   tenant_id: string;
   data_scope: string;
+  space_id?: string;
+  folder_id?: string | null;
+  source_id?: string | null;
+  external_id?: string | null;
+  source_url?: string | null;
   title: string;
   content: string;
   sensitivity: DataSensitivity;
@@ -207,11 +222,46 @@ export interface DocumentStats {
 export interface DocumentUpsertInput {
   id: string;
   data_scope: string;
+  space_id?: string;
+  folder_id?: string | null;
+  source_id?: string | null;
+  external_id?: string | null;
+  source_url?: string | null;
   title: string;
   content: string;
   sensitivity?: DataSensitivity;
   metadata?: Record<string, string>;
   index_version?: string;
+}
+
+export interface KnowledgeSpaceRecord {
+  space_id: string;
+  tenant_id: string;
+  data_scope: string;
+  name: string;
+  description: string;
+  is_default: boolean;
+  default_sensitivity: DataSensitivity;
+  default_chunk_max_chars?: number | null;
+  default_chunk_overlap_chars?: number | null;
+  revision: number;
+  document_count: number;
+  folder_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeFolderRecord {
+  folder_id: string;
+  tenant_id: string;
+  space_id: string;
+  parent_id?: string | null;
+  name: string;
+  path: string;
+  depth: number;
+  document_count: number;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface UpsertBatchResult {
@@ -814,4 +864,95 @@ export interface EvalRunRecord {
   status: "completed" | "partial" | "failed";
   created_by_fp?: string;
   created_at?: string;
+}
+
+export type IngestSourceKind = "web_url" | "github";
+export type IngestExtractionMode = "deterministic" | "llm";
+export type IngestDeletePolicy = "keep" | "delete";
+export type IngestSyncStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "partial"
+  | "failed"
+  | "cancelled";
+
+export interface IngestSourceRecord {
+  source_id: string;
+  tenant_id: string;
+  space_id: string;
+  data_scope: string;
+  target_folder_id?: string | null;
+  kind: IngestSourceKind;
+  name: string;
+  config: Record<string, unknown>;
+  secret_configured: boolean;
+  llm_secret_configured: boolean;
+  extraction_mode: IngestExtractionMode;
+  llm_endpoint?: string | null;
+  llm_model?: string | null;
+  sync_interval_secs: number;
+  delete_policy: IngestDeletePolicy;
+  enabled: boolean;
+  next_sync_at?: string | null;
+  last_synced_at?: string | null;
+  last_sync_status?: string | null;
+  last_sync_error?: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IngestSourceCreateInput {
+  space_id: string;
+  data_scope: string;
+  target_folder_id?: string | null;
+  kind: IngestSourceKind;
+  name: string;
+  config: Record<string, unknown>;
+  credentials?: string;
+  extraction_mode: IngestExtractionMode;
+  llm_endpoint?: string | null;
+  llm_model?: string | null;
+  llm_api_key?: string;
+  sync_interval_secs: number;
+  delete_policy: IngestDeletePolicy;
+  enabled?: boolean;
+}
+
+export interface IngestSyncJobRecord {
+  job_id: string;
+  source_id: string;
+  tenant_id: string;
+  trigger: "manual" | "scheduled";
+  status: IngestSyncStatus;
+  added_docs: number;
+  updated_docs: number;
+  skipped_docs: number;
+  deleted_docs: number;
+  failed_docs: number;
+  llm_degraded_docs: number;
+  last_error_code?: string | null;
+  attempt: number;
+  max_attempts: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface IngestProbeResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface BatchUploadItemResult {
+  file: string;
+  status: "uploaded" | "skipped" | "failed";
+  document_id?: string;
+  error?: string;
+}
+
+export interface BatchUploadResponse {
+  results: BatchUploadItemResult[];
+  total: number;
 }

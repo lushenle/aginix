@@ -152,7 +152,7 @@ where
                 method: EndpointMethod::Post,
                 path: "/v1/search".into(),
                 security,
-                body: EndpointBody::Search(search),
+                body: EndpointBody::Search(Box::new(search)),
             })
             .await;
         match response.body {

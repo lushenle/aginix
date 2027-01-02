@@ -25,13 +25,21 @@ import { useI18n, type MessageKey } from "../../i18n";
 import {
   ApiError,
   createEmbeddingJob,
+  createKBFolder,
+  createKBSpace,
   deleteKBDocument,
+  deleteKBFolder,
+  deleteKBSpace,
   fetchEmbeddingJobs,
   fetchKBDocumentChunks,
   fetchKBDocumentDetail,
   fetchKBDocuments,
+  fetchKBFolders,
+  fetchKBSpaces,
   fetchKBStats,
   MAX_LIST_OFFSET,
+  moveKBDocumentLocation,
+  renameKBFolder,
   uploadKBDocument,
   upsertKBDocuments,
 } from "../../lib/api";
@@ -42,8 +50,12 @@ import type {
   DocumentSummary,
   DocumentUpsertInput,
   EmbeddingJobRecord,
+  KnowledgeFolderRecord,
+  KnowledgeSpaceRecord,
 } from "../../lib/types";
 import { useAuth } from "../auth/AuthContext";
+import { KnowledgeSpacesSidebar } from "./KnowledgeSpacesSidebar";
+import { KnowledgeSourcesPanel } from "./KnowledgeSourcesPanel";
 
 const BATCH_CHUNK_SIZE = 100;
 const DEFAULT_KB_PAGE_SIZE = 20;
@@ -125,14 +137,28 @@ export function KnowledgeBasePage() {
 
   // Filters
   const [filterScope, setFilterScope] = useState("");
+  const [spaces, setSpaces] = useState<KnowledgeSpaceRecord[]>([]);
+  const [folders, setFolders] = useState<KnowledgeFolderRecord[]>([]);
+  const [selectedSpaceId, setSelectedSpaceId] = useState("");
+  const [selectedFolderId, setSelectedFolderId] = useState("");
+  const [kbTab, setKbTab] = useState<"documents" | "sources">("documents");
   const [filterSensitivity, setFilterSensitivity] = useState("");
   const [filterKeyword, setFilterKeyword] = useState("");
+
+  // Move document modal state
+  const [movingDoc, setMovingDoc] = useState<DocumentSummary | null>(null);
+  const [moveTargetSpaceId, setMoveTargetSpaceId] = useState("");
+  const [moveTargetFolderId, setMoveTargetFolderId] = useState("");
+  const [moveFolders, setMoveFolders] = useState<KnowledgeFolderRecord[]>([]);
+  const [moving, setMoving] = useState(false);
 
   // Editor modal state
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingExisting, setEditingExisting] = useState(false);
   const [docId, setDocId] = useState("");
   const [docScope, setDocScope] = useState(scopes[0] ?? "docs");
+  const [docSpaceId, setDocSpaceId] = useState<string | undefined>(undefined);
+  const [docFolderId, setDocFolderId] = useState<string | undefined>(undefined);
   const [docSensitivity, setDocSensitivity] = useState<DataSensitivity>("internal");
   const [docTitle, setDocTitle] = useState("");
   const [docContent, setDocContent] = useState("");
@@ -236,6 +262,40 @@ export function KnowledgeBasePage() {
     }
   };
 
+  const loadSpacesAndFolders = useCallback(async () => {
+    try {
+      const list = await fetchKBSpaces(filterScope || undefined);
+      setSpaces(list);
+      if (selectedSpaceId && !list.some((s) => s.space_id === selectedSpaceId)) {
+        setSelectedSpaceId("");
+        setSelectedFolderId("");
+        setFolders([]);
+      } else if (selectedSpaceId) {
+        const flds = await fetchKBFolders(selectedSpaceId);
+        setFolders(flds);
+      } else {
+        setFolders([]);
+      }
+    } catch {
+      setSpaces([]);
+      setFolders([]);
+    }
+  }, [filterScope, selectedSpaceId]);
+
+  useEffect(() => {
+    void loadSpacesAndFolders();
+  }, [loadSpacesAndFolders]);
+
+  useEffect(() => {
+    if (!movingDoc || !moveTargetSpaceId) {
+      setMoveFolders([]);
+      return;
+    }
+    void fetchKBFolders(moveTargetSpaceId)
+      .then(setMoveFolders)
+      .catch(() => setMoveFolders([]));
+  }, [moveTargetSpaceId, movingDoc]);
+
   const loadData = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     const offset = (page - 1) * pageSize;
@@ -246,6 +306,9 @@ export function KnowledgeBasePage() {
         fetchKBStats(),
         fetchKBDocuments({
           dataScope: filterScope || undefined,
+          spaceId: selectedSpaceId || undefined,
+          folderId: selectedFolderId || undefined,
+          includeSubfolders: Boolean(selectedFolderId),
           sensitivity: filterSensitivity || undefined,
           q: filterKeyword.trim() || undefined,
           offset,
@@ -285,7 +348,17 @@ export function KnowledgeBasePage() {
         setLoading(false);
       }
     }
-  }, [filterKeyword, filterScope, filterSensitivity, identity?.tenant_id, page, pageSize, t]);
+  }, [
+    filterKeyword,
+    filterScope,
+    filterSensitivity,
+    identity?.tenant_id,
+    page,
+    pageSize,
+    selectedFolderId,
+    selectedSpaceId,
+    t,
+  ]);
 
   useEffect(() => {
     void loadData();
@@ -295,6 +368,8 @@ export function KnowledgeBasePage() {
     setEditingExisting(false);
     setDocId("");
     setDocScope(scopes[0] ?? "docs");
+    setDocSpaceId(selectedSpaceId || undefined);
+    setDocFolderId(selectedFolderId || undefined);
     setDocSensitivity("internal");
     setDocTitle("");
     setDocContent("");
@@ -329,6 +404,8 @@ export function KnowledgeBasePage() {
       setEditingExisting(true);
       setDocId(detail.id);
       setDocScope(detail.data_scope);
+      setDocSpaceId(detail.space_id || summary.space_id || undefined);
+      setDocFolderId(detail.folder_id ?? summary.folder_id ?? undefined);
       setDocSensitivity(detail.sensitivity);
       setDocTitle(detail.title);
       setDocContent(detail.content);
@@ -361,6 +438,8 @@ export function KnowledgeBasePage() {
         {
           id: docId.trim(),
           data_scope: docScope,
+          space_id: editingExisting ? docSpaceId : selectedSpaceId || undefined,
+          folder_id: editingExisting ? docFolderId : selectedFolderId || undefined,
           sensitivity: docSensitivity,
           title: docTitle.trim(),
           content: docContent,
@@ -531,6 +610,8 @@ export function KnowledgeBasePage() {
       const res = await uploadKBDocument({
         file: uploadFile,
         dataScope: uploadScope || scopes[0] || "docs",
+        spaceId: selectedSpaceId || undefined,
+        folderId: selectedFolderId || undefined,
         sensitivity: uploadSensitivity,
         id: uploadDocId.trim() || undefined,
         title: uploadTitle.trim() || undefined,
@@ -635,6 +716,46 @@ export function KnowledgeBasePage() {
           )}
         </div>
       </div>
+
+      <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100/80 p-1 text-xs font-medium">
+        <button
+          type="button"
+          onClick={() => setKbTab("documents")}
+          className={`rounded-lg px-3 py-1.5 transition-colors ${
+            kbTab === "documents"
+              ? "bg-white text-slate-900 shadow-xs"
+              : "text-slate-600 hover:text-slate-900"
+          }`}
+        >
+          {t("kb.tabDocuments")}
+        </button>
+        <button
+          type="button"
+          onClick={() => setKbTab("sources")}
+          className={`rounded-lg px-3 py-1.5 transition-colors ${
+            kbTab === "sources"
+              ? "bg-white text-slate-900 shadow-xs"
+              : "text-slate-600 hover:text-slate-900"
+          }`}
+        >
+          {t("kb.tabSources")}
+        </button>
+      </div>
+
+      {kbTab === "sources" ? (
+        <KnowledgeSourcesPanel
+          spaces={spaces}
+          scopes={scopes}
+          selectedSpaceId={selectedSpaceId}
+          selectedFolderId={selectedFolderId}
+          canWrite={canWrite}
+          onSynced={() => {
+            void loadData();
+            void loadSpacesAndFolders();
+          }}
+        />
+      ) : (
+        <>
 
       {auditWarning && (
         <div
@@ -795,6 +916,76 @@ export function KnowledgeBasePage() {
       </div>
 
       <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
+        <div className="flex flex-col gap-4 p-4 lg:flex-row lg:items-start">
+          <KnowledgeSpacesSidebar
+            scopes={scopes}
+            spaces={spaces}
+            folders={folders}
+            selectedSpaceId={selectedSpaceId}
+            selectedFolderId={selectedFolderId}
+            canWrite={canWrite}
+            onSelectSpace={(sid) => {
+              setSelectedSpaceId(sid);
+              setPage(1);
+            }}
+            onSelectFolder={(fid) => {
+              setSelectedFolderId(fid);
+              setPage(1);
+            }}
+            onCreateSpace={async (payload) => {
+              try {
+                await createKBSpace(payload);
+                await loadSpacesAndFolders();
+              } catch (err) {
+                const code = err instanceof ApiError ? err.code : "network_error";
+                setErrorBanner(t("kb.errorGeneric", { code }));
+              }
+            }}
+            onDeleteSpace={async (spaceId) => {
+              try {
+                await deleteKBSpace(spaceId);
+                if (selectedSpaceId === spaceId) {
+                  setSelectedSpaceId("");
+                  setSelectedFolderId("");
+                }
+                await loadSpacesAndFolders();
+              } catch (err) {
+                const code = err instanceof ApiError ? err.code : "network_error";
+                setErrorBanner(t("kb.errorGeneric", { code }));
+              }
+            }}
+            onCreateFolder={async (spaceId, name, parentId) => {
+              try {
+                await createKBFolder(spaceId, { name, parent_id: parentId });
+                await loadSpacesAndFolders();
+              } catch (err) {
+                const code = err instanceof ApiError ? err.code : "network_error";
+                setErrorBanner(t("kb.errorGeneric", { code }));
+              }
+            }}
+            onRenameFolder={async (spaceId, folderId, newName) => {
+              try {
+                await renameKBFolder(spaceId, folderId, newName);
+                await loadSpacesAndFolders();
+              } catch (err) {
+                const code = err instanceof ApiError ? err.code : "network_error";
+                setErrorBanner(t("kb.errorGeneric", { code }));
+              }
+            }}
+            onDeleteFolder={async (spaceId, folderId) => {
+              try {
+                await deleteKBFolder(spaceId, folderId);
+                if (selectedFolderId === folderId) {
+                  setSelectedFolderId("");
+                }
+                await loadSpacesAndFolders();
+              } catch (err) {
+                const code = err instanceof ApiError ? err.code : "network_error";
+                setErrorBanner(t("kb.errorGeneric", { code }));
+              }
+            }}
+          />
+          <div className="min-w-0 flex-1">
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
           <thead className="bg-slate-50 text-xs font-semibold text-slate-600">
@@ -858,6 +1049,19 @@ export function KnowledgeBasePage() {
                       >
                         <span>{t("kb.tabChunks")}</span>
                       </button>
+                      {canWrite && spaces.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMovingDoc(doc);
+                            setMoveTargetSpaceId(doc.space_id || spaces[0]?.space_id || "");
+                            setMoveTargetFolderId(doc.folder_id || "");
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          <span>{t("kb.moveDocument")}</span>
+                        </button>
+                      )}
                       {canWrite && (
                         <button
                           type="button"
@@ -899,7 +1103,97 @@ export function KnowledgeBasePage() {
             setPage(1);
           }}
         />
+          </div>
+        </div>
       </div>
+
+      {movingDoc && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !moving) {
+              setMovingDoc(null);
+            }
+          }}
+          className="fixed inset-0 z-30 flex items-center justify-center bg-slate-900/40 p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-lg">
+            <h3 className="text-base font-semibold text-slate-900">{t("kb.moveTitle")}</h3>
+            <div className="mt-4 space-y-3">
+              <label className="block text-xs font-medium text-slate-700">
+                {t("kb.moveTargetSpace")}
+                <select
+                  aria-label={t("kb.moveTargetSpace")}
+                  value={moveTargetSpaceId}
+                  onChange={(e) => {
+                    setMoveTargetSpaceId(e.target.value);
+                    setMoveTargetFolderId("");
+                  }}
+                  className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900"
+                >
+                  {spaces.map((sp) => (
+                    <option key={sp.space_id} value={sp.space_id}>
+                      {sp.name} ({sp.data_scope})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-xs font-medium text-slate-700">
+                {t("kb.moveTargetFolder")}
+                <select
+                  aria-label={t("kb.moveTargetFolder")}
+                  value={moveTargetFolderId}
+                  onChange={(e) => setMoveTargetFolderId(e.target.value)}
+                  className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900"
+                >
+                  <option value="">{t("kb.rootFolder")}</option>
+                  {moveFolders.map((fld) => (
+                    <option key={fld.folder_id} value={fld.folder_id}>
+                      {fld.path}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={moving}
+                onClick={() => setMovingDoc(null)}
+                className="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {t("kb.cancel")}
+              </button>
+              <button
+                type="button"
+                disabled={moving || !moveTargetSpaceId}
+                onClick={async () => {
+                  setMoving(true);
+                  try {
+                    await moveKBDocumentLocation(movingDoc.id, {
+                      space_id: moveTargetSpaceId,
+                      folder_id: moveTargetFolderId || null,
+                    });
+                    setMovingDoc(null);
+                    await Promise.all([loadData(), loadSpacesAndFolders()]);
+                  } catch (err) {
+                    const code = err instanceof ApiError ? err.code : "network_error";
+                    setErrorBanner(t("kb.errorGeneric", { code }));
+                  } finally {
+                    setMoving(false);
+                  }
+                }}
+                className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-60"
+              >
+                {t("kb.moveConfirm")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      </>
+      )}
 
       {pendingDeleteId && (
         <div

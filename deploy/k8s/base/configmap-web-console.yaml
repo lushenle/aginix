@@ -45,6 +45,13 @@ data:
     # allowed_hosts = ["prometheus-operated.monitoring.svc.cluster.local"]
     # timeout_secs = 5
 
+    # Optional standalone ingest-agent upstream for multi-source sync & ZIP batch upload.
+    # [upstream.ingest_agent]
+    # base_url = "http://ingest-agent.aginix.svc.cluster.local:8090"
+    # allowed_hosts = ["ingest-agent.aginix.svc.cluster.local"]
+    # api_key_ref = "file:/run/secrets/ingest_agent_api_key"
+    # timeout_secs = 60
+
     [auth]
     cookie_name = "aginix_console_session"
     csrf_cookie_name = "aginix_console_csrf"

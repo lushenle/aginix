@@ -133,7 +133,7 @@ pub enum EndpointBody {
     /// No body, used by health and readiness probes.
     Empty,
     /// Parsed bounded search body.
-    Search(DeliverySearchRequest),
+    Search(Box<DeliverySearchRequest>),
 }
 
 /// Safe response body produced by the endpoint contract.
@@ -257,7 +257,7 @@ where
                 if let Err(error) = self.check_transport_security(&request.security) {
                     return Self::error_response(error);
                 }
-                match self.service.handle(search_request).await {
+                match self.service.handle(*search_request).await {
                     Ok(response) => EndpointResponse {
                         status: response.http_status(),
                         body: EndpointResponseBody::Search(response),
@@ -518,7 +518,7 @@ mod tests {
                 method: EndpointMethod::Post,
                 path: "/v1/search".into(),
                 security,
-                body: EndpointBody::Search(crate::DeliverySearchRequest {
+                body: EndpointBody::Search(Box::new(crate::DeliverySearchRequest {
                     request_id: "request-endpoint".into(),
                     trace_id: "trace-endpoint".into(),
                     credential: "opaque-credential".into(),
@@ -526,12 +526,14 @@ mod tests {
                     limit: 1,
                     answer_mode: None,
                     data_scopes: None,
+                    space_id: None,
+                    folder_path_prefix: None,
                     budget: Budget::default(),
                     deadline: Instant::now() + Duration::from_secs(5),
                     body_bytes: 64,
                     quota_cost: 1,
                     cancellation: crate::CancellationToken::new(),
-                }),
+                })),
             })
             .await;
         assert_eq!(search.status, 200);
@@ -577,7 +579,7 @@ mod tests {
     #[tokio::test]
     async fn endpoint_rejects_insecure_search_when_policy_configured_and_allows_direct_when_omitted(
     ) {
-        let search_body = EndpointBody::Search(crate::DeliverySearchRequest {
+        let search_body = EndpointBody::Search(Box::new(crate::DeliverySearchRequest {
             request_id: "request-sec".into(),
             trace_id: "trace-sec".into(),
             credential: "opaque-credential".into(),
@@ -585,12 +587,14 @@ mod tests {
             limit: 1,
             answer_mode: None,
             data_scopes: None,
+            space_id: None,
+            folder_path_prefix: None,
             budget: Budget::default(),
             deadline: Instant::now() + Duration::from_secs(5),
             body_bytes: 64,
             quota_cost: 1,
             cancellation: crate::CancellationToken::new(),
-        });
+        }));
         let direct_http = TransportSecurityContext {
             scheme: "http".into(),
             authority: "127.0.0.1:8080".into(),
@@ -615,7 +619,7 @@ mod tests {
                 method: EndpointMethod::Post,
                 path: "/v1/search".into(),
                 security: direct_http,
-                body: EndpointBody::Search(crate::DeliverySearchRequest {
+                body: EndpointBody::Search(Box::new(crate::DeliverySearchRequest {
                     request_id: "request-direct".into(),
                     trace_id: "trace-direct".into(),
                     credential: "opaque-credential".into(),
@@ -623,12 +627,14 @@ mod tests {
                     limit: 1,
                     answer_mode: None,
                     data_scopes: None,
+                    space_id: None,
+                    folder_path_prefix: None,
                     budget: Budget::default(),
                     deadline: Instant::now() + Duration::from_secs(5),
                     body_bytes: 64,
                     quota_cost: 1,
                     cancellation: crate::CancellationToken::new(),
-                }),
+                })),
             })
             .await;
         assert_eq!(direct_resp.status, 200);

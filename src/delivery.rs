@@ -358,6 +358,10 @@ pub struct DeliverySearchRequest {
     pub answer_mode: Option<bool>,
     /// Optional per-request data scope subset filter (must be a subset of authenticated scopes).
     pub data_scopes: Option<Box<[String]>>,
+    /// Optional knowledge space filter narrowed within authorized scopes.
+    pub space_id: Option<String>,
+    /// Optional folder path prefix filter narrowed within authorized scopes.
+    pub folder_path_prefix: Option<String>,
     /// Request-local budget override.
     pub budget: Budget,
     /// Absolute deadline issued by the Delivery adapter.
@@ -379,6 +383,8 @@ impl PartialEq for DeliverySearchRequest {
             && self.limit == other.limit
             && self.answer_mode == other.answer_mode
             && self.data_scopes == other.data_scopes
+            && self.space_id == other.space_id
+            && self.folder_path_prefix == other.folder_path_prefix
             && self.budget == other.budget
             && self.deadline == other.deadline
             && self.body_bytes == other.body_bytes
@@ -399,6 +405,11 @@ impl fmt::Debug for DeliverySearchRequest {
             .field("limit", &self.limit)
             .field("answer_mode", &self.answer_mode)
             .field("data_scopes", &self.data_scopes)
+            .field("space_id_present", &self.space_id.is_some())
+            .field(
+                "folder_path_prefix_present",
+                &self.folder_path_prefix.is_some(),
+            )
             .field("budget", &self.budget)
             .field("deadline", &self.deadline)
             .field("body_bytes", &self.body_bytes)
@@ -923,6 +934,12 @@ where
         if let Some(answer_mode) = effective_answer_mode {
             request = request.with_answer_mode(answer_mode);
         }
+        if let Some(space_id) = input.space_id {
+            request = request.with_space_id(space_id);
+        }
+        if let Some(folder_path_prefix) = input.folder_path_prefix {
+            request = request.with_folder_path_prefix(folder_path_prefix);
+        }
         self.policy
             .admission
             .validate(&request, input.body_bytes, input.quota_cost)?;
@@ -1141,6 +1158,12 @@ where
             .with_verified_context(verified);
         if let Some(answer_mode) = effective_answer_mode {
             request = request.with_answer_mode(answer_mode);
+        }
+        if let Some(space_id) = input.space_id {
+            request = request.with_space_id(space_id);
+        }
+        if let Some(folder_path_prefix) = input.folder_path_prefix {
+            request = request.with_folder_path_prefix(folder_path_prefix);
         }
         self.policy
             .admission
@@ -2039,6 +2062,24 @@ fn estimated_hits_bytes(request_id: &str, trace_id: &str, hits: &[SearchHit]) ->
             .saturating_add(encoded_string_bytes(&hit.document.id))
             .saturating_add(encoded_string_bytes(&hit.document.title))
             .saturating_add(encoded_string_bytes(&hit.document.content))
+            .saturating_add(
+                hit.document
+                    .space_id
+                    .as_deref()
+                    .map_or(0, encoded_string_bytes),
+            )
+            .saturating_add(
+                hit.document
+                    .folder_id
+                    .as_deref()
+                    .map_or(0, encoded_string_bytes),
+            )
+            .saturating_add(
+                hit.document
+                    .source_url
+                    .as_deref()
+                    .map_or(0, encoded_string_bytes),
+            )
             .saturating_add(encoded_string_bytes(&hit.matched_query))
             .saturating_add(encoded_string_bytes(&hit.provenance.backend))
             .saturating_add(
@@ -2965,6 +3006,24 @@ fn estimated_response_bytes(response: &PublicSearchResponse) -> usize {
             .saturating_add(encoded_string_bytes(&hit.document.id))
             .saturating_add(encoded_string_bytes(&hit.document.title))
             .saturating_add(encoded_string_bytes(&hit.document.content))
+            .saturating_add(
+                hit.document
+                    .space_id
+                    .as_deref()
+                    .map_or(0, encoded_string_bytes),
+            )
+            .saturating_add(
+                hit.document
+                    .folder_id
+                    .as_deref()
+                    .map_or(0, encoded_string_bytes),
+            )
+            .saturating_add(
+                hit.document
+                    .source_url
+                    .as_deref()
+                    .map_or(0, encoded_string_bytes),
+            )
             .saturating_add(encoded_string_bytes(&hit.matched_query))
             .saturating_add(encoded_string_bytes(&hit.provenance.backend))
             .saturating_add(
@@ -3682,6 +3741,8 @@ mod tests {
                 limit: 10,
                 answer_mode: None,
                 data_scopes: None,
+                space_id: None,
+                folder_path_prefix: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(5),
                 body_bytes: 64,
@@ -3722,6 +3783,8 @@ mod tests {
                 limit: 1,
                 answer_mode: None,
                 data_scopes: None,
+                space_id: None,
+                folder_path_prefix: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(5),
                 body_bytes: 64,
@@ -3814,6 +3877,8 @@ mod tests {
                 limit: 10,
                 answer_mode: None,
                 data_scopes: None,
+                space_id: None,
+                folder_path_prefix: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(5),
                 body_bytes: 64,
@@ -4032,6 +4097,8 @@ mod tests {
                 limit: 1,
                 answer_mode: None,
                 data_scopes: None,
+                space_id: None,
+                folder_path_prefix: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(5),
                 body_bytes: 32,
@@ -4049,6 +4116,8 @@ mod tests {
                     limit: 1,
                     answer_mode: None,
                     data_scopes: None,
+                    space_id: None,
+                    folder_path_prefix: None,
                     budget: Budget::default(),
                     deadline: Instant::now() + Duration::from_secs(5),
                     body_bytes: 32,
@@ -4507,6 +4576,8 @@ mod tests {
                 limit: 1,
                 answer_mode: Some(true),
                 data_scopes: None,
+                space_id: None,
+                folder_path_prefix: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(10),
                 body_bytes: 32,
@@ -4536,6 +4607,8 @@ mod tests {
                 limit: 1,
                 answer_mode: Some(true),
                 data_scopes: None,
+                space_id: None,
+                folder_path_prefix: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(10),
                 body_bytes: 32,
@@ -4857,6 +4930,8 @@ mod tests {
                 limit: 1,
                 answer_mode: Some(true),
                 data_scopes: None,
+                space_id: None,
+                folder_path_prefix: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(10),
                 body_bytes: 32,
@@ -5171,6 +5246,8 @@ mod tests {
                 limit: 1,
                 answer_mode: Some(true),
                 data_scopes: None,
+                space_id: None,
+                folder_path_prefix: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(10),
                 body_bytes: 32,
@@ -5410,6 +5487,8 @@ mod tests {
             budget: Budget::default(),
             answer_mode: Some(true),
             data_scopes: None,
+            space_id: None,
+            folder_path_prefix: None,
             body_bytes: 64,
             quota_cost: 1,
             deadline: Instant::now() + Duration::from_secs(5),
@@ -5772,6 +5851,8 @@ mod tests {
             budget: Budget::default(),
             answer_mode,
             data_scopes: None,
+            space_id: None,
+            folder_path_prefix: None,
             body_bytes: 64,
             quota_cost: 1,
             deadline: Instant::now() + Duration::from_secs(5),

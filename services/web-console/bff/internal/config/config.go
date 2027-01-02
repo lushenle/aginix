@@ -76,6 +76,20 @@ type UpstreamConfig struct {
 	Aginix        AginixUpstreamConfig
 	SearchGateway *SearchGatewayUpstreamConfig
 	Prometheus    *PrometheusUpstreamConfig
+	IngestAgent   *IngestAgentUpstreamConfig
+}
+
+// IngestAgentUpstreamConfig configures optional internal calls to the standalone Python ingest-agent service.
+type IngestAgentUpstreamConfig struct {
+	BaseURL      string
+	AllowedHosts []string
+	APIKey       string
+	Timeout      time.Duration
+}
+
+// Enabled reports whether an ingest-agent upstream is configured.
+func (i *IngestAgentUpstreamConfig) Enabled() bool {
+	return i != nil && i.BaseURL != "" && i.APIKey != ""
 }
 
 // PrometheusUpstreamConfig configures optional cluster Prometheus HTTP Query API access
@@ -158,6 +172,14 @@ type rawUpstreamConfig struct {
 	Aginix        rawAginixUpstream         `toml:"aginix"`
 	SearchGateway *rawSearchGatewayUpstream `toml:"search_gateway"`
 	Prometheus    *rawPrometheusUpstream    `toml:"prometheus"`
+	IngestAgent   *rawIngestAgentUpstream   `toml:"ingest_agent"`
+}
+
+type rawIngestAgentUpstream struct {
+	BaseURL      string   `toml:"base_url"`
+	AllowedHosts []string `toml:"allowed_hosts"`
+	APIKeyRef    string   `toml:"api_key_ref"`
+	TimeoutSecs  int      `toml:"timeout_secs"`
 }
 
 type rawPrometheusUpstream struct {
@@ -321,6 +343,28 @@ func LoadFromTOML(rawBytes []byte) (Config, error) {
 			Timeout:      time.Duration(prTimeout) * time.Second,
 		}
 	}
+	var ingestCfg *IngestAgentUpstreamConfig
+	if raw.Upstream.IngestAgent != nil {
+		iaRaw := raw.Upstream.IngestAgent
+		iaTimeout := iaRaw.TimeoutSecs
+		if iaTimeout <= 0 {
+			iaTimeout = 60
+		}
+		var iaKey string
+		if strings.TrimSpace(iaRaw.APIKeyRef) != "" {
+			resolved, err := ResolveSecretRef(iaRaw.APIKeyRef)
+			if err != nil {
+				return Config{}, fmt.Errorf("upstream.ingest_agent.api_key_ref: %w", err)
+			}
+			iaKey = resolved
+		}
+		ingestCfg = &IngestAgentUpstreamConfig{
+			BaseURL:      strings.TrimRight(strings.TrimSpace(iaRaw.BaseURL), "/"),
+			AllowedHosts: cleanStrings(iaRaw.AllowedHosts),
+			APIKey:       iaKey,
+			Timeout:      time.Duration(iaTimeout) * time.Second,
+		}
+	}
 
 	obsCfg := ObservabilityConfig{
 		SampleRatio:          1.0,
@@ -352,7 +396,7 @@ func LoadFromTOML(rawBytes []byte) (Config, error) {
 	cfg := Config{
 		Env:           env,
 		Server:        srv,
-		Upstream:      UpstreamConfig{Aginix: aginixCfg, SearchGateway: gatewayCfg, Prometheus: promCfg},
+		Upstream:      UpstreamConfig{Aginix: aginixCfg, SearchGateway: gatewayCfg, Prometheus: promCfg, IngestAgent: ingestCfg},
 		Auth:          authCfg,
 		Observability: obsCfg,
 	}
@@ -474,6 +518,26 @@ func (c Config) Validate() error {
 		}
 		if pr.Timeout <= 0 || pr.Timeout > 60*time.Second {
 			return errors.New("upstream.prometheus.timeout_secs must be within 1..=60")
+		}
+	}
+
+	if c.Upstream.IngestAgent != nil {
+		ia := c.Upstream.IngestAgent
+		iaURL, iaErr := url.Parse(ia.BaseURL)
+		if iaErr != nil || iaURL.Host == "" || (iaURL.Scheme != "http" && iaURL.Scheme != "https") {
+			return errors.New("upstream.ingest_agent.base_url must be a valid http:// or https:// URL")
+		}
+		if iaURL.User != nil || iaURL.Fragment != "" || iaURL.RawQuery != "" {
+			return errors.New("upstream.ingest_agent.base_url must not contain credentials, query, or fragment")
+		}
+		if len(ia.AllowedHosts) == 0 || !hostAllowed(iaURL.Hostname(), ia.AllowedHosts) {
+			return errors.New("upstream.ingest_agent.base_url host must be in allowed_hosts")
+		}
+		if strings.TrimSpace(ia.APIKey) == "" {
+			return errors.New("upstream.ingest_agent.api_key_ref is required when upstream.ingest_agent is configured")
+		}
+		if ia.Timeout <= 0 || ia.Timeout > 300*time.Second {
+			return errors.New("upstream.ingest_agent.timeout_secs must be within 1..=300")
 		}
 	}
 

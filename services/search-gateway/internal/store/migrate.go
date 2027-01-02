@@ -21,7 +21,7 @@ import (
 
 const (
 	// TargetSchemaVersion is the exact schema version required by this binary.
-	TargetSchemaVersion int64 = 7
+	TargetSchemaVersion int64 = 8
 
 	migrationAdvisoryLockID     int64 = 78123941
 	embeddingDimPlaceholder           = "__EMBEDDING_DIM__"

@@ -1,0 +1,220 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "../../i18n";
+import * as api from "../../lib/api";
+import type {
+  IngestSourceRecord,
+  IngestSyncJobRecord,
+  KnowledgeSpaceRecord,
+} from "../../lib/types";
+import { KnowledgeSourcesPanel } from "./KnowledgeSourcesPanel";
+
+const sampleSpaces: KnowledgeSpaceRecord[] = [
+  {
+    space_id: "sp_docs",
+    tenant_id: "t1",
+    data_scope: "docs",
+    name: "Docs Space",
+    description: "",
+    is_default: true,
+    default_sensitivity: "internal",
+    revision: 1,
+    document_count: 5,
+    folder_count: 2,
+    created_at: "2027-01-02T00:00:00Z",
+    updated_at: "2027-01-02T00:00:00Z",
+  },
+];
+
+const sampleSource: IngestSourceRecord = {
+  source_id: "src_1",
+  tenant_id: "t1",
+  space_id: "sp_docs",
+  data_scope: "docs",
+  kind: "web_url",
+  name: "Official Site",
+  config: { mode: "single", url: "https://docs.example.com/intro" },
+  secret_configured: false,
+  llm_secret_configured: false,
+  extraction_mode: "deterministic",
+  sync_interval_secs: 3600,
+  delete_policy: "keep",
+  enabled: true,
+  revision: 1,
+  created_at: "2027-01-02T00:00:00Z",
+  updated_at: "2027-01-02T00:00:00Z",
+};
+
+const sampleJob: IngestSyncJobRecord = {
+  job_id: "job_1",
+  source_id: "src_1",
+  tenant_id: "t1",
+  trigger: "manual",
+  status: "queued",
+  added_docs: 0,
+  updated_docs: 0,
+  skipped_docs: 0,
+  deleted_docs: 0,
+  failed_docs: 0,
+  llm_degraded_docs: 0,
+  attempt: 0,
+  max_attempts: 3,
+};
+
+describe("KnowledgeSourcesPanel", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("lists sources and jobs, probes connectivity, triggers sync, and cancels queued job", async () => {
+    vi.spyOn(api, "fetchKBSources").mockResolvedValue([sampleSource]);
+    vi.spyOn(api, "fetchKBSyncJobs").mockResolvedValue([sampleJob]);
+    const probeSpy = vi
+      .spyOn(api, "probeKBSource")
+      .mockResolvedValue({ ok: true, message: "HTTP 200 OK" });
+    const syncSpy = vi
+      .spyOn(api, "triggerKBSourceSync")
+      .mockResolvedValue({ ...sampleJob, job_id: "job_2" });
+    const cancelSpy = vi
+      .spyOn(api, "cancelKBSyncJob")
+      .mockResolvedValue({ status: "cancelled", job_id: "job_1" });
+    const onSynced = vi.fn();
+
+    render(
+      <I18nProvider>
+        <KnowledgeSourcesPanel
+          spaces={sampleSpaces}
+          scopes={["docs"]}
+          selectedSpaceId="sp_docs"
+          selectedFolderId=""
+          canWrite
+          onSynced={onSynced}
+        />
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText("Official Site")).toBeTruthy();
+    expect(screen.getByText("job_1")).toBeTruthy();
+
+    fireEvent.click(screen.getByText(/连通性检测|Probe/));
+    await waitFor(() => expect(probeSpy).toHaveBeenCalledWith("src_1"));
+    expect(await screen.findByText(/HTTP 200 OK/)).toBeTruthy();
+
+    fireEvent.click(screen.getByText(/立即同步|Sync Now/));
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledWith("src_1"));
+    expect(onSynced).toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText(/取消|Cancel/));
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith("job_1"));
+  });
+
+  it("shows not-configured notice when ingest-agent returns 503", async () => {
+    vi.spyOn(api, "fetchKBSources").mockRejectedValue(
+      new api.ApiError({ status: 503, code: "ingest_agent_not_configured" }),
+    );
+    vi.spyOn(api, "fetchKBSyncJobs").mockResolvedValue([]);
+
+    render(
+      <I18nProvider>
+        <KnowledgeSourcesPanel
+          spaces={sampleSpaces}
+          scopes={["docs"]}
+          selectedSpaceId="sp_docs"
+          selectedFolderId=""
+          canWrite
+        />
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByRole("status")).toBeTruthy();
+    expect(screen.getByText(/ingest-agent/)).toBeTruthy();
+  });
+
+  it("uploads multi-file / zip batch and renders per-file results", async () => {
+    vi.spyOn(api, "fetchKBSources").mockResolvedValue([]);
+    vi.spyOn(api, "fetchKBSyncJobs").mockResolvedValue([]);
+    const uploadSpy = vi.spyOn(api, "uploadKBBatchFiles").mockResolvedValue({
+      total: 2,
+      results: [
+        { file: "guide/intro.md", status: "uploaded", document_id: "doc_1" },
+        { file: "guide/dup.md", status: "skipped", document_id: "doc_2" },
+      ],
+    });
+
+    render(
+      <I18nProvider>
+        <KnowledgeSourcesPanel
+          spaces={sampleSpaces}
+          scopes={["docs"]}
+          selectedSpaceId="sp_docs"
+          selectedFolderId=""
+          canWrite
+        />
+      </I18nProvider>,
+    );
+
+    await screen.findByText(/暂无已配置的数据源|No ingest sources/);
+    const input = screen.getByLabelText(/多文件 \/ ZIP 批量导入|Multi-File \/ ZIP Batch Upload/);
+    const zipFile = new File(["zipdata"], "docs.zip", { type: "application/zip" });
+    fireEvent.change(input, { target: { files: [zipFile] } });
+    fireEvent.click(screen.getByText(/开始批量导入|Upload Batch/));
+
+    await waitFor(() => expect(uploadSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("guide/intro.md")).toBeTruthy();
+    expect(screen.getByText("guide/dup.md")).toBeTruthy();
+  });
+
+  it("splits owner/repo into separate owner and repo fields when creating a GitHub source", async () => {
+    vi.spyOn(api, "fetchKBSources").mockResolvedValue([]);
+    vi.spyOn(api, "fetchKBSyncJobs").mockResolvedValue([]);
+    const createSpy = vi.spyOn(api, "createKBSource").mockResolvedValue({
+      ...sampleSource,
+      kind: "github",
+      name: "Eng Wiki",
+      config: { owner: "acme", repo: "docs", branch: "main", path_prefix: "guides" },
+    });
+
+    render(
+      <I18nProvider>
+        <KnowledgeSourcesPanel
+          spaces={sampleSpaces}
+          scopes={["docs"]}
+          selectedSpaceId="sp_docs"
+          selectedFolderId=""
+          canWrite
+        />
+      </I18nProvider>,
+    );
+
+    await screen.findByText(/暂无已配置的数据源|No ingest sources/);
+    fireEvent.click(screen.getByText(/新建数据源|New Source/));
+
+    fireEvent.change(screen.getByPlaceholderText(/官方文档站点|Official Docs/), {
+      target: { value: "Eng Wiki" },
+    });
+    fireEvent.change(screen.getByLabelText(/来源类型|Source Kind/), {
+      target: { value: "github" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("owner/repo"), {
+      target: { value: "acme/docs" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("docs/"), {
+      target: { value: "guides" },
+    });
+    fireEvent.click(screen.getByText(/创建数据源|Create Source/));
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "github",
+        name: "Eng Wiki",
+        config: {
+          owner: "acme",
+          repo: "docs",
+          branch: "main",
+          path_prefix: "guides",
+        },
+      }),
+    );
+  });
+});

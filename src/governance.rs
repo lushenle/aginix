@@ -129,6 +129,7 @@ impl DataGovernancePolicy {
 
     fn project_document(&self, document: &Document) -> Document {
         let mut projected = document.clone();
+        projected.source_url = crate::model::sanitize_https_source_url(projected.source_url);
         if self.redact_source_ids {
             projected.id = redact_identifier(&projected.id);
         }
@@ -356,5 +357,26 @@ mod tests {
         };
         let projected_all = allow_all_no_content.project_hit(hit(document)).unwrap();
         assert!(!projected_all.document.metadata.contains_key("heading_path"));
+    }
+
+    #[test]
+    fn production_strict_preserves_space_folder_and_sanitizes_source_url() {
+        let policy = DataGovernancePolicy::production_strict();
+        let doc = Document::new("doc-1", "Guide", "Body")
+            .with_space_id("sp_backend")
+            .with_folder_id("fld_pg")
+            .with_source_url("https://github.com/lushenle/aginix/blob/master/README.md");
+        let projected = policy.project_hit(hit(doc)).unwrap();
+        assert_eq!(projected.document.space_id.as_deref(), Some("sp_backend"));
+        assert_eq!(projected.document.folder_id.as_deref(), Some("fld_pg"));
+        assert_eq!(
+            projected.document.source_url.as_deref(),
+            Some("https://github.com/lushenle/aginix/blob/master/README.md")
+        );
+
+        let mut unsafe_doc = Document::new("doc-2", "Bad", "Body");
+        unsafe_doc.source_url = Some("javascript:alert(1)".into());
+        let projected_unsafe = policy.project_hit(hit(unsafe_doc)).unwrap();
+        assert_eq!(projected_unsafe.document.source_url, None);
     }
 }

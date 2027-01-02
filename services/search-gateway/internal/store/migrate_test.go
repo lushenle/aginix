@@ -17,16 +17,16 @@ import (
 )
 
 func TestEmbeddedMigrationsMonotonicAndTargetVersion(t *testing.T) {
-	if TargetSchemaVersion != 7 {
-		t.Fatalf("TargetSchemaVersion = %d, want 7", TargetSchemaVersion)
+	if TargetSchemaVersion != 8 {
+		t.Fatalf("TargetSchemaVersion = %d, want 8", TargetSchemaVersion)
 	}
 
 	migs, err := LoadEmbeddedMigrations(1536)
 	if err != nil {
 		t.Fatalf("LoadEmbeddedMigrations(1536) failed: %v", err)
 	}
-	if len(migs) != 7 {
-		t.Fatalf("expected 7 migrations, got %d", len(migs))
+	if len(migs) != 8 {
+		t.Fatalf("expected 8 migrations, got %d", len(migs))
 	}
 	if !strings.Contains(migs[4].SQL, "runtime_observability_settings") || !strings.Contains(migs[4].SQL, "reranker_enabled") || !strings.Contains(migs[4].SQL, "chunk_max_chars") {
 		t.Fatalf("migration 0005 missing expected governance DDL: %s", migs[4].SQL)
@@ -36,6 +36,19 @@ func TestEmbeddedMigrationsMonotonicAndTargetVersion(t *testing.T) {
 	}
 	if !strings.Contains(migs[6].SQL, "eval_datasets") || !strings.Contains(migs[6].SQL, "eval_runs") {
 		t.Fatalf("migration 0007 missing expected eval persistence DDL: %s", migs[6].SQL)
+	}
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS knowledge_spaces",
+		"CREATE TABLE IF NOT EXISTS knowledge_folders",
+		"ON DELETE RESTRICT",
+		"idx_knowledge_spaces_default_per_scope",
+		"idx_knowledge_folders_space_path_prefix",
+		"idx_documents_tenant_source_external",
+		"ALTER COLUMN space_id SET NOT NULL",
+	} {
+		if !strings.Contains(migs[7].SQL, want) {
+			t.Fatalf("migration 0008 missing %q", want)
+		}
 	}
 	for i, m := range migs {
 		want := int64(i + 1)
@@ -175,21 +188,21 @@ func TestPlanPendingMigrations(t *testing.T) {
 		t.Fatalf("LoadEmbeddedMigrations failed: %v", err)
 	}
 
-	// Empty DB -> all 7 pending.
+	// Empty DB -> all 8 pending.
 	pending, err := PlanPendingMigrations(all, 0, false)
 	if err != nil {
 		t.Fatalf("PlanPendingMigrations(0, false) error: %v", err)
 	}
-	if len(pending) != 7 || pending[0].Version != 1 || pending[6].Version != 7 {
+	if len(pending) != 8 || pending[0].Version != 1 || pending[7].Version != 8 {
 		t.Fatalf("unexpected pending for empty DB: %d", len(pending))
 	}
 
-	// Baseline DB at v1 -> 2..7 pending.
+	// Baseline DB at v1 -> 2..8 pending.
 	pending, err = PlanPendingMigrations(all, 1, false)
 	if err != nil {
 		t.Fatalf("PlanPendingMigrations(1, false) error: %v", err)
 	}
-	if len(pending) != 6 || pending[0].Version != 2 || pending[5].Version != 7 {
+	if len(pending) != 7 || pending[0].Version != 2 || pending[6].Version != 8 {
 		t.Fatalf("unexpected pending for v1 DB: %+v", pending)
 	}
 

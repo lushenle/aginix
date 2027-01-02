@@ -126,6 +126,7 @@ services:
       AGINIX_SEARCH_API_KEY: ${AGINIX_SEARCH_API_KEY:-local-dev-search-key}
       AGINIX_AUDIT_API_KEY: ${AGINIX_AUDIT_API_KEY:-local-dev-audit-key}
       AGINIX_CONTROL_PLANE_API_KEY: ${AGINIX_CONTROL_PLANE_API_KEY:-local-dev-control-plane-key}
+      INGEST_AGENT_API_KEY: ${INGEST_AGENT_API_KEY:-local-dev-ingest-key}
     command:
       - "--config"
       - "/etc/web-console/console.toml"
@@ -137,6 +138,38 @@ services:
       interval: 5s
       timeout: 3s
       retries: 15
+    restart: unless-stopped
+
+  ingest-agent:
+    profiles: ["ingest"]
+    build:
+      context: ./services/ingest-agent
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      search-gateway:
+        condition: service_healthy
+    environment:
+      INGEST_AGENT_HOST: "0.0.0.0"
+      INGEST_AGENT_PORT: "8090"
+      INGEST_AGENT_API_KEY: ${INGEST_AGENT_API_KEY:-local-dev-ingest-key}
+      INGEST_AGENT_SECRET_AES_KEY: ${INGEST_AGENT_SECRET_AES_KEY:-8888888888888888888888888888888888888888888888888888888888888888}
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-aginix}@postgres:5432/${POSTGRES_DB:-aginix}?sslmode=disable"
+      PGPASSWORD: ${POSTGRES_PASSWORD:-local-dev-pg-password}
+      SEARCH_GATEWAY_URL: "https://search-gateway:8443"
+      AGINIX_SEARCH_API_KEY: ${AGINIX_SEARCH_API_KEY:-local-dev-search-key}
+      SEARCH_GATEWAY_CA_CERT: "/etc/ingest-agent/certs/ca.pem"
+      INGEST_MAX_CONCURRENT_JOBS: ${INGEST_MAX_CONCURRENT_JOBS:-2}
+    volumes:
+      - ./deploy/docker/certs/ca.pem:/etc/ingest-agent/certs/ca.pem:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/readyz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    mem_limit: 512m
+    cpus: "1.0"
     restart: unless-stopped
 
 volumes:

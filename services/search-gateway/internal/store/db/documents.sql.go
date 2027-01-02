@@ -130,28 +130,42 @@ func (q *Queries) CountDocumentsBySensitivity(ctx context.Context, arg CountDocu
 
 const countDocumentsByTenant = `-- name: CountDocumentsByTenant :one
 SELECT COUNT(*)::bigint AS total_count
-FROM documents
-WHERE tenant_id = $1::text
+FROM documents d
+LEFT JOIN knowledge_folders f ON f.folder_id = d.folder_id AND f.tenant_id = d.tenant_id
+WHERE d.tenant_id = $1::text
   AND (
       $2::text[] IS NULL
-      OR data_scope = ANY($2::text[])
+      OR d.data_scope = ANY($2::text[])
   )
-  AND ($3::text IS NULL OR data_scope = $3::text)
-  AND ($4::text IS NULL OR sensitivity = $4::text)
+  AND ($3::text IS NULL OR d.data_scope = $3::text)
+  AND ($4::text IS NULL OR d.space_id = $4::text)
+  AND ($5::text IS NULL OR d.folder_id = $5::text)
   AND (
-      $5::text IS NULL
-      OR id ILIKE $5::text ESCAPE '\'
-      OR title ILIKE $5::text ESCAPE '\'
-      OR content ILIKE $5::text ESCAPE '\'
+      $6::text IS NULL
+      OR f.path = $6::text
+      OR f.path LIKE $7::text || '/%' ESCAPE '\'
+  )
+  AND ($8::text IS NULL OR d.source_id = $8::text)
+  AND ($9::text IS NULL OR d.sensitivity = $9::text)
+  AND (
+      $10::text IS NULL
+      OR d.id ILIKE $10::text ESCAPE '\'
+      OR d.title ILIKE $10::text ESCAPE '\'
+      OR d.content ILIKE $10::text ESCAPE '\'
   )
 `
 
 type CountDocumentsByTenantParams struct {
-	TenantID      string      `json:"tenant_id"`
-	AllowedScopes []string    `json:"allowed_scopes"`
-	DataScope     pgtype.Text `json:"data_scope"`
-	Sensitivity   pgtype.Text `json:"sensitivity"`
-	LikePattern   pgtype.Text `json:"like_pattern"`
+	TenantID         string      `json:"tenant_id"`
+	AllowedScopes    []string    `json:"allowed_scopes"`
+	DataScope        pgtype.Text `json:"data_scope"`
+	SpaceID          pgtype.Text `json:"space_id"`
+	FolderID         pgtype.Text `json:"folder_id"`
+	FolderPathPrefix pgtype.Text `json:"folder_path_prefix"`
+	FolderPathLike   pgtype.Text `json:"folder_path_like"`
+	SourceID         pgtype.Text `json:"source_id"`
+	Sensitivity      pgtype.Text `json:"sensitivity"`
+	LikePattern      pgtype.Text `json:"like_pattern"`
 }
 
 func (q *Queries) CountDocumentsByTenant(ctx context.Context, arg CountDocumentsByTenantParams) (int64, error) {
@@ -159,6 +173,11 @@ func (q *Queries) CountDocumentsByTenant(ctx context.Context, arg CountDocuments
 		arg.TenantID,
 		arg.AllowedScopes,
 		arg.DataScope,
+		arg.SpaceID,
+		arg.FolderID,
+		arg.FolderPathPrefix,
+		arg.FolderPathLike,
+		arg.SourceID,
 		arg.Sensitivity,
 		arg.LikePattern,
 	)
@@ -201,11 +220,37 @@ func (q *Queries) DeleteDocumentChunks(ctx context.Context, documentID string) e
 	return err
 }
 
+const findDocumentIDBySourceExternalID = `-- name: FindDocumentIDBySourceExternalID :one
+SELECT id
+FROM documents
+WHERE tenant_id = $1::text
+  AND source_id = $2::text
+  AND external_id = $3::text
+`
+
+type FindDocumentIDBySourceExternalIDParams struct {
+	TenantID   string `json:"tenant_id"`
+	SourceID   string `json:"source_id"`
+	ExternalID string `json:"external_id"`
+}
+
+func (q *Queries) FindDocumentIDBySourceExternalID(ctx context.Context, arg FindDocumentIDBySourceExternalIDParams) (string, error) {
+	row := q.db.QueryRow(ctx, findDocumentIDBySourceExternalID, arg.TenantID, arg.SourceID, arg.ExternalID)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getDocumentByTenant = `-- name: GetDocumentByTenant :one
 SELECT
     id,
     tenant_id,
     data_scope,
+    space_id,
+    folder_id,
+    source_id,
+    external_id,
+    source_url,
     title,
     content,
     sensitivity,
@@ -231,18 +276,23 @@ type GetDocumentByTenantParams struct {
 }
 
 type GetDocumentByTenantRow struct {
-	ID            string    `json:"id"`
-	TenantID      string    `json:"tenant_id"`
-	DataScope     string    `json:"data_scope"`
-	Title         string    `json:"title"`
-	Content       string    `json:"content"`
-	Sensitivity   string    `json:"sensitivity"`
-	Metadata      []byte    `json:"metadata"`
-	IndexVersion  string    `json:"index_version"`
-	HasEmbedding  bool      `json:"has_embedding"`
-	EmbeddingDims int32     `json:"embedding_dims"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID            string      `json:"id"`
+	TenantID      string      `json:"tenant_id"`
+	DataScope     string      `json:"data_scope"`
+	SpaceID       string      `json:"space_id"`
+	FolderID      pgtype.Text `json:"folder_id"`
+	SourceID      pgtype.Text `json:"source_id"`
+	ExternalID    pgtype.Text `json:"external_id"`
+	SourceUrl     pgtype.Text `json:"source_url"`
+	Title         string      `json:"title"`
+	Content       string      `json:"content"`
+	Sensitivity   string      `json:"sensitivity"`
+	Metadata      []byte      `json:"metadata"`
+	IndexVersion  string      `json:"index_version"`
+	HasEmbedding  bool        `json:"has_embedding"`
+	EmbeddingDims int32       `json:"embedding_dims"`
+	CreatedAt     time.Time   `json:"created_at"`
+	UpdatedAt     time.Time   `json:"updated_at"`
 }
 
 func (q *Queries) GetDocumentByTenant(ctx context.Context, arg GetDocumentByTenantParams) (GetDocumentByTenantRow, error) {
@@ -252,6 +302,11 @@ func (q *Queries) GetDocumentByTenant(ctx context.Context, arg GetDocumentByTena
 		&i.ID,
 		&i.TenantID,
 		&i.DataScope,
+		&i.SpaceID,
+		&i.FolderID,
+		&i.SourceID,
+		&i.ExternalID,
+		&i.SourceUrl,
 		&i.Title,
 		&i.Content,
 		&i.Sensitivity,
@@ -397,68 +452,92 @@ func (q *Queries) ListDocumentChunksByDocument(ctx context.Context, arg ListDocu
 
 const listDocumentsByTenant = `-- name: ListDocumentsByTenant :many
 SELECT
-    id,
-    tenant_id,
-    data_scope,
-    title,
-    LEFT(content, 240)::text AS content_preview,
-    sensitivity,
-    metadata,
-    COALESCE(index_version, '')::text AS index_version,
-    (embedding IS NOT NULL)::boolean AS has_embedding,
-    COALESCE(vector_dims(embedding), 0)::int AS embedding_dims,
-    created_at,
-    updated_at
-FROM documents
-WHERE tenant_id = $1::text
+    d.id,
+    d.tenant_id,
+    d.data_scope,
+    d.space_id,
+    d.folder_id,
+    d.source_id,
+    d.external_id,
+    d.source_url,
+    d.title,
+    LEFT(d.content, 240)::text AS content_preview,
+    d.sensitivity,
+    d.metadata,
+    COALESCE(d.index_version, '')::text AS index_version,
+    (d.embedding IS NOT NULL)::boolean AS has_embedding,
+    COALESCE(vector_dims(d.embedding), 0)::int AS embedding_dims,
+    d.created_at,
+    d.updated_at
+FROM documents d
+LEFT JOIN knowledge_folders f ON f.folder_id = d.folder_id AND f.tenant_id = d.tenant_id
+WHERE d.tenant_id = $1::text
   AND (
       $2::text[] IS NULL
-      OR data_scope = ANY($2::text[])
+      OR d.data_scope = ANY($2::text[])
   )
-  AND ($3::text IS NULL OR data_scope = $3::text)
-  AND ($4::text IS NULL OR sensitivity = $4::text)
+  AND ($3::text IS NULL OR d.data_scope = $3::text)
+  AND ($4::text IS NULL OR d.space_id = $4::text)
+  AND ($5::text IS NULL OR d.folder_id = $5::text)
   AND (
-      $5::text IS NULL
-      OR id ILIKE $5::text ESCAPE '\'
-      OR title ILIKE $5::text ESCAPE '\'
-      OR content ILIKE $5::text ESCAPE '\'
+      $6::text IS NULL
+      OR f.path = $6::text
+      OR f.path LIKE $7::text || '/%' ESCAPE '\'
+  )
+  AND ($8::text IS NULL OR d.source_id = $8::text)
+  AND ($9::text IS NULL OR d.sensitivity = $9::text)
+  AND (
+      $10::text IS NULL
+      OR d.id ILIKE $10::text ESCAPE '\'
+      OR d.title ILIKE $10::text ESCAPE '\'
+      OR d.content ILIKE $10::text ESCAPE '\'
   )
   AND (
-      $6::timestamptz IS NULL
-      OR updated_at < $6::timestamptz
+      $11::timestamptz IS NULL
+      OR d.updated_at < $11::timestamptz
       OR (
-          updated_at = $6::timestamptz
-          AND id > $7::text
+          d.updated_at = $11::timestamptz
+          AND d.id > $12::text
       )
   )
-ORDER BY updated_at DESC, id ASC
-LIMIT $8::int
+ORDER BY d.updated_at DESC, d.id ASC
+LIMIT $13::int
 `
 
 type ListDocumentsByTenantParams struct {
-	TenantID        string      `json:"tenant_id"`
-	AllowedScopes   []string    `json:"allowed_scopes"`
-	DataScope       pgtype.Text `json:"data_scope"`
-	Sensitivity     pgtype.Text `json:"sensitivity"`
-	LikePattern     pgtype.Text `json:"like_pattern"`
-	CursorUpdatedAt *time.Time  `json:"cursor_updated_at"`
-	CursorID        string      `json:"cursor_id"`
-	PageLimit       int32       `json:"page_limit"`
+	TenantID         string      `json:"tenant_id"`
+	AllowedScopes    []string    `json:"allowed_scopes"`
+	DataScope        pgtype.Text `json:"data_scope"`
+	SpaceID          pgtype.Text `json:"space_id"`
+	FolderID         pgtype.Text `json:"folder_id"`
+	FolderPathPrefix pgtype.Text `json:"folder_path_prefix"`
+	FolderPathLike   pgtype.Text `json:"folder_path_like"`
+	SourceID         pgtype.Text `json:"source_id"`
+	Sensitivity      pgtype.Text `json:"sensitivity"`
+	LikePattern      pgtype.Text `json:"like_pattern"`
+	CursorUpdatedAt  *time.Time  `json:"cursor_updated_at"`
+	CursorID         string      `json:"cursor_id"`
+	PageLimit        int32       `json:"page_limit"`
 }
 
 type ListDocumentsByTenantRow struct {
-	ID             string    `json:"id"`
-	TenantID       string    `json:"tenant_id"`
-	DataScope      string    `json:"data_scope"`
-	Title          string    `json:"title"`
-	ContentPreview string    `json:"content_preview"`
-	Sensitivity    string    `json:"sensitivity"`
-	Metadata       []byte    `json:"metadata"`
-	IndexVersion   string    `json:"index_version"`
-	HasEmbedding   bool      `json:"has_embedding"`
-	EmbeddingDims  int32     `json:"embedding_dims"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID             string      `json:"id"`
+	TenantID       string      `json:"tenant_id"`
+	DataScope      string      `json:"data_scope"`
+	SpaceID        string      `json:"space_id"`
+	FolderID       pgtype.Text `json:"folder_id"`
+	SourceID       pgtype.Text `json:"source_id"`
+	ExternalID     pgtype.Text `json:"external_id"`
+	SourceUrl      pgtype.Text `json:"source_url"`
+	Title          string      `json:"title"`
+	ContentPreview string      `json:"content_preview"`
+	Sensitivity    string      `json:"sensitivity"`
+	Metadata       []byte      `json:"metadata"`
+	IndexVersion   string      `json:"index_version"`
+	HasEmbedding   bool        `json:"has_embedding"`
+	EmbeddingDims  int32       `json:"embedding_dims"`
+	CreatedAt      time.Time   `json:"created_at"`
+	UpdatedAt      time.Time   `json:"updated_at"`
 }
 
 func (q *Queries) ListDocumentsByTenant(ctx context.Context, arg ListDocumentsByTenantParams) ([]ListDocumentsByTenantRow, error) {
@@ -466,6 +545,11 @@ func (q *Queries) ListDocumentsByTenant(ctx context.Context, arg ListDocumentsBy
 		arg.TenantID,
 		arg.AllowedScopes,
 		arg.DataScope,
+		arg.SpaceID,
+		arg.FolderID,
+		arg.FolderPathPrefix,
+		arg.FolderPathLike,
+		arg.SourceID,
 		arg.Sensitivity,
 		arg.LikePattern,
 		arg.CursorUpdatedAt,
@@ -483,6 +567,11 @@ func (q *Queries) ListDocumentsByTenant(ctx context.Context, arg ListDocumentsBy
 			&i.ID,
 			&i.TenantID,
 			&i.DataScope,
+			&i.SpaceID,
+			&i.FolderID,
+			&i.SourceID,
+			&i.ExternalID,
+			&i.SourceUrl,
 			&i.Title,
 			&i.ContentPreview,
 			&i.Sensitivity,
@@ -505,59 +594,83 @@ func (q *Queries) ListDocumentsByTenant(ctx context.Context, arg ListDocumentsBy
 
 const listDocumentsByTenantOffset = `-- name: ListDocumentsByTenantOffset :many
 SELECT
-    id,
-    tenant_id,
-    data_scope,
-    title,
-    LEFT(content, 240)::text AS content_preview,
-    sensitivity,
-    metadata,
-    COALESCE(index_version, '')::text AS index_version,
-    (embedding IS NOT NULL)::boolean AS has_embedding,
-    COALESCE(vector_dims(embedding), 0)::int AS embedding_dims,
-    created_at,
-    updated_at
-FROM documents
-WHERE tenant_id = $1::text
+    d.id,
+    d.tenant_id,
+    d.data_scope,
+    d.space_id,
+    d.folder_id,
+    d.source_id,
+    d.external_id,
+    d.source_url,
+    d.title,
+    LEFT(d.content, 240)::text AS content_preview,
+    d.sensitivity,
+    d.metadata,
+    COALESCE(d.index_version, '')::text AS index_version,
+    (d.embedding IS NOT NULL)::boolean AS has_embedding,
+    COALESCE(vector_dims(d.embedding), 0)::int AS embedding_dims,
+    d.created_at,
+    d.updated_at
+FROM documents d
+LEFT JOIN knowledge_folders f ON f.folder_id = d.folder_id AND f.tenant_id = d.tenant_id
+WHERE d.tenant_id = $1::text
   AND (
       $2::text[] IS NULL
-      OR data_scope = ANY($2::text[])
+      OR d.data_scope = ANY($2::text[])
   )
-  AND ($3::text IS NULL OR data_scope = $3::text)
-  AND ($4::text IS NULL OR sensitivity = $4::text)
+  AND ($3::text IS NULL OR d.data_scope = $3::text)
+  AND ($4::text IS NULL OR d.space_id = $4::text)
+  AND ($5::text IS NULL OR d.folder_id = $5::text)
   AND (
-      $5::text IS NULL
-      OR id ILIKE $5::text ESCAPE '\'
-      OR title ILIKE $5::text ESCAPE '\'
-      OR content ILIKE $5::text ESCAPE '\'
+      $6::text IS NULL
+      OR f.path = $6::text
+      OR f.path LIKE $7::text || '/%' ESCAPE '\'
   )
-ORDER BY updated_at DESC, id ASC
-LIMIT $6::int OFFSET $7::int
+  AND ($8::text IS NULL OR d.source_id = $8::text)
+  AND ($9::text IS NULL OR d.sensitivity = $9::text)
+  AND (
+      $10::text IS NULL
+      OR d.id ILIKE $10::text ESCAPE '\'
+      OR d.title ILIKE $10::text ESCAPE '\'
+      OR d.content ILIKE $10::text ESCAPE '\'
+  )
+ORDER BY d.updated_at DESC, d.id ASC
+LIMIT $11::int OFFSET $12::int
 `
 
 type ListDocumentsByTenantOffsetParams struct {
-	TenantID      string      `json:"tenant_id"`
-	AllowedScopes []string    `json:"allowed_scopes"`
-	DataScope     pgtype.Text `json:"data_scope"`
-	Sensitivity   pgtype.Text `json:"sensitivity"`
-	LikePattern   pgtype.Text `json:"like_pattern"`
-	PageLimit     int32       `json:"page_limit"`
-	PageOffset    int32       `json:"page_offset"`
+	TenantID         string      `json:"tenant_id"`
+	AllowedScopes    []string    `json:"allowed_scopes"`
+	DataScope        pgtype.Text `json:"data_scope"`
+	SpaceID          pgtype.Text `json:"space_id"`
+	FolderID         pgtype.Text `json:"folder_id"`
+	FolderPathPrefix pgtype.Text `json:"folder_path_prefix"`
+	FolderPathLike   pgtype.Text `json:"folder_path_like"`
+	SourceID         pgtype.Text `json:"source_id"`
+	Sensitivity      pgtype.Text `json:"sensitivity"`
+	LikePattern      pgtype.Text `json:"like_pattern"`
+	PageLimit        int32       `json:"page_limit"`
+	PageOffset       int32       `json:"page_offset"`
 }
 
 type ListDocumentsByTenantOffsetRow struct {
-	ID             string    `json:"id"`
-	TenantID       string    `json:"tenant_id"`
-	DataScope      string    `json:"data_scope"`
-	Title          string    `json:"title"`
-	ContentPreview string    `json:"content_preview"`
-	Sensitivity    string    `json:"sensitivity"`
-	Metadata       []byte    `json:"metadata"`
-	IndexVersion   string    `json:"index_version"`
-	HasEmbedding   bool      `json:"has_embedding"`
-	EmbeddingDims  int32     `json:"embedding_dims"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID             string      `json:"id"`
+	TenantID       string      `json:"tenant_id"`
+	DataScope      string      `json:"data_scope"`
+	SpaceID        string      `json:"space_id"`
+	FolderID       pgtype.Text `json:"folder_id"`
+	SourceID       pgtype.Text `json:"source_id"`
+	ExternalID     pgtype.Text `json:"external_id"`
+	SourceUrl      pgtype.Text `json:"source_url"`
+	Title          string      `json:"title"`
+	ContentPreview string      `json:"content_preview"`
+	Sensitivity    string      `json:"sensitivity"`
+	Metadata       []byte      `json:"metadata"`
+	IndexVersion   string      `json:"index_version"`
+	HasEmbedding   bool        `json:"has_embedding"`
+	EmbeddingDims  int32       `json:"embedding_dims"`
+	CreatedAt      time.Time   `json:"created_at"`
+	UpdatedAt      time.Time   `json:"updated_at"`
 }
 
 func (q *Queries) ListDocumentsByTenantOffset(ctx context.Context, arg ListDocumentsByTenantOffsetParams) ([]ListDocumentsByTenantOffsetRow, error) {
@@ -565,6 +678,11 @@ func (q *Queries) ListDocumentsByTenantOffset(ctx context.Context, arg ListDocum
 		arg.TenantID,
 		arg.AllowedScopes,
 		arg.DataScope,
+		arg.SpaceID,
+		arg.FolderID,
+		arg.FolderPathPrefix,
+		arg.FolderPathLike,
+		arg.SourceID,
 		arg.Sensitivity,
 		arg.LikePattern,
 		arg.PageLimit,
@@ -581,6 +699,11 @@ func (q *Queries) ListDocumentsByTenantOffset(ctx context.Context, arg ListDocum
 			&i.ID,
 			&i.TenantID,
 			&i.DataScope,
+			&i.SpaceID,
+			&i.FolderID,
+			&i.SourceID,
+			&i.ExternalID,
+			&i.SourceUrl,
 			&i.Title,
 			&i.ContentPreview,
 			&i.Sensitivity,
@@ -601,6 +724,44 @@ func (q *Queries) ListDocumentsByTenantOffset(ctx context.Context, arg ListDocum
 	return items, nil
 }
 
+const moveDocumentLocation = `-- name: MoveDocumentLocation :execrows
+UPDATE documents
+SET data_scope = $1::text,
+    space_id = $2::text,
+    folder_id = $3::text,
+    updated_at = NOW()
+WHERE id = $4::text
+  AND tenant_id = $5::text
+  AND (
+      $6::text[] IS NULL
+      OR data_scope = ANY($6::text[])
+  )
+`
+
+type MoveDocumentLocationParams struct {
+	DataScope     string      `json:"data_scope"`
+	SpaceID       string      `json:"space_id"`
+	FolderID      pgtype.Text `json:"folder_id"`
+	ID            string      `json:"id"`
+	TenantID      string      `json:"tenant_id"`
+	AllowedScopes []string    `json:"allowed_scopes"`
+}
+
+func (q *Queries) MoveDocumentLocation(ctx context.Context, arg MoveDocumentLocationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, moveDocumentLocation,
+		arg.DataScope,
+		arg.SpaceID,
+		arg.FolderID,
+		arg.ID,
+		arg.TenantID,
+		arg.AllowedScopes,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const searchChunksFTS = `-- name: SearchChunksFTS :many
 WITH top_chunks AS (
     SELECT
@@ -609,13 +770,28 @@ WITH top_chunks AS (
         c.chunk_index,
         c.heading_path,
         c.content,
+        d.title,
+        d.sensitivity,
+        d.metadata,
+        COALESCE(d.index_version, '')::text AS index_version,
+        d.space_id,
+        d.folder_id,
+        d.source_url,
         COALESCE(ts_rank_cd(c.content_tsv, plainto_tsquery('simple', $1::text)), 0.0)::double precision AS score
     FROM document_chunks c
+    JOIN documents d ON d.id = c.document_id AND d.tenant_id = c.tenant_id
+    LEFT JOIN knowledge_folders f ON f.folder_id = d.folder_id AND f.tenant_id = d.tenant_id
     WHERE c.tenant_id = $2::text
       AND c.data_scope = ANY($3::text[])
+      AND ($4::text IS NULL OR d.space_id = $4::text)
+      AND (
+          $5::text IS NULL
+          OR f.path = $5::text
+          OR f.path LIKE $6::text || '/%' ESCAPE '\'
+      )
       AND c.content_tsv @@ plainto_tsquery('simple', $1::text)
     ORDER BY score DESC, c.id ASC
-    LIMIT $4::int
+    LIMIT $7::int
 )
 SELECT
     tc.chunk_id,
@@ -623,34 +799,42 @@ SELECT
     tc.chunk_index,
     tc.heading_path,
     tc.content,
-    d.title,
-    d.sensitivity,
-    d.metadata,
-    COALESCE(d.index_version, '')::text AS index_version,
+    tc.title,
+    tc.sensitivity,
+    tc.metadata,
+    tc.index_version,
+    tc.space_id,
+    tc.folder_id,
+    tc.source_url,
     tc.score
 FROM top_chunks tc
-JOIN documents d ON d.id = tc.document_id AND d.tenant_id = $2::text
 ORDER BY tc.score DESC, tc.chunk_id ASC
 `
 
 type SearchChunksFTSParams struct {
-	TsQuery    string   `json:"ts_query"`
-	TenantID   string   `json:"tenant_id"`
-	DataScopes []string `json:"data_scopes"`
-	TopK       int32    `json:"top_k"`
+	TsQuery          string      `json:"ts_query"`
+	TenantID         string      `json:"tenant_id"`
+	DataScopes       []string    `json:"data_scopes"`
+	SpaceID          pgtype.Text `json:"space_id"`
+	FolderPathPrefix pgtype.Text `json:"folder_path_prefix"`
+	FolderPathLike   pgtype.Text `json:"folder_path_like"`
+	TopK             int32       `json:"top_k"`
 }
 
 type SearchChunksFTSRow struct {
-	ChunkID      string  `json:"chunk_id"`
-	DocumentID   string  `json:"document_id"`
-	ChunkIndex   int32   `json:"chunk_index"`
-	HeadingPath  string  `json:"heading_path"`
-	Content      string  `json:"content"`
-	Title        string  `json:"title"`
-	Sensitivity  string  `json:"sensitivity"`
-	Metadata     []byte  `json:"metadata"`
-	IndexVersion string  `json:"index_version"`
-	Score        float64 `json:"score"`
+	ChunkID      string      `json:"chunk_id"`
+	DocumentID   string      `json:"document_id"`
+	ChunkIndex   int32       `json:"chunk_index"`
+	HeadingPath  string      `json:"heading_path"`
+	Content      string      `json:"content"`
+	Title        string      `json:"title"`
+	Sensitivity  string      `json:"sensitivity"`
+	Metadata     []byte      `json:"metadata"`
+	IndexVersion string      `json:"index_version"`
+	SpaceID      string      `json:"space_id"`
+	FolderID     pgtype.Text `json:"folder_id"`
+	SourceUrl    pgtype.Text `json:"source_url"`
+	Score        float64     `json:"score"`
 }
 
 func (q *Queries) SearchChunksFTS(ctx context.Context, arg SearchChunksFTSParams) ([]SearchChunksFTSRow, error) {
@@ -658,6 +842,9 @@ func (q *Queries) SearchChunksFTS(ctx context.Context, arg SearchChunksFTSParams
 		arg.TsQuery,
 		arg.TenantID,
 		arg.DataScopes,
+		arg.SpaceID,
+		arg.FolderPathPrefix,
+		arg.FolderPathLike,
 		arg.TopK,
 	)
 	if err != nil {
@@ -677,6 +864,9 @@ func (q *Queries) SearchChunksFTS(ctx context.Context, arg SearchChunksFTSParams
 			&i.Sensitivity,
 			&i.Metadata,
 			&i.IndexVersion,
+			&i.SpaceID,
+			&i.FolderID,
+			&i.SourceUrl,
 			&i.Score,
 		); err != nil {
 			return nil, err
@@ -697,13 +887,28 @@ WITH top_chunks AS (
         c.chunk_index,
         c.heading_path,
         c.content,
+        d.title,
+        d.sensitivity,
+        d.metadata,
+        COALESCE(d.index_version, '')::text AS index_version,
+        d.space_id,
+        d.folder_id,
+        d.source_url,
         (c.embedding <=> $1::text::vector)::double precision AS distance
     FROM document_chunks c
+    JOIN documents d ON d.id = c.document_id AND d.tenant_id = c.tenant_id
+    LEFT JOIN knowledge_folders f ON f.folder_id = d.folder_id AND f.tenant_id = d.tenant_id
     WHERE c.tenant_id = $2::text
       AND c.data_scope = ANY($3::text[])
+      AND ($4::text IS NULL OR d.space_id = $4::text)
+      AND (
+          $5::text IS NULL
+          OR f.path = $5::text
+          OR f.path LIKE $6::text || '/%' ESCAPE '\'
+      )
       AND c.embedding IS NOT NULL
     ORDER BY c.embedding <=> $1::text::vector ASC
-    LIMIT $4::int
+    LIMIT $7::int
 )
 SELECT
     tc.chunk_id,
@@ -711,34 +916,42 @@ SELECT
     tc.chunk_index,
     tc.heading_path,
     tc.content,
-    d.title,
-    d.sensitivity,
-    d.metadata,
-    COALESCE(d.index_version, '')::text AS index_version,
+    tc.title,
+    tc.sensitivity,
+    tc.metadata,
+    tc.index_version,
+    tc.space_id,
+    tc.folder_id,
+    tc.source_url,
     tc.distance
 FROM top_chunks tc
-JOIN documents d ON d.id = tc.document_id AND d.tenant_id = $2::text
 ORDER BY tc.distance ASC, tc.chunk_id ASC
 `
 
 type SearchChunksVectorParams struct {
-	QueryVector string   `json:"query_vector"`
-	TenantID    string   `json:"tenant_id"`
-	DataScopes  []string `json:"data_scopes"`
-	TopK        int32    `json:"top_k"`
+	QueryVector      string      `json:"query_vector"`
+	TenantID         string      `json:"tenant_id"`
+	DataScopes       []string    `json:"data_scopes"`
+	SpaceID          pgtype.Text `json:"space_id"`
+	FolderPathPrefix pgtype.Text `json:"folder_path_prefix"`
+	FolderPathLike   pgtype.Text `json:"folder_path_like"`
+	TopK             int32       `json:"top_k"`
 }
 
 type SearchChunksVectorRow struct {
-	ChunkID      string  `json:"chunk_id"`
-	DocumentID   string  `json:"document_id"`
-	ChunkIndex   int32   `json:"chunk_index"`
-	HeadingPath  string  `json:"heading_path"`
-	Content      string  `json:"content"`
-	Title        string  `json:"title"`
-	Sensitivity  string  `json:"sensitivity"`
-	Metadata     []byte  `json:"metadata"`
-	IndexVersion string  `json:"index_version"`
-	Distance     float64 `json:"distance"`
+	ChunkID      string      `json:"chunk_id"`
+	DocumentID   string      `json:"document_id"`
+	ChunkIndex   int32       `json:"chunk_index"`
+	HeadingPath  string      `json:"heading_path"`
+	Content      string      `json:"content"`
+	Title        string      `json:"title"`
+	Sensitivity  string      `json:"sensitivity"`
+	Metadata     []byte      `json:"metadata"`
+	IndexVersion string      `json:"index_version"`
+	SpaceID      string      `json:"space_id"`
+	FolderID     pgtype.Text `json:"folder_id"`
+	SourceUrl    pgtype.Text `json:"source_url"`
+	Distance     float64     `json:"distance"`
 }
 
 func (q *Queries) SearchChunksVector(ctx context.Context, arg SearchChunksVectorParams) ([]SearchChunksVectorRow, error) {
@@ -746,6 +959,9 @@ func (q *Queries) SearchChunksVector(ctx context.Context, arg SearchChunksVector
 		arg.QueryVector,
 		arg.TenantID,
 		arg.DataScopes,
+		arg.SpaceID,
+		arg.FolderPathPrefix,
+		arg.FolderPathLike,
 		arg.TopK,
 	)
 	if err != nil {
@@ -765,6 +981,9 @@ func (q *Queries) SearchChunksVector(ctx context.Context, arg SearchChunksVector
 			&i.Sensitivity,
 			&i.Metadata,
 			&i.IndexVersion,
+			&i.SpaceID,
+			&i.FolderID,
+			&i.SourceUrl,
 			&i.Distance,
 		); err != nil {
 			return nil, err
@@ -812,18 +1031,20 @@ func (q *Queries) SelectDocumentContentHash(ctx context.Context, arg SelectDocum
 }
 
 const selectDocumentForUpdate = `-- name: SelectDocumentForUpdate :one
-SELECT tenant_id, data_scope, content_hash, ingest_status, chunk_count
+SELECT tenant_id, data_scope, space_id, folder_id, content_hash, ingest_status, chunk_count
 FROM documents
 WHERE id = $1::text
 FOR UPDATE
 `
 
 type SelectDocumentForUpdateRow struct {
-	TenantID     string `json:"tenant_id"`
-	DataScope    string `json:"data_scope"`
-	ContentHash  string `json:"content_hash"`
-	IngestStatus string `json:"ingest_status"`
-	ChunkCount   int32  `json:"chunk_count"`
+	TenantID     string      `json:"tenant_id"`
+	DataScope    string      `json:"data_scope"`
+	SpaceID      string      `json:"space_id"`
+	FolderID     pgtype.Text `json:"folder_id"`
+	ContentHash  string      `json:"content_hash"`
+	IngestStatus string      `json:"ingest_status"`
+	ChunkCount   int32       `json:"chunk_count"`
 }
 
 func (q *Queries) SelectDocumentForUpdate(ctx context.Context, id string) (SelectDocumentForUpdateRow, error) {
@@ -832,11 +1053,32 @@ func (q *Queries) SelectDocumentForUpdate(ctx context.Context, id string) (Selec
 	err := row.Scan(
 		&i.TenantID,
 		&i.DataScope,
+		&i.SpaceID,
+		&i.FolderID,
 		&i.ContentHash,
 		&i.IngestStatus,
 		&i.ChunkCount,
 	)
 	return i, err
+}
+
+const updateDocumentChunksDataScope = `-- name: UpdateDocumentChunksDataScope :exec
+UPDATE document_chunks
+SET data_scope = $1::text,
+    updated_at = NOW()
+WHERE document_id = $2::text
+  AND tenant_id = $3::text
+`
+
+type UpdateDocumentChunksDataScopeParams struct {
+	DataScope  string `json:"data_scope"`
+	DocumentID string `json:"document_id"`
+	TenantID   string `json:"tenant_id"`
+}
+
+func (q *Queries) UpdateDocumentChunksDataScope(ctx context.Context, arg UpdateDocumentChunksDataScopeParams) error {
+	_, err := q.db.Exec(ctx, updateDocumentChunksDataScope, arg.DataScope, arg.DocumentID, arg.TenantID)
+	return err
 }
 
 const updateDocumentMetadataOnHashHit = `-- name: UpdateDocumentMetadataOnHashHit :execrows
@@ -955,6 +1197,11 @@ INSERT INTO documents (
     id,
     tenant_id,
     data_scope,
+    space_id,
+    folder_id,
+    source_id,
+    external_id,
+    source_url,
     title,
     content,
     sensitivity,
@@ -974,17 +1221,27 @@ VALUES (
     $4::text,
     $5::text,
     $6::text,
-    $7::text::jsonb,
+    $7::text,
     $8::text,
     $9::text,
     $10::text,
-    $11::int,
+    $11::text,
+    $12::text::jsonb,
+    $13::text,
+    $14::text,
+    $15::text,
+    $16::int,
     'ready',
-    $12::text::vector,
+    $17::text::vector,
     NOW()
 )
 ON CONFLICT (id) DO UPDATE SET
     data_scope = EXCLUDED.data_scope,
+    space_id = EXCLUDED.space_id,
+    folder_id = EXCLUDED.folder_id,
+    source_id = COALESCE(EXCLUDED.source_id, documents.source_id),
+    external_id = COALESCE(EXCLUDED.external_id, documents.external_id),
+    source_url = COALESCE(EXCLUDED.source_url, documents.source_url),
     title = EXCLUDED.title,
     content = EXCLUDED.content,
     sensitivity = EXCLUDED.sensitivity,
@@ -1002,8 +1259,8 @@ ON CONFLICT (id) DO UPDATE SET
     updated_at = NOW()
 WHERE documents.tenant_id = EXCLUDED.tenant_id
   AND (
-      $13::text[] IS NULL
-      OR documents.data_scope = ANY($13::text[])
+      $18::text[] IS NULL
+      OR documents.data_scope = ANY($18::text[])
   )
 `
 
@@ -1011,6 +1268,11 @@ type UpsertParentDocumentParams struct {
 	ID            string      `json:"id"`
 	TenantID      string      `json:"tenant_id"`
 	DataScope     string      `json:"data_scope"`
+	SpaceID       string      `json:"space_id"`
+	FolderID      pgtype.Text `json:"folder_id"`
+	SourceID      pgtype.Text `json:"source_id"`
+	ExternalID    pgtype.Text `json:"external_id"`
+	SourceUrl     pgtype.Text `json:"source_url"`
 	Title         string      `json:"title"`
 	Content       string      `json:"content"`
 	Sensitivity   string      `json:"sensitivity"`
@@ -1028,6 +1290,11 @@ func (q *Queries) UpsertParentDocument(ctx context.Context, arg UpsertParentDocu
 		arg.ID,
 		arg.TenantID,
 		arg.DataScope,
+		arg.SpaceID,
+		arg.FolderID,
+		arg.SourceID,
+		arg.ExternalID,
+		arg.SourceUrl,
 		arg.Title,
 		arg.Content,
 		arg.Sensitivity,

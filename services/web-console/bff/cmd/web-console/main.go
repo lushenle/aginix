@@ -62,6 +62,15 @@ func main() {
 		}
 		promClient = pr
 	}
+	var ingestClient proxy.IngestAgentClient
+	if cfg.Upstream.IngestAgent.Enabled() {
+		ic, icErr := proxy.NewHTTPIngestAgentClient(*cfg.Upstream.IngestAgent)
+		if icErr != nil {
+			logger.Error("ingest_agent_client_init_failed", "error", icErr.Error())
+			os.Exit(1)
+		}
+		ingestClient = ic
+	}
 
 	ctrl, err := server.NewRouterController(
 		cfg,
@@ -70,6 +79,7 @@ func main() {
 		nil,
 		server.WithGateway(gatewayClient),
 		server.WithPrometheus(promClient),
+		server.WithIngestAgent(ingestClient),
 	)
 	if err != nil {
 		logger.Error("router_init_failed", "error", err.Error())

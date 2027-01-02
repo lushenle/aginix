@@ -2,6 +2,7 @@ import type {
   APIKeySecretResponse,
   AuditEventPage,
   AuthConfig,
+  BatchUploadResponse,
   ChatModelProbeResult,
   ControlPlaneRevision,
   ControlPlaneSyncResult,
@@ -12,6 +13,8 @@ import type {
   DocumentStats,
   DocumentUploadResult,
   DocumentUpsertInput,
+  KnowledgeFolderRecord,
+  KnowledgeSpaceRecord,
   DynamicModelProviderRecord,
   DynamicModelProvidersResponse,
   DynamicOidcProviderRecord,
@@ -26,6 +29,10 @@ import type {
   EvalRunSummary,
   EvaluationCaseInput,
   IdentityProjection,
+  IngestProbeResult,
+  IngestSourceCreateInput,
+  IngestSourceRecord,
+  IngestSyncJobRecord,
   ModelPricingRecord,
   ModelsOverviewResponse,
   OpsOverviewResponse,
@@ -481,6 +488,10 @@ export async function fetchKBStats(): Promise<DocumentStats> {
 
 export async function fetchKBDocuments(params: {
   dataScope?: string;
+  spaceId?: string;
+  folderId?: string;
+  includeSubfolders?: boolean;
+  sourceId?: string;
   sensitivity?: string;
   q?: string;
   cursor?: string;
@@ -489,6 +500,10 @@ export async function fetchKBDocuments(params: {
 }): Promise<DocumentPage> {
   const query = new URLSearchParams();
   if (params.dataScope) query.set("data_scope", params.dataScope);
+  if (params.spaceId) query.set("space_id", params.spaceId);
+  if (params.folderId) query.set("folder_id", params.folderId);
+  if (params.includeSubfolders) query.set("include_subfolders", "true");
+  if (params.sourceId) query.set("source_id", params.sourceId);
   if (params.sensitivity) query.set("sensitivity", params.sensitivity);
   if (params.q) query.set("q", params.q);
   if (params.cursor) query.set("cursor", params.cursor);
@@ -534,6 +549,9 @@ export async function upsertKBDocuments(
 export async function uploadKBDocument(params: {
   file: File;
   dataScope: string;
+  spaceId?: string;
+  folderId?: string;
+  sourceUrl?: string;
   sensitivity?: string;
   id?: string;
   title?: string;
@@ -543,6 +561,9 @@ export async function uploadKBDocument(params: {
   const form = new FormData();
   form.append("file", params.file);
   form.append("data_scope", params.dataScope);
+  if (params.spaceId?.trim()) form.append("space_id", params.spaceId.trim());
+  if (params.folderId?.trim()) form.append("folder_id", params.folderId.trim());
+  if (params.sourceUrl?.trim()) form.append("source_url", params.sourceUrl.trim());
   if (params.sensitivity) form.append("sensitivity", params.sensitivity);
   if (params.id?.trim()) form.append("id", params.id.trim());
   if (params.title?.trim()) form.append("title", params.title.trim());
@@ -562,6 +583,127 @@ export async function uploadKBDocument(params: {
     throw await parseError(resp);
   }
   return (await resp.json()) as DocumentUploadResult;
+}
+
+export async function fetchKBSpaces(dataScope?: string): Promise<KnowledgeSpaceRecord[]> {
+  const query = new URLSearchParams();
+  if (dataScope) query.set("data_scope", dataScope);
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  const resp = await fetch(`/api/kb/spaces${suffix}`, {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  const data = (await resp.json()) as { items?: KnowledgeSpaceRecord[] };
+  return data.items ?? [];
+}
+
+export async function createKBSpace(payload: {
+  data_scope: string;
+  name: string;
+  description?: string;
+  default_sensitivity?: string;
+}): Promise<KnowledgeSpaceRecord> {
+  const resp = await fetch("/api/kb/spaces", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  return (await resp.json()) as KnowledgeSpaceRecord;
+}
+
+export async function deleteKBSpace(spaceId: string): Promise<void> {
+  const resp = await fetch(`/api/kb/spaces/${encodeURIComponent(spaceId)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+}
+
+export async function fetchKBFolders(spaceId: string): Promise<KnowledgeFolderRecord[]> {
+  const resp = await fetch(`/api/kb/spaces/${encodeURIComponent(spaceId)}/folders`, {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  const data = (await resp.json()) as { items?: KnowledgeFolderRecord[] };
+  return data.items ?? [];
+}
+
+export async function createKBFolder(
+  spaceId: string,
+  payload: { name: string; parent_id?: string | null },
+): Promise<KnowledgeFolderRecord> {
+  const resp = await fetch(`/api/kb/spaces/${encodeURIComponent(spaceId)}/folders`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  return (await resp.json()) as KnowledgeFolderRecord;
+}
+
+export async function renameKBFolder(
+  spaceId: string,
+  folderId: string,
+  name: string,
+): Promise<KnowledgeFolderRecord> {
+  const resp = await fetch(
+    `/api/kb/spaces/${encodeURIComponent(spaceId)}/folders/${encodeURIComponent(folderId)}`,
+    {
+      method: "PATCH",
+      credentials: "same-origin",
+      headers: buildWriteHeaders(),
+      body: JSON.stringify({ name }),
+    },
+  );
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  return (await resp.json()) as KnowledgeFolderRecord;
+}
+
+export async function deleteKBFolder(spaceId: string, folderId: string): Promise<void> {
+  const resp = await fetch(
+    `/api/kb/spaces/${encodeURIComponent(spaceId)}/folders/${encodeURIComponent(folderId)}`,
+    {
+      method: "DELETE",
+      credentials: "same-origin",
+      headers: buildWriteHeaders(),
+    },
+  );
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+}
+
+export async function moveKBDocumentLocation(
+  docId: string,
+  payload: { space_id: string; folder_id?: string | null },
+): Promise<void> {
+  const resp = await fetch(`/api/kb/documents/${encodeURIComponent(docId)}/location`, {
+    method: "PATCH",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
 }
 
 export async function deleteKBDocument(docId: string): Promise<DeleteDocumentResult> {
@@ -1388,4 +1530,111 @@ export async function deleteEvalRun(
   });
   if (!resp.ok) throw await parseError(resp);
   return (await resp.json()) as { deleted: boolean; run_id: string };
+}
+
+export async function fetchKBSources(): Promise<IngestSourceRecord[]> {
+  const resp = await fetch("/api/kb/sources", {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  const data = (await resp.json()) as { items?: IngestSourceRecord[] };
+  return data.items ?? [];
+}
+
+export async function createKBSource(
+  payload: IngestSourceCreateInput,
+): Promise<IngestSourceRecord> {
+  const resp = await fetch("/api/kb/sources", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as IngestSourceRecord;
+}
+
+export async function deleteKBSource(
+  sourceId: string,
+): Promise<{ status: string; source_id: string }> {
+  const resp = await fetch(`/api/kb/sources/${encodeURIComponent(sourceId)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { status: string; source_id: string };
+}
+
+export async function probeKBSource(sourceId: string): Promise<IngestProbeResult> {
+  const resp = await fetch(`/api/kb/sources/${encodeURIComponent(sourceId)}/probe`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as IngestProbeResult;
+}
+
+export async function triggerKBSourceSync(sourceId: string): Promise<IngestSyncJobRecord> {
+  const resp = await fetch(`/api/kb/sources/${encodeURIComponent(sourceId)}/sync`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as IngestSyncJobRecord;
+}
+
+export async function fetchKBSyncJobs(
+  sourceId?: string,
+  limit = 20,
+): Promise<IngestSyncJobRecord[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (sourceId) params.set("source_id", sourceId);
+  const resp = await fetch(`/api/kb/sync-jobs?${params.toString()}`, {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  const data = (await resp.json()) as { items?: IngestSyncJobRecord[] };
+  return data.items ?? [];
+}
+
+export async function cancelKBSyncJob(
+  jobId: string,
+): Promise<{ status: string; job_id: string }> {
+  const resp = await fetch(`/api/kb/sync-jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { status: string; job_id: string };
+}
+
+export async function uploadKBBatchFiles(params: {
+  files: File[];
+  dataScope: string;
+  spaceId: string;
+  folderId?: string;
+}): Promise<BatchUploadResponse> {
+  const form = new FormData();
+  for (const file of params.files) {
+    form.append("files", file);
+  }
+  form.append("data_scope", params.dataScope);
+  form.append("space_id", params.spaceId);
+  if (params.folderId?.trim()) {
+    form.append("folder_id", params.folderId.trim());
+  }
+  const resp = await fetch("/api/kb/upload-batch", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildMultipartHeaders(),
+    body: form,
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as BatchUploadResponse;
 }

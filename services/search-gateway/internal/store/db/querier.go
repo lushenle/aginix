@@ -14,17 +14,22 @@ type Querier interface {
 	AggregateTokenUsageByDate(ctx context.Context, arg AggregateTokenUsageByDateParams) ([]AggregateTokenUsageByDateRow, error)
 	AggregateTokenUsageByModel(ctx context.Context, arg AggregateTokenUsageByModelParams) ([]AggregateTokenUsageByModelRow, error)
 	CancelEmbeddingJob(ctx context.Context, jobID string) error
+	CascadeRenameChildFolderPaths(ctx context.Context, arg CascadeRenameChildFolderPathsParams) error
 	ClaimEmbeddingJob(ctx context.Context, arg ClaimEmbeddingJobParams) (EmbeddingJob, error)
 	ClearOrgMappings(ctx context.Context) error
 	CompleteEmbeddingJob(ctx context.Context, arg CompleteEmbeddingJobParams) (int64, error)
 	CountAuditEvents(ctx context.Context, arg CountAuditEventsParams) (int64, error)
+	CountChildFolders(ctx context.Context, arg CountChildFoldersParams) (int64, error)
 	CountChunksForEmbedding(ctx context.Context, arg CountChunksForEmbeddingParams) (int32, error)
 	CountDocumentChunksByDocument(ctx context.Context, arg CountDocumentChunksByDocumentParams) (CountDocumentChunksByDocumentRow, error)
 	CountDocumentsByScope(ctx context.Context, arg CountDocumentsByScopeParams) ([]CountDocumentsByScopeRow, error)
 	CountDocumentsBySensitivity(ctx context.Context, arg CountDocumentsBySensitivityParams) ([]CountDocumentsBySensitivityRow, error)
 	CountDocumentsByTenant(ctx context.Context, arg CountDocumentsByTenantParams) (int64, error)
+	CountDocumentsInFolder(ctx context.Context, arg CountDocumentsInFolderParams) (int64, error)
+	CountDocumentsInSpace(ctx context.Context, arg CountDocumentsInSpaceParams) (int64, error)
 	CountEvalDatasetsByTenant(ctx context.Context, tenantID string) (int32, error)
 	CountEvalRunsByTenant(ctx context.Context, arg CountEvalRunsByTenantParams) (int32, error)
+	CountFoldersInSpace(ctx context.Context, arg CountFoldersInSpaceParams) (int64, error)
 	CreateEmbeddingJob(ctx context.Context, arg CreateEmbeddingJobParams) (EmbeddingJob, error)
 	DeleteDocument(ctx context.Context, arg DeleteDocumentParams) (int64, error)
 	DeleteDocumentChunks(ctx context.Context, documentID string) error
@@ -33,15 +38,22 @@ type Querier interface {
 	DeleteEvalDataset(ctx context.Context, arg DeleteEvalDatasetParams) (int64, error)
 	DeleteEvalRun(ctx context.Context, arg DeleteEvalRunParams) (int64, error)
 	DeleteExpiredTraceSpans(ctx context.Context, cutoff time.Time) (int64, error)
+	DeleteKnowledgeFolder(ctx context.Context, arg DeleteKnowledgeFolderParams) (int64, error)
+	DeleteKnowledgeSpace(ctx context.Context, arg DeleteKnowledgeSpaceParams) (int64, error)
 	DeletePromptProfile(ctx context.Context, profileID string) (int64, error)
 	EnsureTenantExists(ctx context.Context, tenantID string) error
 	FailExpiredMaxAttemptEmbeddingJobs(ctx context.Context) error
+	FindDocumentIDBySourceExternalID(ctx context.Context, arg FindDocumentIDBySourceExternalIDParams) (string, error)
 	GetAPIKey(ctx context.Context, keyID string) (TenantApiKey, error)
 	GetControlPlaneRevision(ctx context.Context, revision int64) (ControlPlaneRevision, error)
+	GetDefaultKnowledgeSpace(ctx context.Context, arg GetDefaultKnowledgeSpaceParams) (KnowledgeSpace, error)
 	GetDocumentByTenant(ctx context.Context, arg GetDocumentByTenantParams) (GetDocumentByTenantRow, error)
 	GetEmbeddingJob(ctx context.Context, jobID string) (EmbeddingJob, error)
 	GetEvalDatasetOwner(ctx context.Context, datasetID string) (string, error)
 	GetEvalRunByTenant(ctx context.Context, arg GetEvalRunByTenantParams) (GetEvalRunByTenantRow, error)
+	GetKnowledgeFolder(ctx context.Context, arg GetKnowledgeFolderParams) (KnowledgeFolder, error)
+	GetKnowledgeFolderByPath(ctx context.Context, arg GetKnowledgeFolderByPathParams) (KnowledgeFolder, error)
+	GetKnowledgeSpace(ctx context.Context, arg GetKnowledgeSpaceParams) (GetKnowledgeSpaceRow, error)
 	GetLatestControlPlaneRevision(ctx context.Context) (int64, error)
 	GetMaxOrgMappingRevision(ctx context.Context) (int64, error)
 	GetObservabilitySettings(ctx context.Context) (GetObservabilitySettingsRow, error)
@@ -51,9 +63,13 @@ type Querier interface {
 	InsertAuditEvent(ctx context.Context, arg InsertAuditEventParams) error
 	InsertControlPlaneAuditEvent(ctx context.Context, arg InsertControlPlaneAuditEventParams) error
 	InsertControlPlaneRevision(ctx context.Context, arg InsertControlPlaneRevisionParams) (int64, error)
+	InsertDefaultKnowledgeSpaceIgnoreConflict(ctx context.Context, arg InsertDefaultKnowledgeSpaceIgnoreConflictParams) error
 	InsertDocumentChunk(ctx context.Context, arg InsertDocumentChunkParams) error
 	InsertEvalDataset(ctx context.Context, arg InsertEvalDatasetParams) (InsertEvalDatasetRow, error)
 	InsertEvalRun(ctx context.Context, arg InsertEvalRunParams) (InsertEvalRunRow, error)
+	InsertKnowledgeFolder(ctx context.Context, arg InsertKnowledgeFolderParams) (KnowledgeFolder, error)
+	InsertKnowledgeFolderIgnoreConflict(ctx context.Context, arg InsertKnowledgeFolderIgnoreConflictParams) error
+	InsertKnowledgeSpace(ctx context.Context, arg InsertKnowledgeSpaceParams) (KnowledgeSpace, error)
 	InsertOrgMapping(ctx context.Context, arg InsertOrgMappingParams) (OrgTenantMapping, error)
 	InsertTokenUsageBatch(ctx context.Context, arg []InsertTokenUsageBatchParams) *InsertTokenUsageBatchBatchResults
 	InsertTraceSpansBatch(ctx context.Context, arg []InsertTraceSpansBatchParams) *InsertTraceSpansBatchBatchResults
@@ -70,6 +86,8 @@ type Querier interface {
 	ListEmbeddingJobs(ctx context.Context, arg ListEmbeddingJobsParams) ([]EmbeddingJob, error)
 	ListEvalDatasetsByTenant(ctx context.Context, arg ListEvalDatasetsByTenantParams) ([]EvalDataset, error)
 	ListEvalRunsByTenant(ctx context.Context, arg ListEvalRunsByTenantParams) ([]ListEvalRunsByTenantRow, error)
+	ListKnowledgeFoldersBySpace(ctx context.Context, arg ListKnowledgeFoldersBySpaceParams) ([]ListKnowledgeFoldersBySpaceRow, error)
+	ListKnowledgeSpaces(ctx context.Context, arg ListKnowledgeSpacesParams) ([]ListKnowledgeSpacesRow, error)
 	ListModelPricing(ctx context.Context) ([]ModelPricing, error)
 	ListOrgMappings(ctx context.Context) ([]OrgTenantMapping, error)
 	ListPromptProfiles(ctx context.Context) ([]PromptProfile, error)
@@ -83,13 +101,17 @@ type Querier interface {
 	LockDynamicModelProvider(ctx context.Context, providerID string) (LockDynamicModelProviderRow, error)
 	LockDynamicOidcProvider(ctx context.Context, providerID string) (LockDynamicOidcProviderRow, error)
 	LockEvalDataset(ctx context.Context, datasetID string) (LockEvalDatasetRow, error)
+	LockKnowledgeFolderForUpdate(ctx context.Context, arg LockKnowledgeFolderForUpdateParams) (KnowledgeFolder, error)
+	LockKnowledgeSpaceForUpdate(ctx context.Context, arg LockKnowledgeSpaceForUpdateParams) (KnowledgeSpace, error)
 	LockObservabilitySettingsRevision(ctx context.Context) (int64, error)
 	LockPromptProfileRevision(ctx context.Context, profileID string) (int64, error)
 	LockTenantPolicyRevision(ctx context.Context, tenantID string) (int64, error)
 	LockTenantRevision(ctx context.Context, tenantID string) (int64, error)
 	LockTenantStatusForShare(ctx context.Context, tenantID string) (string, error)
+	MoveDocumentLocation(ctx context.Context, arg MoveDocumentLocationParams) (int64, error)
 	PickNextClaimableEmbeddingJob(ctx context.Context) (string, error)
 	RecoverInterruptedEmbeddingJobs(ctx context.Context) (int64, error)
+	RenameKnowledgeFolder(ctx context.Context, arg RenameKnowledgeFolderParams) (KnowledgeFolder, error)
 	RenewEmbeddingJobLease(ctx context.Context, arg RenewEmbeddingJobLeaseParams) (int64, error)
 	RescheduleOrFailEmbeddingJob(ctx context.Context, arg RescheduleOrFailEmbeddingJobParams) (int64, error)
 	RevokeAPIKey(ctx context.Context, arg RevokeAPIKeyParams) (TenantApiKey, error)
@@ -99,10 +121,12 @@ type Querier interface {
 	SelectDocumentContentHash(ctx context.Context, arg SelectDocumentContentHashParams) (SelectDocumentContentHashRow, error)
 	SelectDocumentForUpdate(ctx context.Context, id string) (SelectDocumentForUpdateRow, error)
 	UpdateChunkEmbedding(ctx context.Context, arg UpdateChunkEmbeddingParams) error
+	UpdateDocumentChunksDataScope(ctx context.Context, arg UpdateDocumentChunksDataScopeParams) error
 	UpdateDocumentEmbedding(ctx context.Context, arg UpdateDocumentEmbeddingParams) error
 	UpdateDocumentEmbeddingIfNull(ctx context.Context, arg UpdateDocumentEmbeddingIfNullParams) error
 	UpdateDocumentMetadataOnHashHit(ctx context.Context, arg UpdateDocumentMetadataOnHashHitParams) (int64, error)
 	UpdateEvalDataset(ctx context.Context, arg UpdateEvalDatasetParams) (UpdateEvalDatasetRow, error)
+	UpdateKnowledgeSpace(ctx context.Context, arg UpdateKnowledgeSpaceParams) (KnowledgeSpace, error)
 	UpsertDocument(ctx context.Context, arg UpsertDocumentParams) (int64, error)
 	UpsertDynamicModelProvider(ctx context.Context, arg UpsertDynamicModelProviderParams) (DynamicModelProvider, error)
 	UpsertDynamicOidcProvider(ctx context.Context, arg UpsertDynamicOidcProviderParams) (DynamicOidcProvider, error)

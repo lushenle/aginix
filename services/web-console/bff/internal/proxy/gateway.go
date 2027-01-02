@@ -104,6 +104,17 @@ type TraceGatewayClient interface {
 	GetTrace(ctx context.Context, traceID, lockedTenantFP, requestID, reqTraceID string) (RawResponse, error)
 }
 
+// KnowledgeSpaceGatewayClient is an optional extension implemented by HTTPGatewayClient for
+// business-domain knowledge spaces, hierarchical folders, and document location moves.
+type KnowledgeSpaceGatewayClient interface {
+	DoKnowledgeSpace(
+		ctx context.Context,
+		method, path, rawQuery string,
+		body []byte,
+		requestID, traceID string,
+	) (RawResponse, error)
+}
+
 // HTTPGatewayClient implements GatewayClient over strict TLS 1.2+ HTTPS with host allowlisting.
 type HTTPGatewayClient struct {
 	baseURL            string
@@ -470,6 +481,27 @@ func (c *HTTPGatewayClient) DeleteDocument(ctx context.Context, docID, tenantID 
 	req, err := c.newRequest(ctx, http.MethodDelete, "/v1/documents/"+url.PathEscape(docID), q.Encode(), nil, c.searchAPIKey, requestID, traceID)
 	if err != nil {
 		return RawResponse{}, err
+	}
+	return c.doRaw(req)
+}
+
+// DoKnowledgeSpace forwards a knowledge space/folder/location request to search-gateway under SearchAPIKey.
+func (c *HTTPGatewayClient) DoKnowledgeSpace(
+	ctx context.Context,
+	method, path, rawQuery string,
+	body []byte,
+	requestID, traceID string,
+) (RawResponse, error) {
+	var reader io.Reader
+	if len(body) > 0 {
+		reader = bytes.NewReader(body)
+	}
+	req, err := c.newRequest(ctx, method, path, rawQuery, reader, c.searchAPIKey, requestID, traceID)
+	if err != nil {
+		return RawResponse{}, err
+	}
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	return c.doRaw(req)
 }

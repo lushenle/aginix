@@ -795,6 +795,47 @@ pub(crate) fn parse_search_request(
             ))
         }
     };
+    let space_id = match object.get("space_id") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > 128 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+                return Err(AginixError::InvalidRequest(
+                    "space_id must be <= 128 chars without control characters".into(),
+                ));
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        _ => {
+            return Err(AginixError::InvalidRequest(
+                "space_id must be a string".into(),
+            ))
+        }
+    };
+    let folder_path_prefix = match object.get("folder_path_prefix") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > 512 || trimmed.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(AginixError::InvalidRequest(
+                    "folder_path_prefix must be <= 512 chars without control characters".into(),
+                ));
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        _ => {
+            return Err(AginixError::InvalidRequest(
+                "folder_path_prefix must be a string".into(),
+            ))
+        }
+    };
     let data_scopes = match object.get("data_scopes") {
         None | Some(JsonValue::Null) => None,
         Some(JsonValue::Array(items)) => {
@@ -872,6 +913,8 @@ pub(crate) fn parse_search_request(
         limit,
         answer_mode,
         data_scopes,
+        space_id,
+        folder_path_prefix,
         budget,
         deadline,
         body_bytes: body.len(),
@@ -1221,7 +1264,7 @@ pub(crate) fn endpoint_request_for_search(
         method: EndpointMethod::Post,
         path: "/v1/search".into(),
         security,
-        body: EndpointBody::Search(search),
+        body: EndpointBody::Search(Box::new(search)),
     }
 }
 
@@ -1293,6 +1336,12 @@ pub(crate) fn search_response_json(response: &crate::PublicSearchResponse) -> St
         id: &'a str,
         title: &'a str,
         content: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        space_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        folder_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source_url: Option<&'a str>,
         metadata: &'a BTreeMap<String, String>,
         score: f32,
     }
@@ -1361,6 +1410,9 @@ pub(crate) fn search_response_json(response: &crate::PublicSearchResponse) -> St
                 id: &hit.document.id,
                 title: &hit.document.title,
                 content: &hit.document.content,
+                space_id: hit.document.space_id.as_deref(),
+                folder_id: hit.document.folder_id.as_deref(),
+                source_url: hit.document.source_url.as_deref(),
                 metadata: &hit.document.metadata,
                 score: if hit.score.is_finite() {
                     hit.score
@@ -1403,6 +1455,12 @@ pub(crate) fn search_stream_event_sse_frame(event: &crate::PublicSearchStreamEve
         id: &'a str,
         title: &'a str,
         content: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        space_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        folder_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source_url: Option<&'a str>,
         metadata: &'a BTreeMap<String, String>,
         score: f32,
     }
@@ -1459,6 +1517,9 @@ pub(crate) fn search_stream_event_sse_frame(event: &crate::PublicSearchStreamEve
                     id: &hit.document.id,
                     title: &hit.document.title,
                     content: &hit.document.content,
+                    space_id: hit.document.space_id.as_deref(),
+                    folder_id: hit.document.folder_id.as_deref(),
+                    source_url: hit.document.source_url.as_deref(),
                     metadata: &hit.document.metadata,
                     score: if hit.score.is_finite() {
                         hit.score

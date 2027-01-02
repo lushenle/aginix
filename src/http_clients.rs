@@ -2186,15 +2186,33 @@ fn build_https_client(
 }
 
 fn search_request_json(request: &RetrievalBackendRequest) -> String {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "query": request.query,
         "tenant_id": request.tenant_id,
         "data_scopes": request.data_scopes,
         "policy_version": request.policy_version,
         "page_size": request.page_size,
         "page_token": request.page_token,
-    })
-    .to_string()
+    });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(space_id) = request.space_id.as_deref().filter(|v| !v.is_empty()) {
+            obj.insert(
+                "space_id".into(),
+                serde_json::Value::String(space_id.into()),
+            );
+        }
+        if let Some(prefix) = request
+            .folder_path_prefix
+            .as_deref()
+            .filter(|v| !v.is_empty())
+        {
+            obj.insert(
+                "folder_path_prefix".into(),
+                serde_json::Value::String(prefix.into()),
+            );
+        }
+    }
+    body.to_string()
 }
 
 fn parse_search_hit(
@@ -2219,6 +2237,10 @@ fn parse_search_hit(
         Some("restricted") => DataSensitivity::Restricted,
         Some(_) => return Err(protocol_error("search document sensitivity is invalid")),
     };
+    let space_id = optional_string(document, "space_id")?.filter(|v| !v.trim().is_empty());
+    let folder_id = optional_string(document, "folder_id")?.filter(|v| !v.trim().is_empty());
+    let source_url =
+        crate::model::sanitize_https_source_url(optional_string(document, "source_url")?);
     let metadata = match document.get("metadata") {
         None | Some(JsonValue::Null) => BTreeMap::new(),
         Some(JsonValue::Object(values)) => values
@@ -2263,6 +2285,9 @@ fn parse_search_hit(
             title,
             content,
             sensitivity,
+            space_id,
+            folder_id,
+            source_url,
             metadata,
         },
         score,
@@ -3082,6 +3107,8 @@ mod tests {
             query: "rust".into(),
             tenant_id: "tenant-a".into(),
             data_scopes: vec!["docs".into()],
+            space_id: None,
+            folder_path_prefix: None,
             policy_version: "v1".into(),
             page_size: 5,
             page_token: None,
@@ -3606,6 +3633,9 @@ mod tests {
                 title: format!("Doc {id}"),
                 content: format!("Body for {id}"),
                 sensitivity: DataSensitivity::Internal,
+                space_id: None,
+                folder_id: None,
+                source_url: None,
                 metadata: BTreeMap::from([("parent_document_id".into(), format!("parent-{id}"))]),
             },
             score,

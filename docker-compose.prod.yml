@@ -8,10 +8,10 @@
 # Usage:
 #   docker compose --env-file deploy/docker/.env \
 #     -f docker-compose.yml -f docker-compose.observability.yml -f docker-compose.prod.yml \
-#     --profile console --profile observability pull
+#     --profile console --profile observability --profile ingest pull
 #   docker compose --env-file deploy/docker/.env \
 #     -f docker-compose.yml -f docker-compose.observability.yml -f docker-compose.prod.yml \
-#     --profile console --profile observability up -d --no-build
+#     --profile console --profile observability --profile ingest up -d --no-build
 
 services:
   redis:
@@ -37,6 +37,11 @@ services:
     mem_limit: 256m
     ports: !override
       - "127.0.0.1:${WEB_CONSOLE_PORT:-8090}:8090"
+
+  ingest-agent:
+    image: ghcr.io/${GHCR_OWNER:-lushenle}/aginix-ingest-agent:${IMAGE_TAG:-latest}
+    mem_limit: 256m
+    cpus: "0.5"
 
   otel-collector:
     mem_limit: 192m
