@@ -706,3 +706,234 @@ func (h *Handler) handleRevokeAPIKey(c *gin.Context) {
 		"global_revision": globalRev,
 	})
 }
+
+func (h *Handler) handleGetObservabilitySettings(c *gin.Context) {
+	settings, err := h.cpStore.GetObservabilitySettings(c.Request.Context())
+	if err != nil {
+		writeControlPlaneError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"observability": settings})
+}
+
+type upsertObservabilityRequest struct {
+	TraceSampleRatio     float64 `json:"trace_sample_ratio"`
+	SlowQueryThresholdMs int     `json:"slow_query_threshold_ms"`
+	ExpectedRevision     *int64  `json:"expected_revision"`
+	ChangeSummary        string  `json:"change_summary"`
+}
+
+func (h *Handler) handleUpsertObservabilitySettings(c *gin.Context) {
+	raw, ok := h.readBoundedBodyWithLimit(c, maxControlPlaneBodyBytes)
+	if !ok {
+		return
+	}
+	var req upsertObservabilityRequest
+	if err := decodeStrictJSON(raw, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
+		return
+	}
+	actor := actorFromHeaders(c, req.ChangeSummary)
+	saved, rev, err := h.cpStore.UpsertObservabilitySettings(
+		c.Request.Context(),
+		store.RuntimeObservabilitySettings{
+			TraceSampleRatio:     req.TraceSampleRatio,
+			SlowQueryThresholdMs: req.SlowQueryThresholdMs,
+		},
+		req.ExpectedRevision,
+		actor,
+	)
+	if err != nil {
+		writeControlPlaneError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"observability": saved, "global_revision": rev})
+}
+
+func (h *Handler) handleListDynamicModelProviders(c *gin.Context) {
+	items, err := h.cpStore.ListDynamicModelProviders(c.Request.Context(), false)
+	if err != nil {
+		writeControlPlaneError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"encryption_configured": h.cfg.ControlPlane.ProviderSecretsEnabled(),
+		"items":                 items,
+	})
+}
+
+type upsertDynamicModelProviderRequest struct {
+	DisplayName      string   `json:"display_name"`
+	Endpoint         string   `json:"endpoint"`
+	AllowedHosts     []string `json:"allowed_hosts"`
+	DefaultModel     string   `json:"default_model"`
+	AllowedModels    []string `json:"allowed_models"`
+	TimeoutSecs      int      `json:"timeout_secs"`
+	APIKey           string   `json:"api_key"`
+	Enabled          *bool    `json:"enabled"`
+	ExpectedRevision *int64   `json:"expected_revision"`
+	ChangeSummary    string   `json:"change_summary"`
+}
+
+func (h *Handler) handleUpsertDynamicModelProvider(c *gin.Context) {
+	if !h.cfg.ControlPlane.ProviderSecretsEnabled() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider_secrets_key_not_configured"})
+		return
+	}
+	pid := strings.TrimSpace(c.Param("provider_id"))
+	raw, ok := h.readBoundedBodyWithLimit(c, maxControlPlaneBodyBytes)
+	if !ok {
+		return
+	}
+	var req upsertDynamicModelProviderRequest
+	if err := decodeStrictJSON(raw, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
+		return
+	}
+	var cipherText string
+	if strings.TrimSpace(req.APIKey) != "" {
+		sealed, err := store.SealProviderSecret(h.cfg.ControlPlane.ProviderSecretsAESKey, "model_provider", pid, strings.TrimSpace(req.APIKey))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_secret"})
+			return
+		}
+		cipherText = sealed
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	actor := actorFromHeaders(c, req.ChangeSummary)
+	saved, globalRev, err := h.cpStore.UpsertDynamicModelProvider(
+		c.Request.Context(),
+		store.DynamicModelProviderRecord{
+			ProviderID:       pid,
+			DisplayName:      req.DisplayName,
+			Endpoint:         req.Endpoint,
+			AllowedHosts:     req.AllowedHosts,
+			DefaultModel:     req.DefaultModel,
+			AllowedModels:    req.AllowedModels,
+			TimeoutSecs:      req.TimeoutSecs,
+			APIKeyCiphertext: cipherText,
+			Enabled:          enabled,
+		},
+		req.ExpectedRevision,
+		actor,
+	)
+	if err != nil {
+		writeControlPlaneError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"provider": saved.RedactedCopy(), "global_revision": globalRev})
+}
+
+func (h *Handler) handleDeleteDynamicModelProvider(c *gin.Context) {
+	if !h.cfg.ControlPlane.ProviderSecretsEnabled() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider_secrets_key_not_configured"})
+		return
+	}
+	pid := strings.TrimSpace(c.Param("provider_id"))
+	actor := actorFromHeaders(c, "delete dynamic model provider "+pid)
+	globalRev, err := h.cpStore.DeleteDynamicModelProvider(c.Request.Context(), pid, actor)
+	if err != nil {
+		writeControlPlaneError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"deleted": true, "provider_id": pid, "global_revision": globalRev})
+}
+
+func (h *Handler) handleListDynamicOidcProviders(c *gin.Context) {
+	items, err := h.cpStore.ListDynamicOidcProviders(c.Request.Context(), false)
+	if err != nil {
+		writeControlPlaneError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"encryption_configured": h.cfg.ControlPlane.ProviderSecretsEnabled(),
+		"items":                 items,
+	})
+}
+
+type upsertDynamicOidcProviderRequest struct {
+	DisplayName      string   `json:"display_name"`
+	Issuer           string   `json:"issuer"`
+	ClientID         string   `json:"client_id"`
+	ClientSecret     string   `json:"client_secret"`
+	RedirectURI      string   `json:"redirect_uri"`
+	AllowedHosts     []string `json:"allowed_hosts"`
+	Scopes           []string `json:"scopes"`
+	GroupsClaim      string   `json:"groups_claim"`
+	Enabled          *bool    `json:"enabled"`
+	ExpectedRevision *int64   `json:"expected_revision"`
+	ChangeSummary    string   `json:"change_summary"`
+}
+
+func (h *Handler) handleUpsertDynamicOidcProvider(c *gin.Context) {
+	if !h.cfg.ControlPlane.ProviderSecretsEnabled() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider_secrets_key_not_configured"})
+		return
+	}
+	pid := strings.TrimSpace(c.Param("provider_id"))
+	raw, ok := h.readBoundedBodyWithLimit(c, maxControlPlaneBodyBytes)
+	if !ok {
+		return
+	}
+	var req upsertDynamicOidcProviderRequest
+	if err := decodeStrictJSON(raw, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
+		return
+	}
+	var cipherText string
+	if strings.TrimSpace(req.ClientSecret) != "" {
+		sealed, err := store.SealProviderSecret(h.cfg.ControlPlane.ProviderSecretsAESKey, "oidc_provider", pid, strings.TrimSpace(req.ClientSecret))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_secret"})
+			return
+		}
+		cipherText = sealed
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	actor := actorFromHeaders(c, req.ChangeSummary)
+	saved, globalRev, err := h.cpStore.UpsertDynamicOidcProvider(
+		c.Request.Context(),
+		store.DynamicOidcProviderRecord{
+			ProviderID:             pid,
+			DisplayName:            req.DisplayName,
+			Issuer:                 req.Issuer,
+			ClientID:               req.ClientID,
+			ClientSecretCiphertext: cipherText,
+			RedirectURI:            req.RedirectURI,
+			AllowedHosts:           req.AllowedHosts,
+			Scopes:                 req.Scopes,
+			GroupsClaim:            req.GroupsClaim,
+			Enabled:                enabled,
+		},
+		req.ExpectedRevision,
+		actor,
+	)
+	if err != nil {
+		writeControlPlaneError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"provider": saved.RedactedCopy(), "global_revision": globalRev})
+}
+
+func (h *Handler) handleDeleteDynamicOidcProvider(c *gin.Context) {
+	if !h.cfg.ControlPlane.ProviderSecretsEnabled() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider_secrets_key_not_configured"})
+		return
+	}
+	pid := strings.TrimSpace(c.Param("provider_id"))
+	actor := actorFromHeaders(c, "delete dynamic oidc provider "+pid)
+	globalRev, err := h.cpStore.DeleteDynamicOidcProvider(c.Request.Context(), pid, actor)
+	if err != nil {
+		writeControlPlaneError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"deleted": true, "provider_id": pid, "global_revision": globalRev})
+}

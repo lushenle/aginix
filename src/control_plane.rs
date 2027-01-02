@@ -15,22 +15,124 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use aes_gcm::{
+    aead::{Aead, KeyInit, Payload},
+    Aes256Gcm, Nonce,
+};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use reqwest::Url;
 use tokio::{sync::Notify, task::JoinHandle};
 
 use crate::{
+    async_ports::{AsyncReranker, BoxFuture},
     github_auth::{
         GitHubClaimMapper, GitHubClaims, GitHubIdentityMapper, GitHubOrganizationMapping,
     },
     http_clients::load_ca_certificates,
+    otel::ObservabilityExporter,
     secrets::{EnvFileSecretProvider, SecretRef},
     token_budget::{BudgetExceededAction, TenantTokenBudget},
     wire::{parse_json, JsonValue},
-    AdapterError, AdapterErrorKind, AginixError, AuthenticatedIdentity, Budget,
-    DataGovernancePolicy, DataSensitivity, QuotaPolicy, Result,
+    AdapterError, AdapterErrorKind, AginixError, AuthenticatedIdentity, Budget, CancellationToken,
+    DataGovernancePolicy, DataSensitivity, ExecutionContext, QuotaPolicy, Result, SearchHit,
+    SearchRequest,
 };
 
 const MAX_SNAPSHOT_BODY_BYTES: usize = 2 * 1024 * 1024;
+const PROVIDER_SECRET_CIPHERTEXT_PREFIX: &str = "v1:";
+const PROVIDER_SECRET_NONCE_BYTES: usize = 12;
+const PROVIDER_SECRET_TAG_BYTES: usize = 16;
+
+/// Allowlist-validated per-request experiment overrides scoped to a single `POST /v1/eval/compare`
+/// execution via [`with_eval_compare_overrides`].
+///
+/// Keeps Layer 1 core types (`SearchRequest`, `ExecutionContext`, `SynthesisContext`) completely
+/// independent of control-plane routing and experiment parameters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvalCompareOverrides {
+    /// Optional registered chat provider identifier override.
+    pub chat_provider_id: Option<String>,
+    /// Optional allowlisted chat model override.
+    pub chat_model: Option<String>,
+    /// Optional registered prompt profile identifier override.
+    pub prompt_profile_id: Option<String>,
+    /// Optional per-request reranker enable/disable override.
+    pub reranker_enabled: Option<bool>,
+    /// Optional per-request reranker top-N override (`1..=100`).
+    pub reranker_top_n: Option<usize>,
+}
+
+tokio::task_local! {
+    static ACTIVE_EVAL_COMPARE_OVERRIDES: EvalCompareOverrides;
+}
+
+/// Executes `fut` with `overrides` bound to the current Tokio task for `POST /v1/eval/compare`.
+pub async fn with_eval_compare_overrides<F, T>(overrides: EvalCompareOverrides, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    ACTIVE_EVAL_COMPARE_OVERRIDES.scope(overrides, fut).await
+}
+
+/// Returns the active [`EvalCompareOverrides`] for the current Tokio task, if any.
+pub fn current_eval_compare_overrides() -> Option<EvalCompareOverrides> {
+    ACTIVE_EVAL_COMPARE_OVERRIDES.try_with(Clone::clone).ok()
+}
+
+/// Decrypts a dynamic provider secret sealed by `search-gateway` using AES-256-GCM
+/// with domain-separated AAD (`provider_secret_v1|<kind>|<provider_id>`).
+///
+/// Ciphertext format: `"v1:" + base64_std(12B_nonce || ciphertext || 16B_gcm_tag)`.
+pub fn open_provider_secret(
+    key: &[u8; 32],
+    kind: &str,
+    provider_id: &str,
+    sealed: &str,
+) -> Result<String> {
+    if kind.trim().is_empty() || provider_id.trim().is_empty() {
+        return Err(AginixError::InvalidRequest(
+            "provider secret decryption requires non-empty kind and provider_id".into(),
+        ));
+    }
+    let Some(encoded) = sealed.strip_prefix(PROVIDER_SECRET_CIPHERTEXT_PREFIX) else {
+        return Err(AginixError::InvalidRequest(
+            "provider secret ciphertext missing v1 prefix".into(),
+        ));
+    };
+    let raw = BASE64_STANDARD.decode(encoded).map_err(|_| {
+        AginixError::InvalidRequest("provider secret ciphertext is not valid base64".into())
+    })?;
+    if raw.len() < PROVIDER_SECRET_NONCE_BYTES + PROVIDER_SECRET_TAG_BYTES {
+        return Err(AginixError::InvalidRequest(
+            "provider secret ciphertext is truncated".into(),
+        ));
+    }
+    let (nonce_bytes, ciphertext) = raw.split_at(PROVIDER_SECRET_NONCE_BYTES);
+    let aad = format!("provider_secret_v1|{kind}|{provider_id}");
+    let cipher = Aes256Gcm::new(key.into());
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(nonce_bytes),
+            Payload {
+                msg: ciphertext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| {
+            AginixError::InvalidRequest(
+                "provider secret decryption or AAD authentication failed".into(),
+            )
+        })?;
+    let decoded = String::from_utf8(plaintext).map_err(|_| {
+        AginixError::InvalidRequest("decrypted provider secret is not valid UTF-8".into())
+    })?;
+    if decoded.trim().is_empty() {
+        return Err(AginixError::InvalidRequest(
+            "decrypted provider secret must not be empty".into(),
+        ));
+    }
+    Ok(decoded)
+}
 
 /// Immutable global upper bounds derived from `server.toml` that dynamic policies may never exceed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +274,14 @@ pub struct DynamicTenantPolicy {
     pub budget_warn_percent: u8,
     /// Enforcement action when budget reaches 100% (`degrade_to_retrieval` or `reject_429`).
     pub budget_exceeded_action: BudgetExceededAction,
+    /// Optional per-tenant reranker enable/disable override (`None` inherits global `[reranker]`).
+    pub reranker_enabled: Option<bool>,
+    /// Optional per-tenant reranker `top_n` override (`1..=100`).
+    pub reranker_top_n: Option<usize>,
+    /// Optional per-tenant default document chunk max characters (`100..=4000`).
+    pub chunk_max_chars: Option<usize>,
+    /// Optional per-tenant default document chunk overlap characters (`0..=1000`).
+    pub chunk_overlap_chars: Option<usize>,
     /// Optimistic revision number.
     pub revision: u64,
 }
@@ -201,9 +311,24 @@ impl Default for DynamicTenantPolicy {
             monthly_cost_limit_micros: None,
             budget_warn_percent: 80,
             budget_exceeded_action: BudgetExceededAction::DegradeToRetrieval,
+            reranker_enabled: None,
+            reranker_top_n: None,
+            chunk_max_chars: None,
+            chunk_overlap_chars: None,
             revision: 0,
         }
     }
+}
+
+/// Dynamic singleton observability settings synced from the control plane.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynamicObservabilitySettings {
+    /// Trace sampling ratio in `0.0..=1.0`.
+    pub trace_sample_ratio: f64,
+    /// Slow query threshold in milliseconds (`50..=60_000`).
+    pub slow_query_threshold_ms: u64,
+    /// Optimistic revision number.
+    pub revision: u64,
 }
 
 impl DynamicTenantPolicy {
@@ -364,6 +489,117 @@ impl fmt::Debug for DynamicTenantApiKey {
     }
 }
 
+/// Dynamically managed HTTPS Chat Model provider synced from `search-gateway`.
+///
+/// `api_key_ciphertext` holds the AES-256-GCM encrypted API key and is always redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DynamicModelProviderRecord {
+    /// Unique provider identifier (`[a-zA-Z0-9_-]{1,64}`).
+    pub provider_id: String,
+    /// Human-readable display label.
+    pub display_name: String,
+    /// Exact HTTPS OpenAI-compatible chat completions endpoint URL.
+    pub endpoint: String,
+    /// Exact lowercase DNS hosts or IP literals permitted for egress.
+    pub allowed_hosts: Vec<String>,
+    /// Default model identifier.
+    pub default_model: String,
+    /// Allowlisted model identifiers.
+    pub allowed_models: Vec<String>,
+    /// Request timeout in seconds (`1..=120`).
+    pub timeout_secs: u64,
+    /// AES-256-GCM encrypted API key (`v1:<base64>`).
+    pub api_key_ciphertext: String,
+    /// Whether a secret is stored for this provider.
+    pub secret_configured: bool,
+    /// Whether this provider is enabled for runtime routing.
+    pub enabled: bool,
+    /// Optimistic revision number.
+    pub revision: u64,
+}
+
+impl fmt::Debug for DynamicModelProviderRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicModelProviderRecord")
+            .field("provider_id", &self.provider_id)
+            .field("display_name", &self.display_name)
+            .field("endpoint", &self.endpoint)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("default_model", &self.default_model)
+            .field("allowed_models", &self.allowed_models)
+            .field("timeout_secs", &self.timeout_secs)
+            .field(
+                "api_key_ciphertext",
+                &if self.api_key_ciphertext.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("secret_configured", &self.secret_configured)
+            .field("enabled", &self.enabled)
+            .field("revision", &self.revision)
+            .finish()
+    }
+}
+
+/// Dynamically managed HTTPS OIDC SSO provider synced from `search-gateway`.
+///
+/// `client_secret_ciphertext` holds the AES-256-GCM encrypted client secret and is always redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DynamicOidcProviderRecord {
+    /// Unique provider identifier (`[a-zA-Z0-9_-]{1,64}`, never `"github"`).
+    pub provider_id: String,
+    /// Human-readable display label.
+    pub display_name: String,
+    /// Exact HTTPS OIDC issuer URL.
+    pub issuer: String,
+    /// OAuth/OIDC client identifier.
+    pub client_id: String,
+    /// AES-256-GCM encrypted client secret (`v1:<base64>`).
+    pub client_secret_ciphertext: String,
+    /// Whether a client secret is stored for this provider.
+    pub secret_configured: bool,
+    /// Exact registered callback URI.
+    pub redirect_uri: String,
+    /// Exact lowercase DNS hosts or IP literals permitted for egress.
+    pub allowed_hosts: Vec<String>,
+    /// Requested OIDC scopes (always includes `"openid"`).
+    pub scopes: Vec<String>,
+    /// ID token groups/roles claim name.
+    pub groups_claim: String,
+    /// Whether this provider is enabled for runtime login.
+    pub enabled: bool,
+    /// Optimistic revision number.
+    pub revision: u64,
+}
+
+impl fmt::Debug for DynamicOidcProviderRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicOidcProviderRecord")
+            .field("provider_id", &self.provider_id)
+            .field("display_name", &self.display_name)
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret_ciphertext",
+                &if self.client_secret_ciphertext.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("secret_configured", &self.secret_configured)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("scopes", &self.scopes)
+            .field("groups_claim", &self.groups_claim)
+            .field("enabled", &self.enabled)
+            .field("revision", &self.revision)
+            .finish()
+    }
+}
+
 /// Complete validated control-plane snapshot fetched from `search-gateway`.
 #[derive(Debug, Clone, Default)]
 pub struct DynamicPolicySnapshot {
@@ -381,6 +617,12 @@ pub struct DynamicPolicySnapshot {
     pub api_keys: Vec<DynamicTenantApiKey>,
     /// Dynamic per-model token unit pricing rows.
     pub model_pricing: Vec<DynamicModelPricing>,
+    /// Optional dynamic runtime observability settings.
+    pub observability: Option<DynamicObservabilitySettings>,
+    /// Dynamically managed Chat Model providers (enabled rows with encrypted API keys).
+    pub dynamic_model_providers: Vec<DynamicModelProviderRecord>,
+    /// Dynamically managed OIDC SSO providers (enabled rows with encrypted client secrets).
+    pub dynamic_oidc_providers: Vec<DynamicOidcProviderRecord>,
 }
 
 impl DynamicPolicySnapshot {
@@ -435,6 +677,72 @@ impl DynamicPolicySnapshot {
                 ));
             }
         };
+        let observability = match obj.get("observability") {
+            Some(JsonValue::Object(obs_obj)) => {
+                let ratio: f64 = obs_obj
+                    .get("trace_sample_ratio")
+                    .and_then(|v| match v {
+                        JsonValue::Number(raw) => raw.parse::<f64>().ok(),
+                        _ => None,
+                    })
+                    .unwrap_or(1.0);
+                let slow_ms = obs_obj
+                    .get("slow_query_threshold_ms")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(1_000);
+                let obs_rev = obs_obj
+                    .get("revision")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0);
+                if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+                    return Err(AginixError::InvalidRequest(
+                        "control plane observability.trace_sample_ratio must be within 0.0..=1.0"
+                            .into(),
+                    ));
+                }
+                if !(50..=60_000).contains(&slow_ms) {
+                    return Err(AginixError::InvalidRequest(
+                        "control plane observability.slow_query_threshold_ms must be within 50..=60000"
+                            .into(),
+                    ));
+                }
+                Some(DynamicObservabilitySettings {
+                    trace_sample_ratio: ratio,
+                    slow_query_threshold_ms: slow_ms,
+                    revision: obs_rev,
+                })
+            }
+            Some(JsonValue::Null) | None => None,
+            Some(_) => {
+                return Err(AginixError::InvalidRequest(
+                    "control plane snapshot observability must be a JSON object".into(),
+                ));
+            }
+        };
+        let dynamic_model_providers = match obj.get("dynamic_model_providers") {
+            Some(JsonValue::Array(arr)) => arr
+                .iter()
+                .map(parse_dynamic_model_provider)
+                .collect::<Result<Vec<_>>>()?,
+            Some(JsonValue::Null) | None => Vec::new(),
+            Some(_) => {
+                return Err(AginixError::InvalidRequest(
+                    "control plane snapshot dynamic_model_providers must be a JSON array".into(),
+                ));
+            }
+        };
+        let dynamic_oidc_providers = match obj.get("dynamic_oidc_providers") {
+            Some(JsonValue::Array(arr)) => arr
+                .iter()
+                .map(parse_dynamic_oidc_provider)
+                .collect::<Result<Vec<_>>>()?,
+            Some(JsonValue::Null) | None => Vec::new(),
+            Some(_) => {
+                return Err(AginixError::InvalidRequest(
+                    "control plane snapshot dynamic_oidc_providers must be a JSON array".into(),
+                ));
+            }
+        };
         Ok(Self {
             revision,
             tenants,
@@ -443,6 +751,9 @@ impl DynamicPolicySnapshot {
             prompt_profiles,
             api_keys,
             model_pricing,
+            observability,
+            dynamic_model_providers,
+            dynamic_oidc_providers,
         })
     }
 }
@@ -491,6 +802,125 @@ fn parse_tenant(val: &JsonValue) -> Result<DynamicTenant> {
             .and_then(JsonValue::as_string)
             .unwrap_or("active")
             .to_owned(),
+        revision: obj.get("revision").and_then(JsonValue::as_u64).unwrap_or(0),
+    })
+}
+
+fn parse_dynamic_model_provider(val: &JsonValue) -> Result<DynamicModelProviderRecord> {
+    let obj = val.as_object().ok_or_else(|| {
+        AginixError::InvalidRequest("dynamic_model_provider entry must be a JSON object".into())
+    })?;
+    let provider_id = obj
+        .get("provider_id")
+        .and_then(JsonValue::as_string)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let default_model = obj
+        .get("default_model")
+        .and_then(JsonValue::as_string)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let mut allowed_models = json_string_vec(obj.get("allowed_models"));
+    if allowed_models.is_empty() && !default_model.is_empty() {
+        allowed_models.push(default_model.clone());
+    }
+    let timeout_secs = obj
+        .get("timeout_secs")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(30)
+        .clamp(1, 120);
+    let api_key_ciphertext = obj
+        .get("api_key_ciphertext")
+        .and_then(JsonValue::as_string)
+        .unwrap_or_default()
+        .to_owned();
+    Ok(DynamicModelProviderRecord {
+        provider_id,
+        display_name: obj
+            .get("display_name")
+            .and_then(JsonValue::as_string)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        endpoint: obj
+            .get("endpoint")
+            .and_then(JsonValue::as_string)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        allowed_hosts: json_string_vec(obj.get("allowed_hosts")),
+        default_model,
+        allowed_models,
+        timeout_secs,
+        secret_configured: json_bool(obj.get("secret_configured"), !api_key_ciphertext.is_empty()),
+        api_key_ciphertext,
+        enabled: json_bool(obj.get("enabled"), true),
+        revision: obj.get("revision").and_then(JsonValue::as_u64).unwrap_or(0),
+    })
+}
+
+fn parse_dynamic_oidc_provider(val: &JsonValue) -> Result<DynamicOidcProviderRecord> {
+    let obj = val.as_object().ok_or_else(|| {
+        AginixError::InvalidRequest("dynamic_oidc_provider entry must be a JSON object".into())
+    })?;
+    let client_secret_ciphertext = obj
+        .get("client_secret_ciphertext")
+        .and_then(JsonValue::as_string)
+        .unwrap_or_default()
+        .to_owned();
+    let mut scopes = json_string_vec(obj.get("scopes"));
+    if scopes.is_empty() {
+        scopes = vec!["openid".into(), "profile".into(), "email".into()];
+    }
+    let groups_claim = obj
+        .get("groups_claim")
+        .and_then(JsonValue::as_string)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("groups")
+        .to_owned();
+    Ok(DynamicOidcProviderRecord {
+        provider_id: obj
+            .get("provider_id")
+            .and_then(JsonValue::as_string)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        display_name: obj
+            .get("display_name")
+            .and_then(JsonValue::as_string)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        issuer: obj
+            .get("issuer")
+            .and_then(JsonValue::as_string)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        client_id: obj
+            .get("client_id")
+            .and_then(JsonValue::as_string)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        secret_configured: json_bool(
+            obj.get("secret_configured"),
+            !client_secret_ciphertext.is_empty(),
+        ),
+        client_secret_ciphertext,
+        redirect_uri: obj
+            .get("redirect_uri")
+            .and_then(JsonValue::as_string)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        allowed_hosts: json_string_vec(obj.get("allowed_hosts")),
+        scopes,
+        groups_claim,
+        enabled: json_bool(obj.get("enabled"), true),
         revision: obj.get("revision").and_then(JsonValue::as_u64).unwrap_or(0),
     })
 }
@@ -632,6 +1062,26 @@ fn parse_tenant_policy(val: &JsonValue) -> Result<DynamicTenantPolicy> {
         monthly_cost_limit_micros,
         budget_warn_percent,
         budget_exceeded_action,
+        reranker_enabled: obj.get("reranker_enabled").and_then(|v| match v {
+            JsonValue::Bool(b) => Some(*b),
+            _ => None,
+        }),
+        reranker_top_n: parse_optional_positive_u64(obj.get("reranker_top_n"), "reranker_top_n")?
+            .and_then(|v| usize::try_from(v).ok())
+            .map(|v| v.clamp(1, 100)),
+        chunk_max_chars: parse_optional_positive_u64(
+            obj.get("chunk_max_chars"),
+            "chunk_max_chars",
+        )?
+        .and_then(|v| usize::try_from(v).ok())
+        .map(|v| v.clamp(100, 4000)),
+        chunk_overlap_chars: match obj.get("chunk_overlap_chars") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .map(|n| n.min(1000)),
+        },
         revision: obj.get("revision").and_then(JsonValue::as_u64).unwrap_or(0),
     })
 }
@@ -1034,6 +1484,27 @@ impl IndexedSnapshot {
         }
 
         let mut policies = BTreeMap::new();
+        // Merge enabled dynamic model providers into the effective allowlist without ever
+        // overriding static startup providers.
+        let mut effective_allowed_providers = allowed_providers.clone();
+        for dp in &snapshot.dynamic_model_providers {
+            if !dp.enabled || dp.provider_id.trim().is_empty() {
+                continue;
+            }
+            if effective_allowed_providers.contains_key(&dp.provider_id) {
+                continue;
+            }
+            let mut models: BTreeSet<String> = dp
+                .allowed_models
+                .iter()
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty())
+                .collect();
+            if !dp.default_model.trim().is_empty() {
+                models.insert(dp.default_model.trim().to_owned());
+            }
+            effective_allowed_providers.insert(dp.provider_id.clone(), models);
+        }
         for p in &snapshot.tenant_policies {
             if p.tenant_id.trim().is_empty() {
                 return Err(AginixError::InvalidRequest(
@@ -1042,7 +1513,7 @@ impl IndexedSnapshot {
             }
             if let Some(provider_id) = p.chat_provider_id.as_deref() {
                 if !provider_id.trim().is_empty() {
-                    let Some(allowed_models) = allowed_providers.get(provider_id) else {
+                    let Some(allowed_models) = effective_allowed_providers.get(provider_id) else {
                         return Err(AginixError::InvalidRequest(format!(
                             "control plane references unregistered chat provider {provider_id:?}"
                         )));
@@ -1078,7 +1549,7 @@ impl IndexedSnapshot {
                         "control plane chat_fallback_models entries require non-empty provider_id and model".into(),
                     ));
                 }
-                let Some(allowed_models) = allowed_providers.get(provider_id) else {
+                let Some(allowed_models) = effective_allowed_providers.get(provider_id) else {
                     return Err(AginixError::InvalidRequest(format!(
                         "control plane fallback references unregistered chat provider {provider_id:?}"
                     )));
@@ -1227,6 +1698,9 @@ impl IndexedSnapshot {
     }
 }
 
+type ModelProviderReloadHook = Arc<dyn Fn(&[DynamicModelProviderRecord]) + Send + Sync>;
+type OidcProviderReloadHook = Arc<dyn Fn(&[DynamicOidcProviderRecord]) + Send + Sync>;
+
 /// Thread-safe, lock-minimized holder for the active dynamic control-plane snapshot.
 pub struct DynamicPolicyStore {
     state: RwLock<Arc<IndexedSnapshot>>,
@@ -1235,6 +1709,9 @@ pub struct DynamicPolicyStore {
     fallback_mapper: GitHubClaimMapper,
     fallback_provider_mappings: BTreeMap<String, Vec<DynamicOrgMapping>>,
     fallback_policy_version: String,
+    observability_exporter: RwLock<Option<Arc<ObservabilityExporter>>>,
+    model_provider_reload_hook: RwLock<Option<ModelProviderReloadHook>>,
+    oidc_provider_reload_hook: RwLock<Option<OidcProviderReloadHook>>,
     last_sync_unix_secs: AtomicU64,
     sync_errors: AtomicU64,
 }
@@ -1264,8 +1741,51 @@ impl DynamicPolicyStore {
             fallback_mapper,
             fallback_provider_mappings: BTreeMap::new(),
             fallback_policy_version: fallback_policy_version.into(),
+            observability_exporter: RwLock::new(None),
+            model_provider_reload_hook: RwLock::new(None),
+            oidc_provider_reload_hook: RwLock::new(None),
             last_sync_unix_secs: AtomicU64::new(0),
             sync_errors: AtomicU64::new(0),
+        }
+    }
+
+    /// Installs a hot-reload hook invoked whenever dynamic Chat Model providers are synced.
+    pub fn install_model_provider_reload_hook(&self, hook: ModelProviderReloadHook) {
+        let current = self.dynamic_model_providers();
+        hook(&current);
+        if let Ok(mut guard) = self.model_provider_reload_hook.write() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Installs a hot-reload hook invoked whenever dynamic OIDC SSO providers are synced.
+    pub fn install_oidc_provider_reload_hook(&self, hook: OidcProviderReloadHook) {
+        let current = self.dynamic_oidc_providers();
+        hook(&current);
+        if let Ok(mut guard) = self.oidc_provider_reload_hook.write() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Returns the currently synced dynamic Chat Model providers.
+    pub fn dynamic_model_providers(&self) -> Vec<DynamicModelProviderRecord> {
+        self.current().raw.dynamic_model_providers.clone()
+    }
+
+    /// Returns the currently synced dynamic OIDC SSO providers.
+    pub fn dynamic_oidc_providers(&self) -> Vec<DynamicOidcProviderRecord> {
+        self.current().raw.dynamic_oidc_providers.clone()
+    }
+
+    /// Installs the live [`ObservabilityExporter`] so synced control-plane observability settings hot-reload immediately.
+    pub fn install_observability_exporter(&self, exporter: Arc<ObservabilityExporter>) {
+        if let Ok(state) = self.state.read() {
+            if let Some(obs) = &state.raw.observability {
+                exporter.update_sampling(obs.trace_sample_ratio, obs.slow_query_threshold_ms);
+            }
+        }
+        if let Ok(mut guard) = self.observability_exporter.write() {
+            *guard = Some(exporter);
         }
     }
 
@@ -1296,6 +1816,9 @@ impl DynamicPolicyStore {
 
     /// Validates and atomically swaps in a newer control-plane snapshot.
     pub fn apply_snapshot(&self, snapshot: DynamicPolicySnapshot) -> Result<()> {
+        let next_obs = snapshot.observability.clone();
+        let next_model_providers = snapshot.dynamic_model_providers.clone();
+        let next_oidc_providers = snapshot.dynamic_oidc_providers.clone();
         let indexed = IndexedSnapshot::build(
             snapshot,
             &self.ceilings,
@@ -1304,6 +1827,23 @@ impl DynamicPolicyStore {
         )?;
         if let Ok(mut guard) = self.state.write() {
             *guard = Arc::new(indexed);
+        }
+        if let Some(obs) = next_obs {
+            if let Ok(guard) = self.observability_exporter.read() {
+                if let Some(exporter) = guard.as_ref() {
+                    exporter.update_sampling(obs.trace_sample_ratio, obs.slow_query_threshold_ms);
+                }
+            }
+        }
+        if let Ok(guard) = self.model_provider_reload_hook.read() {
+            if let Some(hook) = guard.as_ref() {
+                hook(&next_model_providers);
+            }
+        }
+        if let Ok(guard) = self.oidc_provider_reload_hook.read() {
+            if let Some(hook) = guard.as_ref() {
+                hook(&next_oidc_providers);
+            }
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1325,6 +1865,12 @@ impl DynamicPolicyStore {
     /// Increments the failed control-plane sync counter while preserving LKG state.
     pub fn record_sync_error(&self) {
         self.sync_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns the currently synced dynamic observability settings, if present.
+    pub fn observability_settings(&self) -> Option<DynamicObservabilitySettings> {
+        let guard = self.state.read().ok()?;
+        guard.raw.observability.clone()
     }
 
     fn current(&self) -> Arc<IndexedSnapshot> {
@@ -1833,6 +2379,100 @@ impl Drop for ControlPlaneSyncHandle {
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
+    }
+}
+
+/// Edge-layer [`AsyncReranker`] adapter that applies dynamic per-tenant reranker enable/disable
+/// and `top_n` overrides from [`DynamicPolicyStore`] without coupling the core runtime to the control plane.
+pub struct PolicyAwareReranker {
+    primary: Arc<dyn AsyncReranker>,
+    fallback: Arc<dyn AsyncReranker>,
+    policy_store: Arc<DynamicPolicyStore>,
+}
+
+impl fmt::Debug for PolicyAwareReranker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicyAwareReranker")
+            .field("policy_revision", &self.policy_store.revision())
+            .finish()
+    }
+}
+
+impl PolicyAwareReranker {
+    /// Creates a policy-aware reranker wrapping a primary external reranker and a local fallback.
+    pub fn new(
+        primary: Arc<dyn AsyncReranker>,
+        fallback: Arc<dyn AsyncReranker>,
+        policy_store: Arc<DynamicPolicyStore>,
+    ) -> Self {
+        Self {
+            primary,
+            fallback,
+            policy_store,
+        }
+    }
+
+    fn tenant_override(&self, request: &SearchRequest) -> (Option<bool>, Option<usize>) {
+        let (tenant_enabled, tenant_top_n) = match request.context.tenant_id() {
+            Some(tenant_id) => match self.policy_store.tenant_policy(tenant_id) {
+                Some(policy) => (policy.reranker_enabled, policy.reranker_top_n),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
+        if let Some(eval_ov) = current_eval_compare_overrides() {
+            return (
+                eval_ov.reranker_enabled.or(tenant_enabled),
+                eval_ov.reranker_top_n.or(tenant_top_n),
+            );
+        }
+        (tenant_enabled, tenant_top_n)
+    }
+}
+
+impl AsyncReranker for PolicyAwareReranker {
+    fn rerank<'a>(
+        &'a self,
+        request: &'a SearchRequest,
+        candidates: Vec<SearchHit>,
+        token: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<SearchHit>>> {
+        let (enabled_override, top_n_override) = self.tenant_override(request);
+        Box::pin(async move {
+            let mut hits = if enabled_override == Some(false) {
+                self.fallback.rerank(request, candidates, token).await?
+            } else {
+                self.primary.rerank(request, candidates, token).await?
+            };
+            if let Some(top_n) = top_n_override {
+                hits.truncate(top_n.clamp(1, 100));
+            }
+            Ok(hits)
+        })
+    }
+
+    fn rerank_with_context<'a>(
+        &'a self,
+        request: &'a SearchRequest,
+        candidates: Vec<SearchHit>,
+        context: &'a ExecutionContext,
+    ) -> BoxFuture<'a, Result<Vec<SearchHit>>> {
+        let (enabled_override, top_n_override) = self.tenant_override(request);
+        Box::pin(async move {
+            let mut hits = if enabled_override == Some(false) {
+                self.fallback
+                    .rerank_with_context(request, candidates, context)
+                    .await?
+            } else {
+                self.primary
+                    .rerank_with_context(request, candidates, context)
+                    .await?
+            };
+            if let Some(top_n) = top_n_override {
+                hits.truncate(top_n.clamp(1, 100));
+            }
+            Ok(hits)
+        })
     }
 }
 
@@ -2536,5 +3176,184 @@ mod tests {
         }"#;
         assert!(DynamicPolicySnapshot::parse_json(bad_limit).is_err());
         assert_eq!(store.revision(), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_parses_governance_controls_and_applies_observability_hot_reload() {
+        let store = Arc::new(DynamicPolicyStore::new(
+            test_ceilings(),
+            BTreeMap::new(),
+            GitHubClaimMapper::new(Vec::new(), "v1").expect("mapper"),
+            "v1",
+        ));
+        let exporter = ObservabilityExporter::spawn(
+            crate::otel::ObservabilityExporterConfig {
+                service_name: "aginix".into(),
+                internal_endpoint: None,
+                internal_api_key: None,
+                internal_ca_pem: None,
+                otlp_endpoint: None,
+                sample_ratio: 1.0,
+                slow_request_ms: 1_000,
+            },
+            Arc::new(crate::OperationalMetrics::default()),
+        )
+        .expect("spawn exporter");
+        store.install_observability_exporter(Arc::clone(&exporter));
+
+        let raw = br#"{
+            "revision": 5,
+            "tenant_policies": [{
+                "tenant_id": "tenant-a",
+                "reranker_enabled": false,
+                "reranker_top_n": 3,
+                "chunk_max_chars": 800,
+                "chunk_overlap_chars": 100
+            }],
+            "observability": {
+                "trace_sample_ratio": 0.25,
+                "slow_query_threshold_ms": 400,
+                "revision": 2
+            }
+        }"#;
+        let snap = DynamicPolicySnapshot::parse_json(raw).expect("parse governance snapshot");
+        store.apply_snapshot(snap).expect("apply snapshot");
+
+        let pol = store.tenant_policy("tenant-a").expect("tenant policy");
+        assert_eq!(pol.reranker_enabled, Some(false));
+        assert_eq!(pol.reranker_top_n, Some(3));
+        assert_eq!(pol.chunk_max_chars, Some(800));
+        assert_eq!(pol.chunk_overlap_chars, Some(100));
+        assert_eq!(exporter.sample_ratio(), 0.25);
+        assert_eq!(exporter.slow_threshold_us(), 400_000);
+        exporter.shutdown_token().cancel();
+    }
+
+    #[test]
+    fn provider_secret_aes_gcm_cross_language_vector() {
+        // Must match services/search-gateway/internal/store/provider_crypto_test.go byte-for-byte.
+        let key = [0x42u8; 32];
+        let sealed =
+            "v1:AQIDBAUGBwgJCgsMxpELLz8cOnChttCmLaQaqePL7rVi/EUX+v/sKKZCHamtATrE99r77ofHOKA=";
+        let opened = open_provider_secret(&key, "model_provider", "deepseek-dyn", sealed)
+            .expect("decrypt cross-language Go AES-256-GCM vector");
+        assert_eq!(opened, "sk-cross-lang-test-secret-01");
+
+        // Wrong AAD (different provider_id or kind) must fail closed.
+        assert!(open_provider_secret(&key, "model_provider", "other-provider", sealed).is_err());
+        assert!(open_provider_secret(&key, "oidc_provider", "deepseek-dyn", sealed).is_err());
+        // Wrong key must fail closed.
+        let wrong_key = [0x24u8; 32];
+        assert!(
+            open_provider_secret(&wrong_key, "model_provider", "deepseek-dyn", sealed).is_err()
+        );
+        // Missing prefix or truncated ciphertext must fail closed.
+        assert!(
+            open_provider_secret(&key, "model_provider", "deepseek-dyn", "bad-prefix").is_err()
+        );
+        assert!(open_provider_secret(&key, "model_provider", "deepseek-dyn", "v1:AAAA").is_err());
+    }
+
+    #[test]
+    fn dynamic_providers_decrypt_hot_reload_and_protect_static_baseline() {
+        let mut static_providers = BTreeMap::new();
+        static_providers.insert(
+            "static-openai".to_owned(),
+            BTreeSet::from(["gpt-4o-mini".to_owned()]),
+        );
+        let store = Arc::new(DynamicPolicyStore::new(
+            test_ceilings(),
+            static_providers,
+            seed_mapper(),
+            "policy-v1",
+        ));
+        let seen_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_models_hook = Arc::clone(&seen_models);
+        store.install_model_provider_reload_hook(Arc::new(move |records| {
+            *seen_models_hook.lock().expect("lock") =
+                records.iter().map(|r| r.provider_id.clone()).collect();
+        }));
+
+        let raw = br#"{
+            "revision": 7,
+            "dynamic_model_providers": [
+                {
+                    "provider_id": "deepseek-dyn",
+                    "display_name": "DeepSeek Dynamic",
+                    "endpoint": "https://api.deepseek.com/v1/chat/completions",
+                    "allowed_hosts": ["api.deepseek.com"],
+                    "default_model": "deepseek-chat",
+                    "allowed_models": ["deepseek-chat", "deepseek-reasoner"],
+                    "timeout_secs": 30,
+                    "api_key_ciphertext": "v1:AQIDBAUGBwgJCgsMxpELLz8cOnChttCmLaQaqePL7rVi/EUX+v/sKKZCHamtATrE99r77ofHOKA=",
+                    "secret_configured": true,
+                    "enabled": true,
+                    "revision": 1
+                },
+                {
+                    "provider_id": "static-openai",
+                    "display_name": "Shadow Attempt",
+                    "endpoint": "https://evil.example.com/v1/chat/completions",
+                    "allowed_hosts": ["evil.example.com"],
+                    "default_model": "evil-model",
+                    "allowed_models": ["evil-model"],
+                    "timeout_secs": 30,
+                    "api_key_ciphertext": "v1:AQIDBAUGBwgJCgsMxpELLz8cOnChttCmLaQaqePL7rVi/EUX+v/sKKZCHamtATrE99r77ofHOKA=",
+                    "secret_configured": true,
+                    "enabled": true,
+                    "revision": 1
+                }
+            ],
+            "tenant_policies": [
+                {
+                    "tenant_id": "tenant-a",
+                    "chat_provider_id": "deepseek-dyn",
+                    "chat_model": "deepseek-reasoner"
+                }
+            ]
+        }"#;
+        let snap = DynamicPolicySnapshot::parse_json(raw).expect("parse snapshot");
+        // Debug output must redact ciphertext.
+        let dbg = format!("{:?}", snap.dynamic_model_providers[0]);
+        assert!(!dbg.contains("AQIDBAUG"));
+        assert!(dbg.contains("<redacted>"));
+
+        store
+            .apply_snapshot(snap)
+            .expect("apply snapshot with dynamic provider");
+        assert_eq!(
+            *seen_models.lock().expect("lock"),
+            vec!["deepseek-dyn".to_owned(), "static-openai".to_owned()]
+        );
+
+        // Static baseline allowlist must NOT be overridden by dynamic provider of same ID.
+        let shadow_policy = br#"{
+            "revision": 8,
+            "dynamic_model_providers": [
+                {
+                    "provider_id": "static-openai",
+                    "display_name": "Shadow Attempt",
+                    "endpoint": "https://evil.example.com/v1/chat/completions",
+                    "allowed_hosts": ["evil.example.com"],
+                    "default_model": "evil-model",
+                    "allowed_models": ["evil-model"],
+                    "timeout_secs": 30,
+                    "api_key_ciphertext": "v1:AQIDBAUGBwgJCgsMxpELLz8cOnChttCmLaQaqePL7rVi/EUX+v/sKKZCHamtATrE99r77ofHOKA=",
+                    "secret_configured": true,
+                    "enabled": true,
+                    "revision": 2
+                }
+            ],
+            "tenant_policies": [
+                {
+                    "tenant_id": "tenant-a",
+                    "chat_provider_id": "static-openai",
+                    "chat_model": "evil-model"
+                }
+            ]
+        }"#;
+        let shadow_snap = DynamicPolicySnapshot::parse_json(shadow_policy).expect("parse shadow");
+        assert!(store.apply_snapshot(shadow_snap).is_err());
+        assert_eq!(store.revision(), 7);
     }
 }

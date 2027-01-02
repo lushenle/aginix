@@ -202,6 +202,7 @@ func NewRouterControllerWithUpstreams(
 	apiGroup.POST("/search/stream", h.handleSearchStream)
 	apiGroup.GET("/kb/documents", h.handleKBListDocuments)
 	apiGroup.GET("/kb/documents/:id", h.handleKBGetDocument)
+	apiGroup.GET("/kb/documents/:id/chunks", h.handleKBListDocumentChunks)
 	apiGroup.POST("/kb/documents", h.handleKBUpsertDocuments)
 	apiGroup.POST("/kb/upload", h.handleKBUploadDocument)
 	apiGroup.DELETE("/kb/documents/:id", h.handleKBDeleteDocument)
@@ -211,7 +212,18 @@ func NewRouterControllerWithUpstreams(
 	apiGroup.GET("/quota/usage", h.handleQuotaUsage)
 	apiGroup.GET("/ops/overview", h.handleOpsOverview)
 	apiGroup.GET("/ops/config", h.handleOpsConfig)
+	apiGroup.GET("/ops/revoke-dead-letters", h.handleOpsListRevokeDeadLetters)
+	apiGroup.POST("/ops/revoke-dead-letters/:record_id/replay", h.handleOpsReplayRevokeDeadLetter)
+	apiGroup.DELETE("/ops/revoke-dead-letters/:record_id", h.handleOpsPurgeRevokeDeadLetter)
 	apiGroup.POST("/eval/fingerprints", h.handleEvalFingerprints)
+	apiGroup.POST("/eval/compare", h.handleEvalCompare)
+	apiGroup.GET("/eval/datasets", h.handleListEvalDatasets)
+	apiGroup.PUT("/eval/datasets/:dataset_id", h.handleUpsertEvalDataset)
+	apiGroup.DELETE("/eval/datasets/:dataset_id", h.handleDeleteEvalDataset)
+	apiGroup.GET("/eval/runs", h.handleListEvalRuns)
+	apiGroup.GET("/eval/runs/:run_id", h.handleGetEvalRun)
+	apiGroup.POST("/eval/runs", h.handleCreateEvalRun)
+	apiGroup.DELETE("/eval/runs/:run_id", h.handleDeleteEvalRun)
 	apiGroup.GET("/traces", h.handleListTraces)
 	apiGroup.GET("/traces/:trace_id", h.handleGetTrace)
 
@@ -224,12 +236,23 @@ func NewRouterControllerWithUpstreams(
 	apiGroup.GET("/admin/policies/:tenant_id", h.handleAdminGetTenantPolicy)
 	apiGroup.PUT("/admin/policies/:tenant_id", h.handleAdminUpsertTenantPolicy)
 	apiGroup.GET("/admin/revisions", h.handleAdminListRevisions)
+	apiGroup.GET("/admin/revisions/:revision", h.handleAdminGetRevision)
 	apiGroup.POST("/admin/revisions/:revision/rollback", h.handleAdminRollbackRevision)
+	apiGroup.POST("/admin/control-plane/sync", h.handleAdminControlPlaneSync)
 	apiGroup.GET("/admin/models", h.handleAdminModels)
 	apiGroup.GET("/admin/model-pricing", h.handleAdminListModelPricing)
 	apiGroup.PUT("/admin/model-pricing", h.handleAdminUpsertModelPricing)
+	apiGroup.GET("/admin/model-providers", h.handleAdminListDynamicModelProviders)
+	apiGroup.PUT("/admin/model-providers/:provider_id", h.handleAdminUpsertDynamicModelProvider)
+	apiGroup.DELETE("/admin/model-providers/:provider_id", h.handleAdminDeleteDynamicModelProvider)
+	apiGroup.GET("/admin/oidc-providers", h.handleAdminListDynamicOidcProviders)
+	apiGroup.PUT("/admin/oidc-providers/:provider_id", h.handleAdminUpsertDynamicOidcProvider)
+	apiGroup.DELETE("/admin/oidc-providers/:provider_id", h.handleAdminDeleteDynamicOidcProvider)
+	apiGroup.GET("/admin/observability", h.handleAdminGetObservability)
+	apiGroup.PUT("/admin/observability", h.handleAdminUpsertObservability)
 	apiGroup.POST("/admin/models/chat/:provider_id/probe", h.handleAdminChatModelProbe)
 	apiGroup.POST("/admin/models/embedding/probe", h.handleAdminEmbeddingProbe)
+	apiGroup.POST("/admin/reranker/probe", h.handleAdminRerankerProbe)
 	apiGroup.GET("/admin/prompt-profiles", h.handleAdminListPromptProfiles)
 	apiGroup.PUT("/admin/prompt-profiles/:profile_id", h.handleAdminUpsertPromptProfile)
 	apiGroup.DELETE("/admin/prompt-profiles/:profile_id", h.handleAdminDeletePromptProfile)
@@ -478,6 +501,7 @@ func (h *Handler) handleAuthConfig(c *gin.Context) {
 		"oidc_providers":            oidcProviders,
 		"dev_session_login_enabled": h.cfg.Env == "local" && h.cfg.Auth.DevSessionLogin,
 		"env":                       h.cfg.Env,
+		"grafana_url":               h.cfg.Observability.GrafanaURL,
 	})
 }
 

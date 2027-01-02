@@ -70,10 +70,13 @@ pub use async_runtime::{
 };
 pub use config::ServicePolicyConfig;
 pub use control_plane::{
+    current_eval_compare_overrides, open_provider_secret, with_eval_compare_overrides,
     ControlPlaneClient, ControlPlaneSyncHandle, ControlPlaneSyncTrigger, DynamicGitHubClaimMapper,
-    DynamicModelPricing, DynamicOrgMapping, DynamicPolicySnapshot, DynamicPolicyStore,
+    DynamicModelPricing, DynamicModelProviderRecord, DynamicObservabilitySettings,
+    DynamicOidcProviderRecord, DynamicOrgMapping, DynamicPolicySnapshot, DynamicPolicyStore,
     DynamicPromptProfile, DynamicTenant, DynamicTenantApiKey, DynamicTenantPolicy,
-    GlobalHardCeilings, ModelRouteTarget, MAX_CHAT_FALLBACK_MODELS,
+    EvalCompareOverrides, GlobalHardCeilings, ModelRouteTarget, PolicyAwareReranker,
+    MAX_CHAT_FALLBACK_MODELS,
 };
 pub use delivery::{
     authenticate, public_error_message, validate_trace_context, AdminReadinessChecks,
@@ -125,8 +128,8 @@ pub use model::{
 };
 pub use model::{SearchStatus, StopReason};
 pub use oauth_http::{
-    EncryptedFileRevokeOutbox, GitHubOAuthHttpHandler, OAuthRouteHandler, OidcHttpHandler,
-    PendingRevokeRecord,
+    EncryptedFileRevokeOutbox, GitHubOAuthHttpHandler, LayeredSecretProvider, OAuthRouteHandler,
+    OidcHttpHandler, PendingRevokeRecord,
 };
 pub use observability::{
     configure_redaction_key, current_trace_context, derive_redaction_key, generate_w3c_span_id,
@@ -163,8 +166,9 @@ pub use redis_auth::{
     InMemoryOidcStateStore, RedisGitHubSessionStore, RedisOAuthStateStore, RedisOidcStateStore,
 };
 pub use redis_outbox::{
-    ClaimedRevokeRecord, GitHubRevokeWorker, GitHubRevokeWorkerHandle, GitHubTokenRevoker,
-    RedisGitHubRevokeOutbox, RedisRevokeOutboxPolicy, RevokeRetryOutcome,
+    ClaimedRevokeRecord, DeadLetterReplayOutcome, GitHubRevokeWorker, GitHubRevokeWorkerHandle,
+    GitHubTokenRevoker, RedisGitHubRevokeOutbox, RedisRevokeOutboxPolicy, RevokeDeadLetterSummary,
+    RevokeRetryOutcome,
 };
 pub use redis_quota::{
     RedisCommandClient, RedisCommandClientAdapter, RedisCommandRequest, RedisConnectionConfig,
@@ -193,7 +197,9 @@ pub use server_config::{
     RedisTopologyKind, RerankerSectionConfig, RevokeOutboxSectionConfig, SearchBackendConfig,
     ServerConfig, ServerListenerConfig, SynthesisSectionConfig, TrustedProxyConfig,
 };
-pub use server_router::{AccessLogSink, CompositeServerRouter};
+pub use server_router::{
+    AccessLogSink, CompositeServerRouter, RerankerProbe, RerankerProbeOutcome, RevokeOutboxAdmin,
+};
 pub use shared_quota::{
     DistributedQuota, DistributedQuotaBackend, DistributedQuotaReservation, QuotaBackendError,
 };

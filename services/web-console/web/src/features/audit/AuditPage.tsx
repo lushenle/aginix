@@ -34,11 +34,17 @@ export function AuditPage() {
 
   const [windowPreset, setWindowPreset] = useState<WindowPreset>("7d");
   const [windowAnchorMs, setWindowAnchorMs] = useState(() => Date.now());
-  const [kind, setKind] = useState("");
-  const [outcome, setOutcome] = useState("");
+  const [kind, setKind] = useState(() => {
+    const raw = searchParams.get("kind") ?? "";
+    return AUDIT_KINDS.includes(raw as AuditKind) ? raw : "";
+  });
+  const [outcome, setOutcome] = useState(() => {
+    const raw = searchParams.get("outcome") ?? "";
+    return AUDIT_OUTCOMES.includes(raw as AuditOutcome) ? raw : "";
+  });
   const [requestId, setRequestId] = useState(() => searchParams.get("request_id") ?? "");
   const [traceId, setTraceId] = useState(() => searchParams.get("trace_id") ?? "");
-  const [tenantFp, setTenantFp] = useState("");
+  const [tenantFp, setTenantFp] = useState(() => searchParams.get("tenant_fp") ?? "");
 
   const [items, setItems] = useState<AuditEventItem[]>([]);
   const [total, setTotal] = useState(0);

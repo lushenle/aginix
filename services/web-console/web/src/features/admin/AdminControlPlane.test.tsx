@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -432,5 +432,261 @@ describe("Control Plane Admin Modules (/tenants, /policies, /models)", () => {
     expect(capturedPricingPuts).toHaveLength(1);
     expect(capturedPricingPuts[0].input_cost_per_million_micros).toBe(2500000);
     expect(capturedPricingPuts[0].output_cost_per_million_micros).toBe(10000000);
+  });
+
+  it("opens revision diff drawer and triggers on-demand control-plane sync on /policies", async () => {
+    server.use(
+      http.get("/api/admin/revisions", () =>
+        HttpResponse.json({
+          items: [
+            {
+              revision: 9,
+              kind: "api_key",
+              target_id: "key-1",
+              change_summary: "Create unrelated key",
+              actor_subject_fp: "h:subj-1",
+              audit_event_id: "evt-9",
+              created_at: "2026-12-28T10:00:00Z",
+            },
+            {
+              revision: 6,
+              kind: "tenant_policy",
+              target_id: "tenant-acme",
+              change_summary: "Raise max_tasks to 16",
+              actor_subject_fp: "h:subj-1",
+              audit_event_id: "evt-6",
+              created_at: "2026-12-28T09:45:00Z",
+            },
+            {
+              revision: 4,
+              kind: "tenant_policy",
+              target_id: "tenant-acme",
+              change_summary: "Initial policy",
+              actor_subject_fp: "h:subj-1",
+              audit_event_id: "evt-4",
+              created_at: "2026-12-28T09:30:00Z",
+            },
+          ],
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderAt("/policies", "zh-CN");
+
+    const diffButtons = await screen.findAllByRole("button", { name: "查看 Diff" });
+    // Click older tenant_policy revision (#4): must diff against latest same-target (#6), not api_key (#9).
+    await user.click(diffButtons[2]);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("修订 #4 变更对比")).toBeInTheDocument();
+    expect(within(dialog).getByText("max_tasks")).toBeInTheDocument();
+    expect(within(dialog).getByText("12")).toBeInTheDocument();
+    expect(within(dialog).getByText("16")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "立即同步到运行时" }));
+    expect(await screen.findByText(/控制面已同步至最新快照/)).toBeInTheDocument();
+
+    // When aginix-server returns HTTP 200 with enabled=false/synced=false, UI must show unavailable warning.
+    server.use(
+      http.post("/api/admin/control-plane/sync", () =>
+        HttpResponse.json({ enabled: false, synced: false, revision: 0 }),
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: "立即同步到运行时" }));
+    expect(await screen.findByText(/未启用控制面即时同步/)).toBeInTheDocument();
+  });
+
+  it("navigates from /tenants to /audit with prefilled kind query parameter", async () => {
+    const user = userEvent.setup();
+    renderAt("/tenants", "zh-CN");
+
+    const auditLink = await screen.findByRole("link", { name: "查看审计" });
+    expect(auditLink).toHaveAttribute("href", "/audit?kind=mutation");
+    await user.click(auditLink);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "合规审计日志" }),
+    ).toBeInTheDocument();
+  });
+
+  it("probes reranker on /models and saves tenant reranker & chunking governance on /policies", async () => {
+    let capturedPolicyPut: Record<string, unknown> | null = null;
+    server.use(
+      http.put("/api/admin/policies/:tenant_id", async ({ request }) => {
+        capturedPolicyPut = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({
+          policy: {
+            tenant_id: "tenant-acme",
+            default_answer_mode: false,
+            require_grounding: true,
+            max_sensitivity: "internal",
+            allowed_metadata_fields: ["source", "topic"],
+            revision: 2,
+            ...capturedPolicyPut,
+          },
+          global_revision: 13,
+        });
+      }),
+    );
+    const user = userEvent.setup();
+    renderAt("/models", "zh-CN");
+
+    const probeBtn = await screen.findByRole("button", { name: "探测 Reranker" });
+    await user.click(probeBtn);
+    expect(await screen.findByText(/探测成功 · 19 ms/)).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("link", { name: "策略中心" })[0]);
+    const modeSelect = await screen.findByLabelText("租户 Reranker 开关");
+    await user.selectOptions(modeSelect, "off");
+    const topNInput = screen.getByLabelText("Reranker Top-N（1..100）");
+    await user.clear(topNInput);
+    await user.type(topNInput, "8");
+    const maxCharsInput = screen.getByLabelText("默认分块最大字符数（100..4000）");
+    const overlapInput = screen.getByLabelText("默认分块重叠字符数（0..1000）");
+    await user.clear(maxCharsInput);
+    await user.type(maxCharsInput, "600");
+    await user.clear(overlapInput);
+    await user.type(overlapInput, "600");
+    await user.click(screen.getByRole("button", { name: "发布策略并热同步" }));
+    expect(await screen.findByText("分块重叠字符数必须小于最大字符数。")).toBeInTheDocument();
+    expect(capturedPolicyPut).toBeNull();
+
+    await user.clear(overlapInput);
+    await user.type(overlapInput, "90");
+    await user.click(screen.getByRole("button", { name: "发布策略并热同步" }));
+    expect(await screen.findByText(/已保存并触发集群热同步（全局版本 r13）/)).toBeInTheDocument();
+    expect(capturedPolicyPut).not.toBeNull();
+    expect(capturedPolicyPut!.reranker_enabled).toBe(false);
+    expect(capturedPolicyPut!.reranker_top_n).toBe(8);
+    expect(capturedPolicyPut!.chunk_max_chars).toBe(600);
+    expect(capturedPolicyPut!.chunk_overlap_chars).toBe(90);
+  });
+
+  it("manages dynamic chat model providers on /models with blank-secret preservation and delete confirmation", async () => {
+    let capturedPut: Record<string, unknown> | null = null;
+    let deletedId = "";
+    server.use(
+      http.put("/api/admin/model-providers/:provider_id", async ({ params, request }) => {
+        capturedPut = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({
+          provider: {
+            provider_id: String(params.provider_id),
+            display_name: String(capturedPut.display_name ?? ""),
+            endpoint: String(capturedPut.endpoint ?? ""),
+            allowed_hosts: (capturedPut.allowed_hosts as string[]) ?? [],
+            default_model: String(capturedPut.default_model ?? ""),
+            allowed_models: (capturedPut.allowed_models as string[]) ?? [],
+            timeout_secs: Number(capturedPut.timeout_secs ?? 30),
+            secret_configured: true,
+            enabled: Boolean(capturedPut.enabled ?? true),
+            revision: 2,
+          },
+          global_revision: 21,
+        });
+      }),
+      http.delete("/api/admin/model-providers/:provider_id", ({ params }) => {
+        deletedId = String(params.provider_id);
+        return HttpResponse.json({ deleted: true, provider_id: deletedId, global_revision: 22 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAt("/models", "zh-CN");
+
+    expect(await screen.findByText("DeepSeek Dynamic")).toBeInTheDocument();
+    // Edit existing dynamic provider leaving API Key blank -> api_key omitted from PUT payload
+    await user.click(screen.getByRole("button", { name: "编辑" }));
+    const displayNameInput = screen.getByLabelText("显示名称");
+    await user.clear(displayNameInput);
+    await user.type(displayNameInput, "DeepSeek Dynamic V2");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    expect(
+      await screen.findByText(/动态 Model 提供方 deepseek-dyn 已保存（全局修订 #21）/),
+    ).toBeInTheDocument();
+    expect(capturedPut).not.toBeNull();
+    expect(capturedPut!.display_name).toBe("DeepSeek Dynamic V2");
+    expect("api_key" in capturedPut!).toBe(false);
+
+    // Delete dynamic provider with confirmation dialog
+    await user.click(screen.getByRole("button", { name: "删除" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("确认删除动态 Model 提供方 deepseek-dyn");
+    await user.click(within(dialog).getByRole("button", { name: "删除" }));
+    expect(
+      await screen.findByText(/动态 Model 提供方 deepseek-dyn 已删除（全局修订 #22）/),
+    ).toBeInTheDocument();
+    expect(deletedId).toBe("deepseek-dyn");
+  });
+
+  it("manages dynamic OIDC providers on /tenants and displays 503 encryption warning when unconfigured", async () => {
+    let capturedOidcPut: Record<string, unknown> | null = null;
+    let deletedOidcId = "";
+    server.use(
+      http.put("/api/admin/oidc-providers/:provider_id", async ({ params, request }) => {
+        capturedOidcPut = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({
+          provider: {
+            provider_id: String(params.provider_id),
+            display_name: String(capturedOidcPut.display_name ?? ""),
+            issuer: String(capturedOidcPut.issuer ?? ""),
+            client_id: String(capturedOidcPut.client_id ?? ""),
+            secret_configured: true,
+            redirect_uri: String(capturedOidcPut.redirect_uri ?? ""),
+            allowed_hosts: (capturedOidcPut.allowed_hosts as string[]) ?? [],
+            scopes: (capturedOidcPut.scopes as string[]) ?? ["openid"],
+            groups_claim: String(capturedOidcPut.groups_claim ?? "groups"),
+            enabled: Boolean(capturedOidcPut.enabled ?? true),
+            revision: 2,
+          },
+          global_revision: 31,
+        });
+      }),
+      http.delete("/api/admin/oidc-providers/:provider_id", ({ params }) => {
+        deletedOidcId = String(params.provider_id);
+        return HttpResponse.json({
+          deleted: true,
+          provider_id: deletedOidcId,
+          global_revision: 32,
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAt("/tenants", "zh-CN");
+
+    const oidcTab = await screen.findByRole("tab", { name: "OIDC SSO 提供方" });
+    await user.click(oidcTab);
+    expect(await screen.findByText("Keycloak Dynamic SSO")).toBeInTheDocument();
+
+    // Edit OIDC provider leaving Client Secret blank -> client_secret omitted
+    await user.click(screen.getByRole("button", { name: "编辑" }));
+    const displayInput = screen.getByLabelText("显示名称");
+    await user.clear(displayInput);
+    await user.type(displayInput, "Keycloak SSO Updated");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    expect(
+      await screen.findByText(/动态 OIDC 提供方 keycloak-dyn 已保存（全局修订 #31）/),
+    ).toBeInTheDocument();
+    expect(capturedOidcPut).not.toBeNull();
+    expect("client_secret" in capturedOidcPut!).toBe(false);
+
+    // Delete OIDC provider with confirmation
+    await user.click(screen.getByRole("button", { name: "删除" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "删除" }));
+    expect(
+      await screen.findByText(/动态 OIDC 提供方 keycloak-dyn 已删除（全局修订 #32）/),
+    ).toBeInTheDocument();
+    expect(deletedOidcId).toBe("keycloak-dyn");
+
+    // Verify encryption_configured: false shows 503 protection notice and disables Add button
+    server.use(
+      http.get("/api/admin/oidc-providers", () =>
+        HttpResponse.json({ encryption_configured: false, items: [] }),
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: "刷新看板" }));
+    expect(
+      await screen.findByText(/服务端未配置 provider_secrets_aes_key_ref/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "新增 OIDC 提供方" })).toBeDisabled();
   });
 });

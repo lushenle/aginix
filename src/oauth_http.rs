@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, TryLockError,
+        Arc, Mutex, RwLock, TryLockError,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -25,11 +25,12 @@ use crate::{
     },
     wire::{json_escape, parse_json, JsonValue},
     AginixError, AsyncAuditSink, AuditEvent, AuditEventKind, AuditOutcome, AuditSink,
-    AuthenticatedIdentity, BoxFuture, EncryptedSecretProtector, GitHubAccessToken, GitHubCallback,
-    GitHubCallbackOutcome, GitHubIdentityMapper, GitHubOAuthFlow, GitHubOAuthTransport,
-    GitHubRevokeDisposition, GitHubRevokeOutbox, GitHubSecretProvider, GitHubSessionStore,
-    HttpRequest, HttpResponse, OAuthStateProtector, OAuthStateStore, PublicError, PublicErrorCode,
-    Result, SyncAuditSinkAdapter, TraceContext,
+    AuthenticatedIdentity, BoxFuture, EncryptedSecretProtector, EnvFileSecretProvider,
+    GitHubAccessToken, GitHubCallback, GitHubCallbackOutcome, GitHubIdentityMapper,
+    GitHubOAuthFlow, GitHubOAuthTransport, GitHubRevokeDisposition, GitHubRevokeOutbox,
+    GitHubSecretProvider, GitHubSessionStore, HttpRequest, HttpResponse, OAuthStateProtector,
+    OAuthStateStore, PublicError, PublicErrorCode, PublicOidcProviderInfo, Result,
+    SyncAuditSinkAdapter, TraceContext,
 };
 
 const OAUTH_BINDING_COOKIE: &str = "aginix_oauth_binding";
@@ -357,6 +358,11 @@ pub trait OAuthRouteHandler: Send + Sync {
     fn readiness(&self) -> BoxFuture<'_, bool> {
         Box::pin(async { true })
     }
+
+    /// Returns live public non-secret OIDC provider descriptors served by this handler.
+    fn public_oidc_providers(&self) -> Vec<PublicOidcProviderInfo> {
+        Vec::new()
+    }
 }
 
 impl<H> OAuthRouteHandler for Arc<H>
@@ -369,6 +375,72 @@ where
 
     fn readiness(&self) -> BoxFuture<'_, bool> {
         (**self).readiness()
+    }
+
+    fn public_oidc_providers(&self) -> Vec<PublicOidcProviderInfo> {
+        (**self).public_oidc_providers()
+    }
+}
+
+/// Secret provider that resolves dynamic control-plane secrets from an in-memory map before
+/// falling back to a static [`GitHubSecretProvider`] (such as [`EnvFileSecretProvider`]).
+///
+/// Dynamic secrets are never written to process environment variables or disk and are always
+/// redacted in [`fmt::Debug`].
+#[derive(Clone)]
+pub struct LayeredSecretProvider<S = EnvFileSecretProvider> {
+    fallback: S,
+    dynamic_secrets: Arc<RwLock<BTreeMap<String, String>>>,
+}
+
+impl<S> fmt::Debug for LayeredSecretProvider<S> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let dynamic_count = match self.dynamic_secrets.read() {
+            Ok(guard) => guard.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        };
+        formatter
+            .debug_struct("LayeredSecretProvider")
+            .field("dynamic_secret_count", &dynamic_count)
+            .field("fallback", &"<redacted>")
+            .finish()
+    }
+}
+
+impl<S> LayeredSecretProvider<S> {
+    /// Creates a new layered secret provider wrapping `fallback`.
+    pub fn new(fallback: S) -> Self {
+        Self {
+            fallback,
+            dynamic_secrets: Arc::new(RwLock::new(BTreeMap::new())),
+        }
+    }
+
+    /// Atomically replaces the in-memory dynamic secret map.
+    pub fn replace_dynamic_secrets(&self, secrets: BTreeMap<String, String>) {
+        match self.dynamic_secrets.write() {
+            Ok(mut guard) => *guard = secrets,
+            Err(poisoned) => *poisoned.into_inner() = secrets,
+        }
+    }
+}
+
+impl<S> GitHubSecretProvider for LayeredSecretProvider<S>
+where
+    S: GitHubSecretProvider,
+{
+    fn resolve(&self, secret_ref: &str) -> Result<String> {
+        let found = {
+            let guard = match self.dynamic_secrets.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.get(secret_ref).cloned()
+        };
+        if let Some(secret) = found {
+            return Ok(secret);
+        }
+        self.fallback.resolve(secret_ref)
     }
 }
 
@@ -933,6 +1005,8 @@ where
     }
 }
 
+type OidcFlowMap<T, S, St, C> = BTreeMap<String, Arc<OidcAuthFlow<T, S, St, C>>>;
+
 /// HTTP route handler serving standard OIDC SSO login, callback, multi-tenant selection,
 /// tenant switching, and logout across one or more configured OIDC providers.
 ///
@@ -944,7 +1018,8 @@ where
 /// - `POST /auth/oidc/switch-tenant`
 /// - `POST /auth/oidc/logout`
 pub struct OidcHttpHandler<T, S, St, C, SS> {
-    providers: BTreeMap<String, Arc<OidcAuthFlow<T, S, St, C>>>,
+    static_providers: OidcFlowMap<T, S, St, C>,
+    dynamic_providers: RwLock<OidcFlowMap<T, S, St, C>>,
     policy_store: Arc<DynamicPolicyStore>,
     sessions: Arc<SS>,
     audit_sink: Option<Arc<dyn AsyncAuditSink>>,
@@ -954,9 +1029,17 @@ pub struct OidcHttpHandler<T, S, St, C, SS> {
 
 impl<T, S, St, C, SS> fmt::Debug for OidcHttpHandler<T, S, St, C, SS> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let dynamic_keys: Vec<String> = match self.dynamic_providers.read() {
+            Ok(guard) => guard.keys().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().keys().cloned().collect(),
+        };
         formatter
             .debug_struct("OidcHttpHandler")
-            .field("providers", &self.providers.keys().collect::<Vec<_>>())
+            .field(
+                "static_providers",
+                &self.static_providers.keys().collect::<Vec<_>>(),
+            )
+            .field("dynamic_providers", &dynamic_keys)
             .field("sessions", &"<redacted>")
             .field("audit_enabled", &self.audit_sink.is_some())
             .field("state_ttl", &self.state_ttl)
@@ -996,13 +1079,81 @@ where
             }
         }
         Ok(Self {
-            providers: map,
+            static_providers: map,
+            dynamic_providers: RwLock::new(BTreeMap::new()),
             policy_store,
             sessions,
             audit_sink: None,
             state_ttl,
             session_ttl,
         })
+    }
+
+    /// Reports whether `provider_id` is part of the immutable startup static baseline.
+    pub fn is_static_provider(&self, provider_id: &str) -> bool {
+        self.static_providers.contains_key(provider_id)
+    }
+
+    /// Atomically replaces the hot-reloaded dynamic OIDC flows.
+    ///
+    /// Any entry whose `provider_id` collides with an immutable static startup provider is ignored
+    /// so control-plane updates can never shadow or override static baseline OIDC providers.
+    pub fn replace_dynamic_providers(&self, dynamic: Vec<Arc<OidcAuthFlow<T, S, St, C>>>) {
+        let mut next = BTreeMap::new();
+        for flow in dynamic {
+            let id = flow.config().provider_id.clone();
+            if self.static_providers.contains_key(&id) || id.eq_ignore_ascii_case("github") {
+                continue;
+            }
+            next.insert(id, flow);
+        }
+        match self.dynamic_providers.write() {
+            Ok(mut guard) => *guard = next,
+            Err(poisoned) => *poisoned.into_inner() = next,
+        }
+    }
+
+    /// Returns the merged public OIDC provider metadata (static baseline + dynamic providers).
+    pub fn list_public_providers(&self) -> Vec<PublicOidcProviderInfo> {
+        let mut merged: BTreeMap<String, PublicOidcProviderInfo> = BTreeMap::new();
+        {
+            let guard = match self.dynamic_providers.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for (id, flow) in guard.iter() {
+                let cfg = flow.config();
+                merged.insert(
+                    id.clone(),
+                    PublicOidcProviderInfo {
+                        provider_id: cfg.provider_id.clone(),
+                        display_name: cfg.display_name.clone(),
+                    },
+                );
+            }
+        }
+        for (id, flow) in &self.static_providers {
+            let cfg = flow.config();
+            merged.insert(
+                id.clone(),
+                PublicOidcProviderInfo {
+                    provider_id: cfg.provider_id.clone(),
+                    display_name: cfg.display_name.clone(),
+                },
+            );
+        }
+        merged.into_values().collect()
+    }
+
+    fn get_provider(&self, provider_id: &str) -> Option<Arc<OidcAuthFlow<T, S, St, C>>> {
+        if let Some(static_flow) = self.static_providers.get(provider_id) {
+            return Some(Arc::clone(static_flow));
+        }
+        let guard = match self.dynamic_providers.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(provider_id).cloned()
     }
 
     /// Attaches an asynchronous [`AsyncAuditSink`] to record OIDC login and logout decisions.
@@ -1021,7 +1172,7 @@ where
         if !self.sessions.readiness().await {
             return false;
         }
-        for flow in self.providers.values() {
+        for flow in self.static_providers.values() {
             if !flow.readiness().await {
                 return false;
             }
@@ -1068,12 +1219,12 @@ where
         if action.contains('/') {
             return not_found_response();
         }
-        let Some(flow) = self.providers.get(provider_id) else {
+        let Some(flow) = self.get_provider(provider_id) else {
             return not_found_response();
         };
         match (request.method.as_str(), action) {
-            ("GET", "start") => self.handle_start(provider_id, flow).await,
-            ("GET", "callback") => self.handle_callback(provider_id, flow, &request).await,
+            ("GET", "start") => self.handle_start(provider_id, &flow).await,
+            ("GET", "callback") => self.handle_callback(provider_id, &flow, &request).await,
             (_, "start" | "callback") => method_not_allowed_response("GET"),
             _ => not_found_response(),
         }
@@ -1449,7 +1600,7 @@ where
             Ok(parts) => parts,
             Err(error) => return oauth_error_response(&error),
         };
-        if !self.providers.contains_key(&provider_id) {
+        if self.get_provider(&provider_id).is_none() {
             return oauth_error_response(&AginixError::Unauthorized);
         }
         let (candidates, matched_groups) = match self.policy_store.map_provider_groups_with_matched(
@@ -1596,6 +1747,10 @@ where
 
     fn readiness(&self) -> BoxFuture<'_, bool> {
         Box::pin(OidcHttpHandler::readiness(self))
+    }
+
+    fn public_oidc_providers(&self) -> Vec<PublicOidcProviderInfo> {
+        self.list_public_providers()
     }
 }
 fn validate_outbox_path(path: &Path) -> Result<()> {

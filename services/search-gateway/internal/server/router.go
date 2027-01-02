@@ -142,6 +142,7 @@ type Handler struct {
 	cfg            config.Config
 	store          store.Store
 	cpStore        store.ControlPlaneStore
+	evalStore      store.EvalStore
 	traceStore     store.TraceStore
 	usageStore     store.UsageStore
 	auditStore     store.AuditStore
@@ -191,6 +192,7 @@ func NewRouterController(
 
 	engine := gin.New()
 	cpStore, _ := st.(store.ControlPlaneStore)
+	evalStore, _ := st.(store.EvalStore)
 	traceStore, _ := st.(store.TraceStore)
 	usageStore, _ := st.(store.UsageStore)
 	var embJobs *embedding.JobManager
@@ -207,6 +209,7 @@ func NewRouterController(
 		cfg:            cfg,
 		store:          st,
 		cpStore:        cpStore,
+		evalStore:      evalStore,
 		traceStore:     traceStore,
 		usageStore:     usageStore,
 		auditStore:     auditStore,
@@ -236,6 +239,7 @@ func NewRouterController(
 	api.POST("/query", h.handleQuery)
 	api.GET("/documents", h.handleListDocuments)
 	api.GET("/documents/:id", h.handleGetDocument)
+	api.GET("/documents/:id/chunks", h.handleListDocumentChunks)
 	api.GET("/document-stats", h.handleDocumentStats)
 	api.POST("/documents", h.handleUpsertDocuments)
 	api.DELETE("/documents/:id", h.handleDeleteDocument)
@@ -272,6 +276,14 @@ func NewRouterController(
 		cpAPI.DELETE("/prompt-profiles/:profile_id", h.handleDeletePromptProfile)
 		cpAPI.GET("/model-pricing", h.handleListModelPricing)
 		cpAPI.PUT("/model-pricing", h.handleUpsertModelPricing)
+		cpAPI.GET("/observability", h.handleGetObservabilitySettings)
+		cpAPI.PUT("/observability", h.handleUpsertObservabilitySettings)
+		cpAPI.GET("/model-providers", h.handleListDynamicModelProviders)
+		cpAPI.PUT("/model-providers/:provider_id", h.handleUpsertDynamicModelProvider)
+		cpAPI.DELETE("/model-providers/:provider_id", h.handleDeleteDynamicModelProvider)
+		cpAPI.GET("/oidc-providers", h.handleListDynamicOidcProviders)
+		cpAPI.PUT("/oidc-providers/:provider_id", h.handleUpsertDynamicOidcProvider)
+		cpAPI.DELETE("/oidc-providers/:provider_id", h.handleDeleteDynamicOidcProvider)
 		cpAPI.GET("/api-keys", h.handleListAPIKeys)
 		cpAPI.POST("/api-keys", h.handleCreateAPIKey)
 		cpAPI.POST("/api-keys/:key_id/rotate", h.handleRotateAPIKey)
@@ -288,6 +300,19 @@ func NewRouterController(
 		embAPI.GET("/jobs", h.handleListEmbeddingJobs)
 		embAPI.POST("/jobs", h.handleCreateEmbeddingJob)
 		embAPI.POST("/jobs/:job_id/cancel", h.handleCancelEmbeddingJob)
+	}
+
+	if cfg.ControlPlane.Enabled() && evalStore != nil {
+		evalAPI := engine.Group("/internal/v1/eval")
+		evalAPI.Use(h.bearerAuthMiddleware(h.cfg.ControlPlane.APIKey))
+		evalAPI.Use(h.concurrencyLimitMiddleware())
+		evalAPI.GET("/datasets", h.handleListEvalDatasets)
+		evalAPI.PUT("/datasets/:dataset_id", h.handleUpsertEvalDataset)
+		evalAPI.DELETE("/datasets/:dataset_id", h.handleDeleteEvalDataset)
+		evalAPI.GET("/runs", h.handleListEvalRuns)
+		evalAPI.GET("/runs/:run_id", h.handleGetEvalRun)
+		evalAPI.POST("/runs", h.handleCreateEvalRun)
+		evalAPI.DELETE("/runs/:run_id", h.handleDeleteEvalRun)
 	}
 
 	if cfg.ControlPlane.Enabled() && usageStore != nil {
@@ -399,6 +424,8 @@ func classifyRoute(c *gin.Context) string {
 			return routeDocumentsGet
 		}
 		return routeDocumentsDelete
+	case "/v1/documents/:id/chunks":
+		return routeDocumentsGet
 	case "/v1/document-stats":
 		return routeDocumentsStats
 	case "/internal/v1/audit":
@@ -412,7 +439,7 @@ func classifyRoute(c *gin.Context) string {
 	case "/internal/v1/usage/batch", "/internal/v1/usage/summary":
 		return routeInternalUsage
 	default:
-		if strings.HasPrefix(c.FullPath(), "/internal/v1/control-plane/") || strings.HasPrefix(c.FullPath(), "/internal/v1/embedding/") {
+		if strings.HasPrefix(c.FullPath(), "/internal/v1/control-plane/") || strings.HasPrefix(c.FullPath(), "/internal/v1/embedding/") || strings.HasPrefix(c.FullPath(), "/internal/v1/eval/") {
 			return routeInternalCP
 		}
 		return routeOther
@@ -807,19 +834,21 @@ func (h *Handler) handleUploadDocument(c *gin.Context) {
 	}
 
 	var (
-		filename       string
-		fileBytes      []byte
-		hasFile        bool
-		docID          string
-		tenantID       string
-		dataScope      string
-		explicitTitle  string
-		sensitivity    string
-		metadataRaw    string
-		indexVersion   string
-		formScopesRaw  []string
-		formScopesSeen bool
-		partsCount     int
+		filename        string
+		fileBytes       []byte
+		hasFile         bool
+		docID           string
+		tenantID        string
+		dataScope       string
+		explicitTitle   string
+		sensitivity     string
+		metadataRaw     string
+		indexVersion    string
+		chunkMaxRaw     string
+		chunkOverlapRaw string
+		formScopesRaw   []string
+		formScopesSeen  bool
+		partsCount      int
 	)
 
 	for {
@@ -901,6 +930,10 @@ func (h *Handler) handleUploadDocument(c *gin.Context) {
 			metadataRaw = val
 		case "index_version":
 			indexVersion = val
+		case "chunk_max_chars":
+			chunkMaxRaw = val
+		case "chunk_overlap_chars":
+			chunkOverlapRaw = val
 		case "allowed_data_scopes":
 			formScopesSeen = true
 			formScopesRaw = append(formScopesRaw, val)
@@ -964,6 +997,48 @@ func (h *Handler) handleUploadDocument(c *gin.Context) {
 		metaJSON = string(encoded)
 	}
 
+	chunkMaxChars := ingestCfg.ChunkMaxChars
+	chunkOverlapChars := ingestCfg.ChunkOverlapChars
+	explicitOverlap := false
+	if h.cpStore != nil {
+		pol, polErr := h.cpStore.GetTenantPolicy(c.Request.Context(), tenantID)
+		if polErr != nil {
+			h.logger.Warn("upload_tenant_policy_lookup_failed", "tenant_id", tenantID, "error", polErr.Error())
+		} else if pol != nil {
+			if pol.ChunkMaxChars != nil {
+				chunkMaxChars = *pol.ChunkMaxChars
+			}
+			if pol.ChunkOverlapChars != nil {
+				chunkOverlapChars = *pol.ChunkOverlapChars
+				explicitOverlap = true
+			}
+		}
+	}
+	if chunkMaxRaw != "" {
+		parsedMax, err := strconv.Atoi(chunkMaxRaw)
+		if err != nil || parsedMax < 100 || parsedMax > 4000 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_chunk_max_chars"})
+			return
+		}
+		chunkMaxChars = parsedMax
+	}
+	if chunkOverlapRaw != "" {
+		parsedOverlap, err := strconv.Atoi(chunkOverlapRaw)
+		if err != nil || parsedOverlap < 0 || parsedOverlap > 1000 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_chunk_overlap_chars"})
+			return
+		}
+		chunkOverlapChars = parsedOverlap
+		explicitOverlap = true
+	}
+	if chunkOverlapChars >= chunkMaxChars {
+		if explicitOverlap {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_chunk_overlap_chars"})
+			return
+		}
+		chunkOverlapChars = chunkMaxChars - 1
+	}
+
 	limits := ingest.Limits{
 		MaxFileBytes:            ingestCfg.MaxFileBytes,
 		MaxZipExpandRatio:       ingestCfg.MaxZipExpandRatio,
@@ -971,8 +1046,8 @@ func (h *Handler) handleUploadDocument(c *gin.Context) {
 		MaxPages:                ingestCfg.MaxPages,
 		MaxChunks:               ingestCfg.MaxChunks,
 		ParseTimeout:            ingestCfg.ParseTimeout,
-		ChunkMaxChars:           ingestCfg.ChunkMaxChars,
-		ChunkOverlapChars:       ingestCfg.ChunkOverlapChars,
+		ChunkMaxChars:           chunkMaxChars,
+		ChunkOverlapChars:       chunkOverlapChars,
 	}
 	parser := ingest.NewParser(limits)
 	parsed, err := parser.ParseContext(c.Request.Context(), filename, fileBytes)
@@ -1298,6 +1373,53 @@ func (h *Handler) handleGetDocument(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, doc)
+}
+
+func (h *Handler) handleListDocumentChunks(c *gin.Context) {
+	docID := strings.TrimSpace(c.Param("id"))
+	if docID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_document_id"})
+		return
+	}
+	tenantID := strings.TrimSpace(c.Query("tenant_id"))
+	if tenantID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "tenant_id_required"})
+		return
+	}
+	allowedScopes, scopesOK := parseOptionalDataScopesQuery(c)
+	if !scopesOK {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_data_scopes"})
+		return
+	}
+	limit := 20
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < 1 || parsed > 100 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_limit"})
+			return
+		}
+		limit = parsed
+	}
+	offset := 0
+	if rawOffset := strings.TrimSpace(c.Query("offset")); rawOffset != "" {
+		parsed, err := strconv.Atoi(rawOffset)
+		if err != nil || parsed < 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_offset"})
+			return
+		}
+		offset = parsed
+	}
+	page, err := h.store.ListDocumentChunks(c.Request.Context(), docID, tenantID, allowedScopes, limit, offset)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "not_found"})
+			return
+		}
+		h.logger.Error("list_document_chunks_failed", "error", err.Error())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database_unavailable"})
+		return
+	}
+	c.JSON(http.StatusOK, page)
 }
 
 func (h *Handler) handleDocumentStats(c *gin.Context) {

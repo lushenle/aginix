@@ -17,14 +17,17 @@ import { useI18n } from "../../i18n";
 import {
   ApiError,
   fetchAdminModels,
+  fetchAdminRevisionDetail,
   fetchAdminRevisions,
   fetchAdminTenantPolicy,
   fetchAdminTenants,
   fetchOpsConfig,
   fetchPromptProfiles,
   rollbackAdminRevision,
+  triggerControlPlaneSync,
   upsertAdminTenantPolicy,
 } from "../../lib/api";
+import { computeJsonDiff, type JsonDiffRow } from "../../lib/workbench";
 import type {
   BudgetExceededAction,
   ControlPlaneRevision,
@@ -32,6 +35,7 @@ import type {
   ModelRouteTarget,
   ModelsOverviewResponse,
   PromptProfileRecord,
+  RevisionDetailRecord,
   TenantPolicyRecord,
   TenantRecord,
 } from "../../lib/types";
@@ -104,6 +108,10 @@ export function PoliciesPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [diffRevision, setDiffRevision] = useState<RevisionDetailRecord | null>(null);
+  const [diffRows, setDiffRows] = useState<JsonDiffRow[]>([]);
+  const [diffLoading, setDiffLoading] = useState(false);
 
   // Form state
   const [policyRev, setPolicyRev] = useState(0);
@@ -131,6 +139,10 @@ export function PoliciesPage() {
   const [budgetWarnPercent, setBudgetWarnPercent] = useState("80");
   const [budgetExceededAction, setBudgetExceededAction] =
     useState<BudgetExceededAction>("degrade_to_retrieval");
+  const [rerankerMode, setRerankerMode] = useState<"inherit" | "on" | "off">("inherit");
+  const [rerankerTopN, setRerankerTopN] = useState("");
+  const [chunkMaxChars, setChunkMaxChars] = useState("");
+  const [chunkOverlapChars, setChunkOverlapChars] = useState("");
   const [changeSummary, setChangeSummary] = useState("");
   const [pendingRollback, setPendingRollback] = useState<ControlPlaneRevision | null>(null);
 
@@ -157,6 +169,12 @@ export function PoliciesPage() {
     setMonthlyCostLimitUsd(formatMicrosAsUsdInput(rec?.monthly_cost_limit_micros));
     setBudgetWarnPercent(String(rec?.budget_warn_percent ?? 80));
     setBudgetExceededAction(rec?.budget_exceeded_action ?? "degrade_to_retrieval");
+    setRerankerMode(
+      rec?.reranker_enabled === true ? "on" : rec?.reranker_enabled === false ? "off" : "inherit",
+    );
+    setRerankerTopN(rec?.reranker_top_n != null ? String(rec.reranker_top_n) : "");
+    setChunkMaxChars(rec?.chunk_max_chars != null ? String(rec.chunk_max_chars) : "");
+    setChunkOverlapChars(rec?.chunk_overlap_chars != null ? String(rec.chunk_overlap_chars) : "");
   };
 
   const loadTenantDetails = useCallback(async (tid: string) => {
@@ -249,6 +267,19 @@ export function PoliciesPage() {
 
     setSaving(true);
     setBanner(null);
+    const parsedRerankerTopN = optNum(rerankerTopN);
+    const parsedChunkMax = optNum(chunkMaxChars);
+    const parsedChunkOverlap = chunkOverlapChars.trim() === "" ? null : Number(chunkOverlapChars);
+    if (
+      parsedChunkMax != null &&
+      parsedChunkOverlap != null &&
+      Number.isFinite(parsedChunkOverlap) &&
+      parsedChunkOverlap >= parsedChunkMax
+    ) {
+      setSaving(false);
+      setBanner({ kind: "err", text: t("policies.chunkOverlapInvalid") });
+      return;
+    }
     try {
       const res = await upsertAdminTenantPolicy(selectedTenant, {
         quota_window_secs: optNum(quotaWindow),
@@ -275,6 +306,13 @@ export function PoliciesPage() {
         monthly_cost_limit_micros: monthlyCost.value,
         budget_warn_percent: warnVal,
         budget_exceeded_action: budgetExceededAction,
+        reranker_enabled: rerankerMode === "inherit" ? null : rerankerMode === "on",
+        reranker_top_n: parsedRerankerTopN,
+        chunk_max_chars: parsedChunkMax,
+        chunk_overlap_chars:
+          parsedChunkOverlap != null && Number.isFinite(parsedChunkOverlap)
+            ? Math.trunc(parsedChunkOverlap)
+            : null,
         expected_revision: policyRev,
         change_summary: changeSummary.trim() || `update policy for ${selectedTenant}`,
       });
@@ -361,6 +399,57 @@ export function PoliciesPage() {
     [revPageSize, revisions, safeRevPage],
   );
 
+  const handleOpenDiff = async (rev: ControlPlaneRevision) => {
+    setDiffLoading(true);
+    setBanner(null);
+    try {
+      const latestSameTarget = revisions.find(
+        (item) => item.kind === rev.kind && item.target_id === rev.target_id,
+      );
+      const latestRevNum = latestSameTarget?.revision;
+      const [targetDetail, latestDetail] = await Promise.all([
+        fetchAdminRevisionDetail(rev.revision),
+        latestRevNum && latestRevNum !== rev.revision
+          ? fetchAdminRevisionDetail(latestRevNum)
+          : Promise.resolve(null),
+      ]);
+      const rows = computeJsonDiff(
+        targetDetail.payload_json,
+        latestDetail ? latestDetail.payload_json : targetDetail.payload_json,
+      );
+      setDiffRevision(targetDetail);
+      setDiffRows(rows);
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.code} (${err.status})` : String(err);
+      setBanner({ kind: "err", text: msg });
+    } finally {
+      setDiffLoading(false);
+    }
+  };
+
+  const handleSyncNow = async () => {
+    setSyncing(true);
+    setBanner(null);
+    try {
+      const res = await triggerControlPlaneSync();
+      if (res.enabled === false || res.synced === false) {
+        setBanner({ kind: "err", text: t("policies.syncUnavailable") });
+        return;
+      }
+      const rev = res.revision ?? res.global_revision ?? policyRev;
+      setBanner({ kind: "ok", text: t("policies.syncSuccess", { rev }) });
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 503)) {
+        setBanner({ kind: "err", text: t("policies.syncUnavailable") });
+      } else {
+        const msg = err instanceof ApiError ? `${err.code} (${err.status})` : String(err);
+        setBanner({ kind: "err", text: msg });
+      }
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -368,17 +457,30 @@ export function PoliciesPage() {
           <h1 className="text-xl font-semibold text-slate-900">{t("policies.title")}</h1>
           <p className="mt-1 text-sm text-slate-600">{t("policies.subtitle")}</p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            void loadStaticCatalog();
-            void loadTenantDetails(selectedTenant);
-          }}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          <span>{t("ops.refresh")}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {canWrite && !cpUnavailable && (
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => void handleSyncNow()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+              <span>{syncing ? t("policies.syncing") : t("policies.syncNow")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              void loadStaticCatalog();
+              void loadTenantDetails(selectedTenant);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            <span>{t("ops.refresh")}</span>
+          </button>
+        </div>
       </div>
 
       {cpUnavailable && (
@@ -852,6 +954,66 @@ export function PoliciesPage() {
             </div>
           </div>
 
+          <div className="border-t border-slate-100 pt-4">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+              {t("policies.rerankerSection")}
+            </h2>
+            <div className="mt-2.5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="text-xs text-slate-700">
+                {t("policies.rerankerModeLabel")}
+                <select
+                  disabled={!canWrite || cpUnavailable}
+                  value={rerankerMode}
+                  onChange={(e) => setRerankerMode(e.target.value as "inherit" | "on" | "off")}
+                  className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs disabled:bg-slate-100"
+                >
+                  <option value="inherit">{t("policies.rerankerInherit")}</option>
+                  <option value="on">{t("policies.rerankerForceOn")}</option>
+                  <option value="off">{t("policies.rerankerForceOff")}</option>
+                </select>
+              </label>
+              <label className="text-xs text-slate-700">
+                {t("policies.rerankerTopN")}
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  disabled={!canWrite || cpUnavailable}
+                  value={rerankerTopN}
+                  onChange={(e) => setRerankerTopN(e.target.value)}
+                  placeholder="10"
+                  className="mt-1 block w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-100"
+                />
+              </label>
+              <label className="text-xs text-slate-700">
+                {t("policies.chunkMaxChars")}
+                <input
+                  type="number"
+                  min={100}
+                  max={4000}
+                  disabled={!canWrite || cpUnavailable}
+                  value={chunkMaxChars}
+                  onChange={(e) => setChunkMaxChars(e.target.value)}
+                  placeholder="1000"
+                  className="mt-1 block w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-100"
+                />
+              </label>
+              <label className="text-xs text-slate-700">
+                {t("policies.chunkOverlapChars")}
+                <input
+                  type="number"
+                  min={0}
+                  max={1000}
+                  disabled={!canWrite || cpUnavailable}
+                  value={chunkOverlapChars}
+                  onChange={(e) => setChunkOverlapChars(e.target.value)}
+                  placeholder="150"
+                  className="mt-1 block w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs disabled:bg-slate-100"
+                />
+              </label>
+            </div>
+          </div>
+
           {canWrite && !cpUnavailable && (
             <div className="flex flex-wrap items-end gap-3 border-t border-slate-100 pt-4">
               <label className="min-w-[220px] flex-1 text-xs font-medium text-slate-700">
@@ -904,16 +1066,26 @@ export function PoliciesPage() {
                   <div className="mt-1 font-mono text-[10px] text-slate-400">
                     audit={rev.audit_event_id}
                   </div>
-                  {canWrite && !cpUnavailable && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setPendingRollback(rev)}
-                      className="mt-2 inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                      disabled={diffLoading}
+                      onClick={() => void handleOpenDiff(rev)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-60"
                     >
-                      <RotateCcw className="h-3 w-3" />
-                      <span>{t("policies.rollbackButton")}</span>
+                      <span>{t("policies.viewDiff")}</span>
                     </button>
-                  )}
+                    {canWrite && !cpUnavailable && (
+                      <button
+                        type="button"
+                        onClick={() => setPendingRollback(rev)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>{t("policies.rollbackButton")}</span>
+                      </button>
+                    )}
+                  </div>
                 </li>
               ))}
             </ul>
@@ -969,6 +1141,62 @@ export function PoliciesPage() {
                 {t("policies.rollbackButton")}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {diffRevision && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+        >
+          <div className="max-h-[80vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <h2 className="text-sm font-semibold text-slate-900">
+                {t("policies.diffDrawerTitle", { rev: diffRevision.revision })}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setDiffRevision(null)}
+                className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              >
+                {t("kb.cancel")}
+              </button>
+            </div>
+            {diffRevision.change_summary && (
+              <p className="mt-2 text-xs text-slate-600">{diffRevision.change_summary}</p>
+            )}
+            {diffRows.length === 0 ? (
+              <p className="mt-4 text-xs text-slate-500">{t("policies.diffNoChanges")}</p>
+            ) : (
+              <div className="mt-4 overflow-x-auto rounded-xl border border-slate-200">
+                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                  <thead className="bg-slate-50">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold text-slate-700">
+                        {t("policies.diffPath")}
+                      </th>
+                      <th className="px-3 py-2 font-semibold text-slate-700">
+                        {t("policies.diffBefore")}
+                      </th>
+                      <th className="px-3 py-2 font-semibold text-slate-700">
+                        {t("policies.diffAfter")}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 bg-white font-mono">
+                    {diffRows.map((row) => (
+                      <tr key={row.path}>
+                        <td className="px-3 py-2 text-slate-800">{row.path}</td>
+                        <td className="px-3 py-2 text-rose-700">{row.before ?? "—"}</td>
+                        <td className="px-3 py-2 text-emerald-700">{row.after ?? "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -795,6 +795,45 @@ pub(crate) fn parse_search_request(
             ))
         }
     };
+    let data_scopes = match object.get("data_scopes") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Array(items)) => {
+            if items.is_empty() || items.len() > 64 {
+                return Err(AginixError::InvalidRequest(
+                    "data_scopes must contain 1..=64 entries".into(),
+                ));
+            }
+            let mut scopes = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    JsonValue::String(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty()
+                            || trimmed.len() > 128
+                            || trimmed.bytes().any(|b| b.is_ascii_control())
+                        {
+                            return Err(AginixError::InvalidRequest(
+                                "data_scopes entries must be non-empty strings without control characters"
+                                    .into(),
+                            ));
+                        }
+                        scopes.push(trimmed.to_owned());
+                    }
+                    _ => {
+                        return Err(AginixError::InvalidRequest(
+                            "data_scopes entries must be strings".into(),
+                        ));
+                    }
+                }
+            }
+            Some(scopes.into_boxed_slice())
+        }
+        _ => {
+            return Err(AginixError::InvalidRequest(
+                "data_scopes must be an array of strings".into(),
+            ));
+        }
+    };
     let budget = match object.get("budget") {
         None | Some(JsonValue::Null) => Budget::default(),
         Some(JsonValue::Object(value)) => {
@@ -832,12 +871,94 @@ pub(crate) fn parse_search_request(
         query,
         limit,
         answer_mode,
+        data_scopes,
         budget,
         deadline,
         body_bytes: body.len(),
         quota_cost: limit.min(100),
         cancellation,
     })
+}
+
+pub(crate) fn parse_eval_compare_request(
+    headers: &HeaderMap,
+    body: &[u8],
+    max_timeout: Duration,
+    max_limit: usize,
+    cancellation: CancellationToken,
+) -> crate::Result<(DeliverySearchRequest, crate::EvalCompareOverrides)> {
+    let search = parse_search_request(headers, body, max_timeout, max_limit, cancellation)?;
+    let object = match parse_json(body, 8)? {
+        JsonValue::Object(object) => object,
+        _ => {
+            return Err(AginixError::InvalidRequest(
+                "eval compare body must be a JSON object".into(),
+            ))
+        }
+    };
+    let mut overrides = crate::EvalCompareOverrides::default();
+    if let Some(ov_val) = object.get("overrides") {
+        match ov_val {
+            JsonValue::Null => {}
+            JsonValue::Object(ov_obj) => {
+                let parse_opt_str = |key: &str| -> crate::Result<Option<String>> {
+                    match ov_obj.get(key) {
+                        None | Some(JsonValue::Null) => Ok(None),
+                        Some(JsonValue::String(s)) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                Ok(None)
+                            } else if trimmed.len() > 128 {
+                                Err(AginixError::InvalidRequest(format!(
+                                    "overrides.{key} exceeds 128 bytes"
+                                )))
+                            } else {
+                                Ok(Some(trimmed.to_owned()))
+                            }
+                        }
+                        _ => Err(AginixError::InvalidRequest(format!(
+                            "overrides.{key} must be a string"
+                        ))),
+                    }
+                };
+                overrides.chat_provider_id = parse_opt_str("chat_provider_id")?;
+                overrides.chat_model = parse_opt_str("chat_model")?;
+                overrides.prompt_profile_id = parse_opt_str("prompt_profile_id")?;
+                overrides.reranker_enabled = match ov_obj.get("reranker_enabled") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(JsonValue::Bool(b)) => Some(*b),
+                    _ => {
+                        return Err(AginixError::InvalidRequest(
+                            "overrides.reranker_enabled must be a boolean".into(),
+                        ));
+                    }
+                };
+                overrides.reranker_top_n = match ov_obj.get("reranker_top_n") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(_) => {
+                        let parsed = number_field(ov_obj, "reranker_top_n")?;
+                        let val = usize::try_from(parsed).map_err(|_| {
+                            AginixError::InvalidRequest(
+                                "overrides.reranker_top_n must be within 1..=100".into(),
+                            )
+                        })?;
+                        if !(1..=100).contains(&val) {
+                            return Err(AginixError::InvalidRequest(
+                                "overrides.reranker_top_n must be within 1..=100".into(),
+                            ));
+                        }
+                        Some(val)
+                    }
+                };
+            }
+            _ => {
+                return Err(AginixError::InvalidRequest(
+                    "overrides must be a JSON object".into(),
+                ));
+            }
+        }
+    }
+    Ok((search, overrides))
 }
 
 pub(crate) fn parse_fingerprint_ids_request(body: &[u8]) -> crate::Result<Vec<String>> {

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -210,6 +211,51 @@ func (h *Handler) handleKBGetDocument(c *gin.Context) {
 	writeRawJSON(c, resp)
 }
 
+func (h *Handler) handleKBListDocumentChunks(c *gin.Context) {
+	_, identity, ok := h.requireIdentityAndPermission(c, "documents:read")
+	if !ok {
+		return
+	}
+	if h.gateway == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gateway_not_configured"})
+		return
+	}
+	if len(identity.DataScopes) == 0 {
+		c.JSON(http.StatusForbidden, gin.H{"error": "data_scope_forbidden"})
+		return
+	}
+	docID := strings.TrimSpace(c.Param("id"))
+	if docID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_document_id"})
+		return
+	}
+	limit := 20
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 100 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_limit"})
+			return
+		}
+		limit = parsed
+	}
+	offset := 0
+	if raw := strings.TrimSpace(c.Query("offset")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_offset"})
+			return
+		}
+		offset = parsed
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := h.gateway.ListDocumentChunks(c.Request.Context(), docID, identity.TenantID, identity.DataScopes, limit, offset, reqID, traceID)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gateway_unavailable"})
+		return
+	}
+	writeRawJSON(c, resp)
+}
+
 func (h *Handler) handleKBStats(c *gin.Context) {
 	_, identity, ok := h.requireIdentityAndPermission(c, "documents:read")
 	if !ok {
@@ -381,17 +427,19 @@ func (h *Handler) handleKBUploadDocument(c *gin.Context) {
 	}
 
 	var (
-		filename       string
-		fileBytes      []byte
-		hasFile        bool
-		providedTenant string
-		dataScope      string
-		docID          string
-		title          string
-		sensitivity    string
-		metadataRaw    string
-		indexVersion   string
-		partsCount     int
+		filename        string
+		fileBytes       []byte
+		hasFile         bool
+		providedTenant  string
+		dataScope       string
+		docID           string
+		title           string
+		sensitivity     string
+		metadataRaw     string
+		indexVersion    string
+		chunkMaxRaw     string
+		chunkOverlapRaw string
+		partsCount      int
 	)
 
 	for {
@@ -474,6 +522,10 @@ func (h *Handler) handleKBUploadDocument(c *gin.Context) {
 			metadataRaw = val
 		case "index_version":
 			indexVersion = val
+		case "chunk_max_chars":
+			chunkMaxRaw = val
+		case "chunk_overlap_chars":
+			chunkOverlapRaw = val
 		}
 	}
 
@@ -487,6 +539,30 @@ func (h *Handler) handleKBUploadDocument(c *gin.Context) {
 	}
 	if dataScope == "" || !scopeAllowed(identity.DataScopes, dataScope) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "data_scope_forbidden"})
+		return
+	}
+
+	var parsedChunkMax, parsedChunkOverlap int
+	hasChunkMax := chunkMaxRaw != ""
+	hasChunkOverlap := chunkOverlapRaw != ""
+	if hasChunkMax {
+		n, err := strconv.Atoi(chunkMaxRaw)
+		if err != nil || n < 100 || n > 4000 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_chunk_max_chars"})
+			return
+		}
+		parsedChunkMax = n
+	}
+	if hasChunkOverlap {
+		n, err := strconv.Atoi(chunkOverlapRaw)
+		if err != nil || n < 0 || n > 1000 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_chunk_overlap_chars"})
+			return
+		}
+		parsedChunkOverlap = n
+	}
+	if hasChunkMax && hasChunkOverlap && parsedChunkOverlap >= parsedChunkMax {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_chunk_overlap_chars"})
 		return
 	}
 
@@ -529,6 +605,12 @@ func (h *Handler) handleKBUploadDocument(c *gin.Context) {
 	}
 	if indexVersion != "" {
 		fields["index_version"] = indexVersion
+	}
+	if chunkMaxRaw != "" {
+		fields["chunk_max_chars"] = chunkMaxRaw
+	}
+	if chunkOverlapRaw != "" {
+		fields["chunk_overlap_chars"] = chunkOverlapRaw
 	}
 	for k, v := range fields {
 		if err := mw.WriteField(k, v); err != nil {

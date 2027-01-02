@@ -2547,10 +2547,7 @@ mod tests {
                 revision: 1,
                 tenants,
                 org_mappings: mappings,
-                tenant_policies: Vec::new(),
-                prompt_profiles: Vec::new(),
-                api_keys: Vec::new(),
-                model_pricing: Vec::new(),
+                ..Default::default()
             })
             .expect("apply snapshot");
         store

@@ -1,19 +1,38 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
   Database,
+  ExternalLink,
   GitBranch,
   RefreshCw,
+  RotateCcw,
+  Save,
   Server,
   Shield,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
-import { ApiError, fetchOpsConfig, fetchOpsOverview } from "../../lib/api";
-import type { EffectiveConfigProjection, OpsOverviewResponse } from "../../lib/types";
+import {
+  ApiError,
+  fetchAdminObservability,
+  fetchOpsConfig,
+  fetchOpsOverview,
+  fetchRevokeDeadLetters,
+  purgeRevokeDeadLetter,
+  replayRevokeDeadLetter,
+  triggerControlPlaneSync,
+  updateAdminObservability,
+} from "../../lib/api";
+import type {
+  EffectiveConfigProjection,
+  OpsOverviewResponse,
+  RevokeDeadLetterItem,
+  RuntimeObservabilitySettings,
+} from "../../lib/types";
 import { useAuth } from "../auth/AuthContext";
 
 function StatusPill({ ok, okLabel, badLabel }: { ok: boolean; okLabel: string; badLabel: string }) {
@@ -31,13 +50,27 @@ function StatusPill({ ok, okLabel, badLabel }: { ok: boolean; okLabel: string; b
 
 export function OpsPage() {
   const { t } = useI18n();
-  const { hasPermission } = useAuth();
+  const { authConfig, hasPermission } = useAuth();
   const canReadPolicy = hasPermission("policy:read");
+  const canWritePolicy = hasPermission("policy:write");
 
   const [overview, setOverview] = useState<OpsOverviewResponse | null>(null);
   const [effectiveConfig, setEffectiveConfig] = useState<EffectiveConfigProjection | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncBanner, setSyncBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [dlqConfigured, setDlqConfigured] = useState(false);
+  const [dlqItems, setDlqItems] = useState<RevokeDeadLetterItem[]>([]);
+  const [dlqPending, setDlqPending] = useState<{
+    kind: "replay" | "purge";
+    item: RevokeDeadLetterItem;
+  } | null>(null);
+  const [dlqActing, setDlqActing] = useState(false);
+  const [obsSettings, setObsSettings] = useState<RuntimeObservabilitySettings | null>(null);
+  const [obsSampleRatio, setObsSampleRatio] = useState("1");
+  const [obsSlowMs, setObsSlowMs] = useState("1000");
+  const [obsSaving, setObsSaving] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -53,6 +86,22 @@ export function OpsPage() {
           setEffectiveConfig(null);
         }
       }
+      try {
+        const dlq = await fetchRevokeDeadLetters(50);
+        setDlqConfigured(dlq.configured);
+        setDlqItems(dlq.items ?? []);
+      } catch {
+        setDlqConfigured(false);
+        setDlqItems([]);
+      }
+      try {
+        const obs = await fetchAdminObservability();
+        setObsSettings(obs);
+        setObsSampleRatio(String(obs.trace_sample_ratio));
+        setObsSlowMs(String(obs.slow_query_threshold_ms));
+      } catch {
+        setObsSettings(null);
+      }
     } catch (err) {
       const code = err instanceof ApiError ? err.code : "network_error";
       setErrorMsg(t("ops.errorGeneric", { code }));
@@ -67,6 +116,94 @@ export function OpsPage() {
 
   const errorKeys = overview?.errors ? Object.keys(overview.errors) : [];
   const deadLetters = overview?.aginix_metrics?.revoke_outbox_dead_letters ?? 0;
+  const grafanaUrl = (overview?.grafana_url || authConfig.grafana_url || "").trim();
+
+  const handleSyncNow = async () => {
+    setSyncing(true);
+    setSyncBanner(null);
+    try {
+      const res = await triggerControlPlaneSync();
+      if (res.enabled === false || res.synced === false) {
+        setSyncBanner({ kind: "err", text: t("policies.syncUnavailable") });
+        return;
+      }
+      const rev = res.revision ?? res.global_revision ?? 0;
+      setSyncBanner({ kind: "ok", text: t("policies.syncSuccess", { rev }) });
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 503)) {
+        setSyncBanner({ kind: "err", text: t("policies.syncUnavailable") });
+      } else {
+        setSyncBanner({
+          kind: "err",
+          text: err instanceof ApiError ? `${err.code} (${err.status})` : String(err),
+        });
+      }
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleConfirmDlqAction = async () => {
+    if (!dlqPending) return;
+    setDlqActing(true);
+    setSyncBanner(null);
+    try {
+      const { kind, item } = dlqPending;
+      if (kind === "replay") {
+        await replayRevokeDeadLetter(item.record_id);
+        setSyncBanner({ kind: "ok", text: t("ops.dlqReplayedOk", { id: item.record_id }) });
+      } else {
+        await purgeRevokeDeadLetter(item.record_id);
+        setSyncBanner({ kind: "ok", text: t("ops.dlqPurgedOk", { id: item.record_id }) });
+      }
+      setDlqPending(null);
+      const dlq = await fetchRevokeDeadLetters(50);
+      setDlqConfigured(dlq.configured);
+      setDlqItems(dlq.items ?? []);
+    } catch (err) {
+      setDlqPending(null);
+      const msg = err instanceof ApiError ? `${err.code} (${err.status})` : String(err);
+      setSyncBanner({ kind: "err", text: msg });
+    } finally {
+      setDlqActing(false);
+    }
+  };
+
+  const handleSaveObservability = async (e: FormEvent) => {
+    e.preventDefault();
+    const ratio = Number(obsSampleRatio);
+    const slowMs = Number.parseInt(obsSlowMs, 10);
+    if (
+      !Number.isFinite(ratio) ||
+      ratio < 0 ||
+      ratio > 1 ||
+      !Number.isFinite(slowMs) ||
+      slowMs < 50 ||
+      slowMs > 60000
+    ) {
+      setSyncBanner({ kind: "err", text: t("ops.obsInvalid") });
+      return;
+    }
+    setObsSaving(true);
+    setSyncBanner(null);
+    try {
+      const res = await updateAdminObservability({
+        trace_sample_ratio: ratio,
+        slow_query_threshold_ms: slowMs,
+        expected_revision: obsSettings?.revision,
+        change_summary: `update observability sampling=${ratio} slow_ms=${slowMs}`,
+      });
+      setObsSettings(res.observability);
+      setObsSampleRatio(String(res.observability.trace_sample_ratio));
+      setObsSlowMs(String(res.observability.slow_query_threshold_ms));
+      setSyncBanner({ kind: "ok", text: t("ops.obsSaved", { rev: res.global_revision }) });
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.code} (${err.status})` : String(err);
+      setSyncBanner({ kind: "err", text: msg });
+    } finally {
+      setObsSaving(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -83,6 +220,28 @@ export function OpsPage() {
                 : t("ops.sourceDirect")}
             </span>
           )}
+          {grafanaUrl && (
+            <a
+              href={grafanaUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>{t("ops.openGrafana")}</span>
+            </a>
+          )}
+          {canWritePolicy && (
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => void handleSyncNow()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+              <span>{syncing ? t("policies.syncing") : t("policies.syncNow")}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void load()}
@@ -93,6 +252,19 @@ export function OpsPage() {
           </button>
         </div>
       </div>
+
+      {syncBanner && (
+        <div
+          role="status"
+          className={`rounded-2xl border p-3.5 text-xs ${
+            syncBanner.kind === "ok"
+              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+              : "border-amber-200 bg-amber-50 text-amber-900"
+          }`}
+        >
+          {syncBanner.text}
+        </div>
+      )}
 
       {errorMsg && (
         <div
@@ -499,8 +671,165 @@ export function OpsPage() {
               </div>
             ) : null}
           </section>
+
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">{t("ops.dlqTitle")}</h2>
+                <p className="mt-0.5 text-xs text-slate-500">{t("ops.dlqSubtitle")}</p>
+              </div>
+            </div>
+            {!dlqConfigured ? (
+              <p className="mt-3 text-xs text-slate-500">{t("ops.dlqNotConfigured")}</p>
+            ) : dlqItems.length === 0 ? (
+              <p className="mt-3 text-xs text-slate-500">{t("ops.dlqEmpty")}</p>
+            ) : (
+              <div className="mt-3 overflow-x-auto rounded-xl border border-slate-200">
+                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">{t("ops.dlqColRecordId")}</th>
+                      <th className="px-3 py-2 font-semibold">{t("ops.dlqColAttempt")}</th>
+                      <th className="px-3 py-2 font-semibold">{t("ops.dlqColDeadLetteredAt")}</th>
+                      {canWritePolicy && (
+                        <th className="px-3 py-2 text-right font-semibold">
+                          {t("ops.dlqColAction")}
+                        </th>
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 bg-white">
+                    {dlqItems.map((item) => (
+                      <tr key={item.record_id}>
+                        <td className="px-3 py-2 font-mono text-slate-800">{item.record_id}</td>
+                        <td className="px-3 py-2 font-mono text-slate-600">
+                          {item.attempt != null ? item.attempt : "—"}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-slate-600">
+                          {new Date(item.dead_lettered_at_unix_ms).toISOString()}
+                        </td>
+                        {canWritePolicy && (
+                          <td className="px-3 py-2 text-right">
+                            <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={!item.replayable}
+                                title={item.replayable ? undefined : t("ops.dlqLegacyNoPayload")}
+                                onClick={() => setDlqPending({ kind: "replay", item })}
+                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-45"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                <span>{t("ops.dlqReplay")}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDlqPending({ kind: "purge", item })}
+                                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                <span>{t("ops.dlqPurge")}</span>
+                              </button>
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {obsSettings && (
+            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+              <h2 className="text-sm font-semibold text-slate-900">{t("ops.obsTitle")}</h2>
+              <p className="mt-0.5 text-xs text-slate-500">{t("ops.obsSubtitle")}</p>
+              <form
+                onSubmit={(e) => void handleSaveObservability(e)}
+                className="mt-3 grid gap-3 sm:grid-cols-3 sm:items-end"
+              >
+                <label className="text-xs font-medium text-slate-700">
+                  {t("ops.obsSampleRatio")}
+                  <input
+                    type="number"
+                    min={0}
+                    max={1}
+                    step="0.05"
+                    disabled={!canWritePolicy}
+                    value={obsSampleRatio}
+                    onChange={(e) => setObsSampleRatio(e.target.value)}
+                    className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs disabled:bg-slate-100"
+                  />
+                </label>
+                <label className="text-xs font-medium text-slate-700">
+                  {t("ops.obsSlowThresholdMs")}
+                  <input
+                    type="number"
+                    min={50}
+                    max={60000}
+                    step={50}
+                    disabled={!canWritePolicy}
+                    value={obsSlowMs}
+                    onChange={(e) => setObsSlowMs(e.target.value)}
+                    className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs disabled:bg-slate-100"
+                  />
+                </label>
+                {canWritePolicy && (
+                  <button
+                    type="submit"
+                    disabled={obsSaving}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-60"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>{t("ops.obsSave")}</span>
+                  </button>
+                )}
+              </form>
+            </section>
+          )}
         </>
       ) : null}
+
+      {dlqPending && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
+            <h3 className="text-sm font-semibold text-slate-900">
+              {dlqPending.kind === "replay"
+                ? t("ops.dlqConfirmReplayTitle")
+                : t("ops.dlqConfirmPurgeTitle")}
+            </h3>
+            <p className="mt-2 text-xs text-slate-600">
+              {t("ops.dlqConfirmBody", { id: dlqPending.item.record_id })}
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={dlqActing}
+                onClick={() => setDlqPending(null)}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              >
+                {t("kb.cancel")}
+              </button>
+              <button
+                type="button"
+                disabled={dlqActing}
+                onClick={() => void handleConfirmDlqAction()}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60 ${
+                  dlqPending.kind === "replay"
+                    ? "bg-indigo-600 hover:bg-indigo-500"
+                    : "bg-rose-600 hover:bg-rose-500"
+                }`}
+              >
+                {dlqPending.kind === "replay" ? t("ops.dlqReplay") : t("ops.dlqPurge")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

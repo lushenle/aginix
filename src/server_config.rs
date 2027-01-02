@@ -1025,6 +1025,10 @@ pub struct ControlPlaneSectionConfig {
     /// used to verify tenant API keys (`agx_...`) consistently with `search-gateway`.
     #[serde(default)]
     pub api_key_hmac_key_ref: Option<String>,
+    /// Optional secret reference (`env:` or `file:`) for the shared 32-byte AES-256-GCM key
+    /// used to decrypt dynamic Model/OIDC provider secrets synced from `search-gateway`.
+    #[serde(default)]
+    pub provider_secrets_aes_key_ref: Option<String>,
     /// Background snapshot polling interval in seconds (default `5`).
     #[serde(default = "default_control_plane_sync_interval_secs")]
     pub sync_interval_secs: u64,
@@ -1046,6 +1050,13 @@ impl fmt::Debug for ControlPlaneSectionConfig {
             .field(
                 "api_key_hmac_key_ref",
                 &self.api_key_hmac_key_ref.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "provider_secrets_aes_key_ref",
+                &self
+                    .provider_secrets_aes_key_ref
+                    .as_ref()
+                    .map(|_| "<redacted>"),
             )
             .field("sync_interval_secs", &self.sync_interval_secs)
             .field("timeout_secs", &self.timeout_secs)
@@ -1412,6 +1423,9 @@ impl ServerConfig {
             let _ = SecretRef::parse(&cp.api_key_ref)?;
             if let Some(hmac_ref) = &cp.api_key_hmac_key_ref {
                 let _ = SecretRef::parse(hmac_ref)?;
+            }
+            if let Some(aes_ref) = &cp.provider_secrets_aes_key_ref {
+                let _ = SecretRef::parse(aes_ref)?;
             }
             validate_allowed_hosts(&cp.allowed_hosts, "control_plane")?;
             ModelEndpointPolicy::production(cp.allowed_hosts.clone())
@@ -1842,6 +1856,19 @@ impl ServerConfig {
             None => Ok(None),
         }
     }
+
+    /// Parses and returns the optional shared 32-byte dynamic provider secrets AES-256-GCM key
+    /// reference from `[control_plane].provider_secrets_aes_key_ref`.
+    pub fn provider_secrets_aes_key_ref(&self) -> Result<Option<SecretRef>> {
+        match self
+            .control_plane
+            .as_ref()
+            .and_then(|cp| cp.provider_secrets_aes_key_ref.as_deref())
+        {
+            Some(raw) => Ok(Some(SecretRef::parse(raw)?)),
+            None => Ok(None),
+        }
+    }
     /// Builds and validates the [`RedisConnectionConfig`] from `[redis]`.
     pub fn redis_connection_config(&self) -> Result<RedisConnectionConfig> {
         if self.redis.timeout_secs > MAX_TIMEOUT_SECS {
@@ -2095,6 +2122,9 @@ impl ServerConfig {
             refs.push(SecretRef::parse(&cp.api_key_ref)?);
             if let Some(hmac_ref) = &cp.api_key_hmac_key_ref {
                 refs.push(SecretRef::parse(hmac_ref)?);
+            }
+            if let Some(aes_ref) = &cp.provider_secrets_aes_key_ref {
+                refs.push(SecretRef::parse(aes_ref)?);
             }
         }
         if let Some(audit) = &self.audit {

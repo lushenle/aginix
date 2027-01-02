@@ -62,6 +62,8 @@ statement_timeout_ms = 5000
 # [control_plane]
 # api_key_ref = "env:AGINIX_CONTROL_PLANE_API_KEY"
 # api_key_hmac_key_ref = "env:AGINIX_API_KEY_HMAC_KEY"
+# Optional 32-byte AES-256-GCM key shared with aginix-server for encrypted dynamic Model/OIDC providers.
+# provider_secrets_aes_key_ref = "env:AGINIX_PROVIDER_SECRETS_AES_KEY"
 # [control_plane.allowed_chat_models]
 # default = ["gpt-4.1-mini", "gpt-4o-mini"]
 

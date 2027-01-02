@@ -32,6 +32,7 @@ export interface AuthConfig {
   oidc_providers?: PublicOIDCProvider[];
   dev_session_login_enabled: boolean;
   env: "local" | "production" | string;
+  grafana_url?: string;
 }
 
 export interface SearchBudgetOverride {
@@ -45,6 +46,7 @@ export interface SearchRequestPayload {
   limit?: number;
   answer_mode?: boolean;
   budget?: SearchBudgetOverride;
+  data_scopes?: string[];
 }
 
 export interface PublicSearchHit {
@@ -422,6 +424,7 @@ export interface TraceDetailResponse {
 export interface OpsOverviewResponse {
   metrics_source: "prometheus" | "direct_single_replica" | string;
   collected_at: string;
+  grafana_url?: string;
   aginix_health: OpsServiceHealth;
   gateway_health: OpsServiceHealth;
   aginix_metrics?: AginixMetricsSnapshot;
@@ -547,6 +550,10 @@ export interface TenantPolicyRecord {
   monthly_cost_limit_micros?: number | null;
   budget_warn_percent?: number;
   budget_exceeded_action?: BudgetExceededAction;
+  reranker_enabled?: boolean | null;
+  reranker_top_n?: number | null;
+  chunk_max_chars?: number | null;
+  chunk_overlap_chars?: number | null;
   revision: number;
   updated_at?: string;
 }
@@ -570,11 +577,26 @@ export interface EmbeddingStatusProjection {
   secret_source?: string;
 }
 
+export interface RerankerStatusProjection {
+  enabled: boolean;
+  model?: string | null;
+  secret_source?: string | null;
+}
+
+export interface RerankerProbeResult {
+  configured: boolean;
+  reachable: boolean;
+  model?: string | null;
+  latency_ms: number;
+  status_code?: string | null;
+}
+
 export interface ModelsOverviewResponse {
   chat_providers: EffectiveModelProviderProjection[];
   active_tenant_model: { provider_id: string; model: string } | null;
   synthesis_enabled?: boolean;
   embedding: EmbeddingStatusProjection;
+  reranker?: RerankerStatusProjection | null;
   control_plane_enabled: boolean;
 }
 
@@ -635,4 +657,161 @@ export interface APIKeySecretResponse {
   plaintext_key: string;
   revoked_key?: TenantAPIKeyRecord;
   global_revision: number;
+}
+export interface DocumentChunkRecord {
+  id: string;
+  chunk_index: number;
+  heading_path: string;
+  content: string;
+  char_count: number;
+  has_embedding: boolean;
+}
+
+export interface DocumentChunksResponse {
+  document_id: string;
+  total: number;
+  embedded_count: number;
+  limit: number;
+  offset: number;
+  chunks: DocumentChunkRecord[];
+}
+
+export interface RevisionDetailRecord {
+  revision: number;
+  kind: string;
+  target_id: string;
+  payload_json: unknown;
+  actor_subject_fp?: string;
+  audit_event_id?: string;
+  change_summary?: string;
+  created_at?: string;
+}
+
+export interface ControlPlaneSyncResult {
+  enabled?: boolean;
+  synced?: boolean;
+  changed?: boolean;
+  revision?: number;
+  global_revision?: number;
+}
+
+export interface RuntimeObservabilitySettings {
+  trace_sample_ratio: number;
+  slow_query_threshold_ms: number;
+  revision: number;
+  updated_at?: string;
+}
+
+export interface RevokeDeadLetterItem {
+  record_id: string;
+  attempt?: number | null;
+  enqueued_at_unix_ms?: number | null;
+  dead_lettered_at_unix_ms: number;
+  replayable: boolean;
+}
+
+export interface RevokeDeadLettersResponse {
+  configured: boolean;
+  items: RevokeDeadLetterItem[];
+}
+
+export interface DynamicModelProviderRecord {
+  provider_id: string;
+  display_name: string;
+  endpoint: string;
+  allowed_hosts: string[];
+  default_model: string;
+  allowed_models: string[];
+  timeout_secs: number;
+  secret_configured: boolean;
+  enabled: boolean;
+  revision: number;
+  updated_at?: string;
+}
+
+export interface DynamicModelProvidersResponse {
+  encryption_configured: boolean;
+  items: DynamicModelProviderRecord[];
+}
+
+export interface DynamicOidcProviderRecord {
+  provider_id: string;
+  display_name: string;
+  issuer: string;
+  client_id: string;
+  secret_configured: boolean;
+  redirect_uri: string;
+  allowed_hosts: string[];
+  scopes: string[];
+  groups_claim: string;
+  enabled: boolean;
+  revision: number;
+  updated_at?: string;
+}
+
+export interface DynamicOidcProvidersResponse {
+  encryption_configured: boolean;
+  items: DynamicOidcProviderRecord[];
+}
+
+export interface EvalCompareOverrides {
+  chat_provider_id?: string;
+  chat_model?: string;
+  prompt_profile_id?: string;
+  reranker_enabled?: boolean;
+  reranker_top_n?: number;
+}
+
+export interface EvalDatasetRecord {
+  dataset_id: string;
+  tenant_id: string;
+  name: string;
+  description: string;
+  cases: EvaluationCaseInput[];
+  case_count: number;
+  revision: number;
+  created_by_fp?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface EvalRunSummary {
+  total_cases: number;
+  error_count: number;
+  avg_recall: number;
+  hit_rate: number;
+  p50_ms: number;
+  p95_ms: number;
+  grounded_rate: number;
+  total_tokens?: number;
+  est_cost_micros?: number;
+}
+
+export interface EvalRunCaseOutcome {
+  query_index: number;
+  query: string;
+  expected_count: number;
+  matched_count: number;
+  recall: number;
+  hit: boolean;
+  status: string;
+  grounding: string;
+  latency_ms: number;
+  request_id?: string;
+  trace_id?: string;
+  error_code?: string;
+  answer_excerpt?: string;
+}
+
+export interface EvalRunRecord {
+  run_id: string;
+  dataset_id?: string;
+  tenant_id: string;
+  label: string;
+  experiment_config?: EvalCompareOverrides & { answer_mode?: boolean };
+  summary: EvalRunSummary;
+  case_outcomes?: EvalRunCaseOutcome[];
+  status: "completed" | "partial" | "failed";
+  created_by_fp?: string;
+  created_at?: string;
 }

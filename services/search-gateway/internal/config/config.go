@@ -168,9 +168,10 @@ func (a AuditConfig) Enabled() bool {
 
 // ControlPlaneConfig holds optional settings for dynamic tenant/policy/model control-plane endpoints.
 type ControlPlaneConfig struct {
-	APIKey            string
-	APIKeyHMACKey     []byte
-	AllowedChatModels map[string][]string
+	APIKey                string
+	APIKeyHMACKey         []byte
+	ProviderSecretsAESKey []byte
+	AllowedChatModels     map[string][]string
 }
 
 // Enabled reports whether control-plane internal endpoints are enabled.
@@ -181,6 +182,11 @@ func (c ControlPlaneConfig) Enabled() bool {
 // APIKeyHMACEnabled reports whether a validated 32-byte HMAC key is configured for tenant API keys.
 func (c ControlPlaneConfig) APIKeyHMACEnabled() bool {
 	return len(c.APIKeyHMACKey) == 32
+}
+
+// ProviderSecretsEnabled reports whether a validated 32-byte AES-256-GCM key is configured for dynamic providers.
+func (c ControlPlaneConfig) ProviderSecretsEnabled() bool {
+	return len(c.ProviderSecretsAESKey) == 32
 }
 
 // HasAllowedChatModels reports whether an explicit chat provider/model allowlist is configured.
@@ -315,9 +321,10 @@ type auditSection struct {
 }
 
 type controlPlaneSection struct {
-	APIKeyRef         string              `toml:"api_key_ref"`
-	APIKeyHMACKeyRef  string              `toml:"api_key_hmac_key_ref"`
-	AllowedChatModels map[string][]string `toml:"allowed_chat_models"`
+	APIKeyRef                string              `toml:"api_key_ref"`
+	APIKeyHMACKeyRef         string              `toml:"api_key_hmac_key_ref"`
+	ProviderSecretsAESKeyRef string              `toml:"provider_secrets_aes_key_ref"`
+	AllowedChatModels        map[string][]string `toml:"allowed_chat_models"`
 }
 
 type observabilitySection struct {
@@ -476,6 +483,9 @@ func LoadFromFile(path string) (Config, error) {
 			if strings.TrimSpace(fc.ControlPlane.APIKeyHMACKeyRef) != "" {
 				return Config{}, errors.New("control_plane.api_key_hmac_key_ref requires control_plane.api_key_ref")
 			}
+			if strings.TrimSpace(fc.ControlPlane.ProviderSecretsAESKeyRef) != "" {
+				return Config{}, errors.New("control_plane.provider_secrets_aes_key_ref requires control_plane.api_key_ref")
+			}
 			if len(fc.ControlPlane.AllowedChatModels) > 0 {
 				return Config{}, errors.New("control_plane.allowed_chat_models requires control_plane.api_key_ref")
 			}
@@ -495,14 +505,26 @@ func LoadFromFile(path string) (Config, error) {
 				return Config{}, err
 			}
 		}
+		var providerAESKey []byte
+		if strings.TrimSpace(fc.ControlPlane.ProviderSecretsAESKeyRef) != "" {
+			rawAES, err := resolveSecretRef(fc.ControlPlane.ProviderSecretsAESKeyRef, "control_plane.provider_secrets_aes_key_ref")
+			if err != nil {
+				return Config{}, err
+			}
+			providerAESKey, err = decodeKey32(rawAES, "control_plane.provider_secrets_aes_key_ref")
+			if err != nil {
+				return Config{}, err
+			}
+		}
 		allowedModels, err := normalizeAllowedChatModels(fc.ControlPlane.AllowedChatModels)
 		if err != nil {
 			return Config{}, err
 		}
 		cpCfg = ControlPlaneConfig{
-			APIKey:            cpKey,
-			APIKeyHMACKey:     hmacKey,
-			AllowedChatModels: allowedModels,
+			APIKey:                cpKey,
+			APIKeyHMACKey:         hmacKey,
+			ProviderSecretsAESKey: providerAESKey,
+			AllowedChatModels:     allowedModels,
 		}
 	}
 
@@ -894,6 +916,14 @@ func (c Config) Validate() error {
 		}
 		if c.ControlPlane.Enabled() && subtle.ConstantTimeCompare(c.ControlPlane.APIKeyHMACKey, []byte(c.ControlPlane.APIKey)) == 1 {
 			return errors.New("control_plane api_key_hmac_key must be distinct from control_plane API key")
+		}
+	}
+	if len(c.ControlPlane.ProviderSecretsAESKey) > 0 {
+		if !c.ControlPlane.Enabled() {
+			return errors.New("control_plane.provider_secrets_aes_key_ref requires control_plane.api_key_ref")
+		}
+		if len(c.ControlPlane.ProviderSecretsAESKey) != 32 {
+			return errors.New("control_plane provider_secrets_aes_key must be exactly 32 bytes")
 		}
 	}
 	if len(c.ControlPlane.AllowedChatModels) > 0 {

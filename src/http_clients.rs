@@ -1769,6 +1769,65 @@ where
             .map_or(true, |opened_until| opened_until <= Instant::now())
     }
 
+    /// Executes a bounded connectivity probe against the configured HTTPS reranker endpoint
+    /// and returns a redacted outcome without leaking credentials or upstream response bodies.
+    pub async fn probe(&self) -> crate::RerankerProbeOutcome {
+        let started = Instant::now();
+        let token = match self.credentials.resolve(&self.api_key_ref) {
+            Ok(tok) => tok,
+            Err(_) => {
+                return crate::RerankerProbeOutcome {
+                    model: self.model.clone(),
+                    reachable: false,
+                    latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    status_code: Some("credential_error".into()),
+                };
+            }
+        };
+        let body = serde_json::json!({
+            "model": self.model,
+            "query": "healthcheck",
+            "documents": ["aginix reranker probe"],
+            "top_n": 1
+        })
+        .to_string();
+        let timeout = self.policy.timeout.min(Duration::from_secs(3));
+        let resp = self
+            .client
+            .post(&self.endpoint)
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .timeout(timeout)
+            .body(body)
+            .send()
+            .await;
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match resp {
+            Ok(r) if r.status().is_success() => crate::RerankerProbeOutcome {
+                model: self.model.clone(),
+                reachable: true,
+                latency_ms,
+                status_code: Some(r.status().as_u16().to_string()),
+            },
+            Ok(r) => crate::RerankerProbeOutcome {
+                model: self.model.clone(),
+                reachable: false,
+                latency_ms,
+                status_code: Some(format!("http_{}", r.status().as_u16())),
+            },
+            Err(err) => crate::RerankerProbeOutcome {
+                model: self.model.clone(),
+                reachable: false,
+                latency_ms,
+                status_code: Some(if err.is_timeout() {
+                    "timeout".into()
+                } else {
+                    "transport_error".into()
+                }),
+            },
+        }
+    }
+
     fn try_acquire_circuit(&self) -> Result<RerankerCircuitPermit<'_>> {
         let mut state = lock_reranker_circuit(&self.circuit);
         if state.half_open_probe_in_flight {
@@ -2743,6 +2802,15 @@ where
                 body: body.body.into_bytes(),
             })
         })
+    }
+}
+
+impl<C> crate::RerankerProbe for ReqwestRerankerClient<C>
+where
+    C: SearchCredentialProvider + 'static,
+{
+    fn probe(&self) -> BoxFuture<'_, crate::RerankerProbeOutcome> {
+        Box::pin(async move { ReqwestRerankerClient::probe(self).await })
     }
 }
 

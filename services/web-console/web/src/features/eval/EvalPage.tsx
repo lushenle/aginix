@@ -1,10 +1,33 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { AlertTriangle, Download, FlaskConical, Play, Square } from "lucide-react";
+import { AlertTriangle, Download, FlaskConical, Play, Save, Square, Trash2 } from "lucide-react";
 import { Pagination } from "../../components/Pagination";
 import { useI18n, type MessageKey } from "../../i18n";
-import { ApiError, executeSearch, fingerprintEvalIDs } from "../../lib/api";
-import type { EvaluationCaseInput, GroundingStatus, SearchStatus } from "../../lib/types";
+import {
+  ApiError,
+  createEvalRun,
+  deleteEvalDataset,
+  deleteEvalRun,
+  executeEvalCompare,
+  executeSearch,
+  fetchAdminModels,
+  fetchEvalDatasets,
+  fetchEvalRunDetail,
+  fetchEvalRuns,
+  fetchPromptProfiles,
+  fingerprintEvalIDs,
+  upsertEvalDataset,
+} from "../../lib/api";
+import type {
+  EvalCompareOverrides,
+  EvalDatasetRecord,
+  EvalRunRecord,
+  EvaluationCaseInput,
+  GroundingStatus,
+  ModelsOverviewResponse,
+  PromptProfileRecord,
+  SearchStatus,
+} from "../../lib/types";
 
 const MAX_EVAL_CASES = 100;
 const DEFAULT_EVAL_PAGE_SIZE = 10;
@@ -22,6 +45,7 @@ interface EvalCaseOutcome {
   requestId: string;
   traceId: string;
   errorCode?: string;
+  answerExcerpt?: string;
 }
 
 function parseDataset(raw: string): { cases: EvaluationCaseInput[]; error: "parse" | "too_many" | null } {
@@ -103,8 +127,180 @@ export function EvalPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(DEFAULT_EVAL_PAGE_SIZE);
 
+  // Phase C: Persisted datasets, experiment overrides, and historical run regression
+  const [datasets, setDatasets] = useState<EvalDatasetRecord[]>([]);
+  const [selectedDatasetId, setSelectedDatasetId] = useState("");
+  const [datasetIdInput, setDatasetIdInput] = useState("ds-default");
+  const [datasetNameInput, setDatasetNameInput] = useState("Default Eval Suite");
+  const [datasetDescInput, setDatasetDescInput] = useState("");
+  const [datasetRev, setDatasetRev] = useState(0);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
+  const [modelsOverview, setModelsOverview] = useState<ModelsOverviewResponse | null>(null);
+  const [promptProfiles, setPromptProfiles] = useState<PromptProfileRecord[]>([]);
+  const [expProviderId, setExpProviderId] = useState("");
+  const [expModel, setExpModel] = useState("");
+  const [expPromptId, setExpPromptId] = useState("");
+  const [expReranker, setExpReranker] = useState<"inherit" | "on" | "off">("inherit");
+  const [runLabel, setRunLabel] = useState("");
+  const [savingPersist, setSavingPersist] = useState(false);
+
+  const [runs, setRuns] = useState<EvalRunRecord[]>([]);
+  const [baselineRunId, setBaselineRunId] = useState("");
+  const [targetRunId, setTargetRunId] = useState("");
+  const [baselineDetail, setBaselineDetail] = useState<EvalRunRecord | null>(null);
+  const [targetDetail, setTargetDetail] = useState<EvalRunRecord | null>(null);
+
   const abortRef = useRef<AbortController | null>(null);
 
+  const loadPersistence = useCallback(async () => {
+    const [dsRes, runsRes, modRes, profRes] = await Promise.allSettled([
+      fetchEvalDatasets(),
+      fetchEvalRuns(),
+      fetchAdminModels(),
+      fetchPromptProfiles(),
+    ]);
+    if (dsRes.status === "fulfilled") {
+      setDatasets(dsRes.value.items);
+    }
+    if (runsRes.status === "fulfilled") {
+      setRuns(runsRes.value.items);
+      if (runsRes.value.items.length >= 2) {
+        setTargetRunId((prev) => prev || runsRes.value.items[0].run_id);
+        setBaselineRunId((prev) => prev || runsRes.value.items[1].run_id);
+      } else if (runsRes.value.items.length === 1) {
+        setTargetRunId((prev) => prev || runsRes.value.items[0].run_id);
+      }
+    }
+    if (modRes.status === "fulfilled") {
+      setModelsOverview(modRes.value);
+    }
+    if (profRes.status === "fulfilled") {
+      setPromptProfiles(profRes.value);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPersistence();
+  }, [loadPersistence]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!baselineRunId) {
+      setBaselineDetail(null);
+      return;
+    }
+    void fetchEvalRunDetail(baselineRunId)
+      .then((detail) => {
+        if (!cancelled) setBaselineDetail(detail);
+      })
+      .catch(() => {
+        if (!cancelled) setBaselineDetail(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [baselineRunId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!targetRunId) {
+      setTargetDetail(null);
+      return;
+    }
+    void fetchEvalRunDetail(targetRunId)
+      .then((detail) => {
+        if (!cancelled) setTargetDetail(detail);
+      })
+      .catch(() => {
+        if (!cancelled) setTargetDetail(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [targetRunId]);
+
+  const activeOverrides = useMemo<EvalCompareOverrides>(() => {
+    const ov: EvalCompareOverrides = {};
+    if (expProviderId) ov.chat_provider_id = expProviderId;
+    if (expModel) ov.chat_model = expModel;
+    if (expPromptId) ov.prompt_profile_id = expPromptId;
+    if (expReranker === "on") ov.reranker_enabled = true;
+    if (expReranker === "off") ov.reranker_enabled = false;
+    return ov;
+  }, [expProviderId, expModel, expPromptId, expReranker]);
+
+  const hasOverrides = Object.keys(activeOverrides).length > 0;
+
+  const selectedProviderModels = useMemo(() => {
+    const found = modelsOverview?.chat_providers.find((p) => p.provider_id === expProviderId);
+    return found?.allowed_models ?? [];
+  }, [modelsOverview, expProviderId]);
+
+  const handleSelectDataset = (ds: EvalDatasetRecord) => {
+    setSelectedDatasetId(ds.dataset_id);
+    setDatasetIdInput(ds.dataset_id);
+    setDatasetNameInput(ds.name);
+    setDatasetDescInput(ds.description);
+    setDatasetRev(ds.revision);
+    setDatasetText(JSON.stringify(ds.cases, null, 2));
+    setStatusBanner(null);
+  };
+
+  const handleSaveDataset = async () => {
+    setErrorMsg(null);
+    setStatusBanner(null);
+    const parsed = parseDataset(datasetText);
+    if (parsed.error === "too_many") {
+      setErrorMsg(t("eval.errorTooMany", { count: parsed.cases.length }));
+      return;
+    }
+    if (parsed.error === "parse") {
+      setErrorMsg(t("eval.errorParse"));
+      return;
+    }
+    const id = datasetIdInput.trim();
+    if (!id) return;
+    setSavingPersist(true);
+    try {
+      const res = await upsertEvalDataset(id, {
+        name: datasetNameInput.trim() || id,
+        description: datasetDescInput.trim(),
+        cases: parsed.cases,
+        expected_revision: selectedDatasetId === id ? datasetRev : 0,
+      });
+      setSelectedDatasetId(res.dataset.dataset_id);
+      setDatasetRev(res.dataset.revision);
+      setStatusBanner(
+        t("eval.datasetSaved", { name: res.dataset.name, rev: res.dataset.revision }),
+      );
+      await loadPersistence();
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : "network_error";
+      setErrorMsg(t("cp.errorGeneric", { code }));
+    } finally {
+      setSavingPersist(false);
+    }
+  };
+
+  const handleDeleteDataset = async (id: string) => {
+    setSavingPersist(true);
+    setErrorMsg(null);
+    try {
+      await deleteEvalDataset(id);
+      if (selectedDatasetId === id) {
+        setSelectedDatasetId("");
+        setDatasetRev(0);
+      }
+      setStatusBanner(t("eval.datasetDeleted", { id }));
+      await loadPersistence();
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : "network_error";
+      setErrorMsg(t("cp.errorGeneric", { code }));
+    } finally {
+      setSavingPersist(false);
+    }
+  };
   const parsedPreview = useMemo(() => parseDataset(datasetText), [datasetText]);
   const estimatedRequests = parsedPreview.error ? 0 : parsedPreview.cases.length;
   const estimatedLLMCalls = parsedPreview.error
@@ -170,11 +366,31 @@ export function EvalPage() {
         const c = cases[idx];
         const useSynthesis = c.answer_mode ?? enableAnswerMode;
         try {
-          const res = await executeSearch(
-            { query: c.query, limit: 10, answer_mode: useSynthesis },
-            controller.signal,
+          let data;
+          let latencyMs = 0;
+          if (hasOverrides) {
+            const started = performance.now();
+            data = await executeEvalCompare(
+              {
+                query: c.query,
+                limit: 10,
+                answer_mode: useSynthesis,
+                overrides: activeOverrides,
+              },
+              controller.signal,
+            );
+            latencyMs = Math.max(0, Math.round(performance.now() - started));
+          } else {
+            const res = await executeSearch(
+              { query: c.query, limit: 10, answer_mode: useSynthesis },
+              controller.signal,
+            );
+            data = res.data;
+            latencyMs = res.latencyMs;
+          }
+          const hitIds = new Set(
+            data.hits.map((h) => h.id ?? (h as unknown as { document_id?: string }).document_id ?? ""),
           );
-          const hitIds = new Set(res.data.hits.map((h) => h.id));
           const matched = c.expected_document_ids.filter((id) => {
             const trimmed = id.trim();
             const fp = fingerprints[trimmed];
@@ -188,11 +404,12 @@ export function EvalPage() {
             matchedCount: matched,
             recall,
             hit: matched > 0,
-            status: res.data.status,
-            grounding: res.data.grounding,
-            latencyMs: res.latencyMs,
-            requestId: res.data.request_id,
-            traceId: res.data.trace_id,
+            status: data.status,
+            grounding: data.grounding,
+            latencyMs,
+            requestId: data.request_id,
+            traceId: data.trace_id,
+            answerExcerpt: data.answer ? data.answer.slice(0, 4096) : undefined,
           });
         } catch (err) {
           if (err instanceof DOMException && err.name === "AbortError") {
@@ -235,6 +452,73 @@ export function EvalPage() {
   const handleCancel = () => {
     abortRef.current?.abort();
     setRunning(false);
+  };
+
+  const handleSaveRun = async () => {
+    if (outcomes.length === 0) return;
+    setSavingPersist(true);
+    setErrorMsg(null);
+    setStatusBanner(null);
+    try {
+      const latencies = outcomes.map((o) => o.latencyMs).sort((a, b) => a - b);
+      const avgRecall = outcomes.reduce((acc, o) => acc + o.recall, 0) / outcomes.length;
+      const hitRate = outcomes.filter((o) => o.hit).length / outcomes.length;
+      const groundedCount = outcomes.filter((o) => o.grounding === "grounded").length;
+      const errorCount = outcomes.filter((o) => o.status === "error").length;
+      const res = await createEvalRun({
+        dataset_id: selectedDatasetId || undefined,
+        label: runLabel.trim() || `${datasetNameInput || "ad-hoc"} (${new Date().toISOString().slice(0, 16)})`,
+        experiment_config: { ...activeOverrides, answer_mode: enableAnswerMode },
+        summary: {
+          total_cases: outcomes.length,
+          error_count: errorCount,
+          avg_recall: avgRecall,
+          hit_rate: hitRate,
+          p50_ms: percentile(latencies, 0.5),
+          p95_ms: percentile(latencies, 0.95),
+          grounded_rate: groundedCount / outcomes.length,
+        },
+        case_outcomes: outcomes.map((o, idx) => ({
+          query_index: idx,
+          query: o.query,
+          expected_count: o.expectedCount,
+          matched_count: o.matchedCount,
+          recall: o.recall,
+          hit: o.hit,
+          status: o.status,
+          grounding: o.grounding,
+          latency_ms: o.latencyMs,
+          request_id: o.requestId,
+          trace_id: o.traceId,
+          error_code: o.errorCode,
+          answer_excerpt: o.answerExcerpt,
+        })),
+        status: errorCount === 0 ? "completed" : errorCount === outcomes.length ? "failed" : "partial",
+      });
+      setStatusBanner(t("eval.runSaved", { id: res.run.run_id }));
+      setTargetRunId(res.run.run_id);
+      await loadPersistence();
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : "network_error";
+      setErrorMsg(t("cp.errorGeneric", { code }));
+    } finally {
+      setSavingPersist(false);
+    }
+  };
+
+  const handleDeleteRun = async (runId: string) => {
+    setSavingPersist(true);
+    try {
+      await deleteEvalRun(runId);
+      if (baselineRunId === runId) setBaselineRunId("");
+      if (targetRunId === runId) setTargetRunId("");
+      await loadPersistence();
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : "network_error";
+      setErrorMsg(t("cp.errorGeneric", { code }));
+    } finally {
+      setSavingPersist(false);
+    }
   };
 
   const summary = useMemo(() => {
@@ -507,6 +791,343 @@ export function EvalPage() {
           <span>{t("eval.emptyHint")}</span>
         </div>
       )}
+
+      {statusBanner && (
+        <div
+          role="status"
+          className="rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800"
+        >
+          {statusBanner}
+        </div>
+      )}
+
+      {/* Persisted Datasets & Experiment Overrides */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-900">{t("eval.datasetsTitle")}</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={savingPersist}
+              onClick={() => void handleSaveDataset()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>{t("eval.saveDataset")}</span>
+            </button>
+            {selectedDatasetId && (
+              <button
+                type="button"
+                disabled={savingPersist}
+                onClick={() => void handleDeleteDataset(selectedDatasetId)}
+                className="inline-flex items-center gap-1 rounded-xl border border-rose-200 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{t("eval.deleteDataset")}</span>
+              </button>
+            )}
+          </div>
+        </div>
+        {datasets.length === 0 ? (
+          <p className="text-xs text-slate-500">{t("eval.datasetsEmpty")}</p>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {datasets.map((ds) => (
+              <button
+                key={ds.dataset_id}
+                type="button"
+                onClick={() => handleSelectDataset(ds)}
+                className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                  selectedDatasetId === ds.dataset_id
+                    ? "border-indigo-400 bg-indigo-50 text-indigo-800"
+                    : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                }`}
+              >
+                {ds.name} ({ds.case_count}) · r{ds.revision}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="grid gap-3 sm:grid-cols-3">
+          <label className="block text-xs text-slate-700">
+            <span>{t("eval.datasetIdLabel")}</span>
+            <input
+              type="text"
+              value={datasetIdInput}
+              onChange={(e) => setDatasetIdInput(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs"
+            />
+          </label>
+          <label className="block text-xs text-slate-700">
+            <span>{t("eval.datasetNameLabel")}</span>
+            <input
+              type="text"
+              value={datasetNameInput}
+              onChange={(e) => setDatasetNameInput(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+            />
+          </label>
+          <label className="block text-xs text-slate-700">
+            <span>{t("eval.datasetDescLabel")}</span>
+            <input
+              type="text"
+              value={datasetDescInput}
+              onChange={(e) => setDatasetDescInput(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+            />
+          </label>
+        </div>
+
+        <div className="border-t border-slate-100 pt-3">
+          <div className="mb-2 text-xs font-semibold text-slate-800">{t("eval.expConfigTitle")}</div>
+          <div className="grid gap-3 sm:grid-cols-4">
+            <label className="block text-xs text-slate-700">
+              <span>{t("eval.expProviderLabel")}</span>
+              <select
+                value={expProviderId}
+                onChange={(e) => {
+                  setExpProviderId(e.target.value);
+                  setExpModel("");
+                }}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="">{t("eval.expDefaultOption")}</option>
+                {(modelsOverview?.chat_providers ?? []).map((p) => (
+                  <option key={p.provider_id} value={p.provider_id}>
+                    {p.display_name} ({p.provider_id})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-xs text-slate-700">
+              <span>{t("eval.expModelLabel")}</span>
+              <select
+                value={expModel}
+                onChange={(e) => setExpModel(e.target.value)}
+                disabled={!expProviderId}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs disabled:bg-slate-100"
+              >
+                <option value="">{t("eval.expDefaultOption")}</option>
+                {selectedProviderModels.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-xs text-slate-700">
+              <span>{t("eval.expPromptLabel")}</span>
+              <select
+                value={expPromptId}
+                onChange={(e) => setExpPromptId(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="">{t("eval.expDefaultOption")}</option>
+                {promptProfiles.map((p) => (
+                  <option key={p.profile_id} value={p.profile_id}>
+                    {p.name} ({p.profile_id})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-xs text-slate-700">
+              <span>{t("eval.expRerankerLabel")}</span>
+              <select
+                value={expReranker}
+                onChange={(e) => setExpReranker(e.target.value as "inherit" | "on" | "off")}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="inherit">{t("eval.expDefaultOption")}</option>
+                <option value="on">{t("policies.rerankerForceOn")}</option>
+                <option value="off">{t("policies.rerankerForceOff")}</option>
+              </select>
+            </label>
+          </div>
+          {outcomes.length > 0 && !running && (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={runLabel}
+                onChange={(e) => setRunLabel(e.target.value)}
+                placeholder={t("eval.runLabelPlaceholder")}
+                className="min-w-[240px] flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+              />
+              <button
+                type="button"
+                disabled={savingPersist}
+                onClick={() => void handleSaveRun()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{t("eval.saveRunButton")}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Historical Runs & Delta Regression Comparison */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
+        <h2 className="text-sm font-semibold text-slate-900">{t("eval.historyTitle")}</h2>
+        {runs.length === 0 ? (
+          <p className="text-xs text-slate-500">{t("eval.historyEmpty")}</p>
+        ) : (
+          <>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block text-xs text-slate-700">
+                <span>{t("eval.compareBaseline")}</span>
+                <select
+                  value={baselineRunId}
+                  onChange={(e) => setBaselineRunId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="">—</option>
+                  {runs.map((r) => (
+                    <option key={r.run_id} value={r.run_id}>
+                      {r.label || r.run_id} · Recall {Math.round(r.summary.avg_recall * 100)}%
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-xs text-slate-700">
+                <span>{t("eval.compareTarget")}</span>
+                <select
+                  value={targetRunId}
+                  onChange={(e) => setTargetRunId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="">—</option>
+                  {runs.map((r) => (
+                    <option key={r.run_id} value={r.run_id}>
+                      {r.label || r.run_id} · Recall {Math.round(r.summary.avg_recall * 100)}%
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {baselineDetail && targetDetail && (
+              <div className="space-y-3 rounded-xl border border-indigo-100 bg-indigo-50/40 p-4">
+                <div className="text-xs font-semibold text-indigo-900">{t("eval.deltaTitle")}</div>
+                <div className="grid gap-3 sm:grid-cols-4">
+                  {(
+                    [
+                      [
+                        "Avg Recall",
+                        (targetDetail.summary.avg_recall - baselineDetail.summary.avg_recall) * 100,
+                        "%",
+                        true,
+                      ],
+                      [
+                        "Hit Rate",
+                        (targetDetail.summary.hit_rate - baselineDetail.summary.hit_rate) * 100,
+                        "%",
+                        true,
+                      ],
+                      [
+                        "P95 Latency",
+                        targetDetail.summary.p95_ms - baselineDetail.summary.p95_ms,
+                        " ms",
+                        false,
+                      ],
+                      [
+                        "Grounded Rate",
+                        (targetDetail.summary.grounded_rate - baselineDetail.summary.grounded_rate) * 100,
+                        "%",
+                        true,
+                      ],
+                    ] as const
+                  ).map(([label, delta, unit, higherIsBetter]) => {
+                    const rounded = Math.round(delta * 10) / 10;
+                    const good = higherIsBetter ? rounded >= 0 : rounded <= 0;
+                    return (
+                      <div key={label} className="rounded-lg bg-white p-3 shadow-2xs">
+                        <div className="text-[11px] text-slate-500">{label}</div>
+                        <div
+                          className={`mt-1 font-mono text-sm font-semibold ${
+                            rounded === 0
+                              ? "text-slate-700"
+                              : good
+                                ? "text-emerald-700"
+                                : "text-rose-700"
+                          }`}
+                        >
+                          {rounded > 0 ? `+${rounded}` : rounded}
+                          {unit}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                {(targetDetail.case_outcomes?.length ?? 0) > 0 && (
+                  <div className="space-y-2 pt-1">
+                    <div className="text-xs font-semibold text-slate-800">
+                      {t("eval.answerRegressionTitle")}
+                    </div>
+                    {targetDetail.case_outcomes!.map((tCase, i) => {
+                      const bCase = baselineDetail.case_outcomes?.[i];
+                      return (
+                        <div
+                          key={`${tCase.query}-${i}`}
+                          className="rounded-lg border border-slate-200 bg-white p-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-slate-900">
+                            <span>{tCase.query}</span>
+                            <span className="font-mono text-[11px] text-indigo-700">
+                              Recall: {bCase ? `${Math.round(bCase.recall * 100)}% → ` : ""}
+                              {Math.round(tCase.recall * 100)}%
+                            </span>
+                          </div>
+                          {(bCase?.answer_excerpt || tCase.answer_excerpt) && (
+                            <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                              <div className="rounded bg-slate-50 p-2 text-[11px] text-slate-600">
+                                <div className="font-semibold text-slate-700">Baseline</div>
+                                <p className="mt-1 whitespace-pre-wrap">
+                                  {bCase?.answer_excerpt || "—"}
+                                </p>
+                              </div>
+                              <div className="rounded bg-indigo-50/50 p-2 text-[11px] text-slate-700">
+                                <div className="font-semibold text-indigo-800">Target</div>
+                                <p className="mt-1 whitespace-pre-wrap">
+                                  {tCase.answer_excerpt || "—"}
+                                </p>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              {runs.map((r) => (
+                <div
+                  key={r.run_id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 px-3 py-2 text-xs"
+                >
+                  <div>
+                    <span className="font-semibold text-slate-900">{r.label || r.run_id}</span>
+                    <span className="ml-2 font-mono text-[11px] text-slate-500">
+                      Recall {Math.round(r.summary.avg_recall * 100)}% · P95 {r.summary.p95_ms} ms
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteRun(r.run_id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2 py-1 text-[11px] text-rose-700 hover:bg-rose-50"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    <span>{t("eval.deleteRun")}</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </section>
     </div>
   );
 }

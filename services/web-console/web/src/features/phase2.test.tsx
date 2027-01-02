@@ -218,4 +218,30 @@ describe("Phase 2 Tenant Administration Modules (/kb, /audit, /quota)", () => {
     expect(await screen.findByText(/doc-pdf-01/)).toBeInTheDocument();
     expect(screen.getByText(/6 chunk\(s\)/)).toBeInTheDocument();
   });
+
+  it("opens paginated read-only chunk and vector inspector drawer on /kb", async () => {
+    const user = userEvent.setup();
+    renderAt("/kb", "zh-CN");
+
+    const chunkBtns = await screen.findAllByRole("button", { name: "分块与向量" });
+    await user.click(chunkBtns[0]);
+
+    expect(await screen.findByText("已向量化：1 / 2")).toBeInTheDocument();
+    expect(screen.getByText(/First chunk explaining pre_drain_delay_secs/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "前往模型页启动向量回填" })).toHaveAttribute(
+      "href",
+      "/models",
+    );
+  });
+
+  it("supports chunking preset selection in /kb upload modal", async () => {
+    const user = userEvent.setup();
+    renderAt("/kb", "zh-CN");
+
+    await user.click(await screen.findByRole("button", { name: "上传文件" }));
+    const presetSelect = await screen.findByLabelText("切分模板");
+    await user.selectOptions(presetSelect, "custom");
+    expect(await screen.findByLabelText("单块最大字符（100..4000）")).toBeInTheDocument();
+    expect(screen.getByLabelText("块间重叠字符（0..1000）")).toBeInTheDocument();
+  });
 });

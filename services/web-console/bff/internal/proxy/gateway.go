@@ -66,6 +66,7 @@ type GatewayClient interface {
 	MaxKBUploadBytes() int64
 	ListDocuments(ctx context.Context, rawQuery, requestID, traceID string) (RawResponse, error)
 	GetDocument(ctx context.Context, docID, tenantID string, allowedScopes []string, requestID, traceID string) (RawResponse, error)
+	ListDocumentChunks(ctx context.Context, docID, tenantID string, allowedScopes []string, limit, offset int, requestID, traceID string) (RawResponse, error)
 	DocumentStats(ctx context.Context, tenantID string, allowedScopes []string, requestID, traceID string) (RawResponse, error)
 	UpsertDocuments(ctx context.Context, body []byte, requestID, traceID string) (RawResponse, error)
 	UploadDocument(ctx context.Context, body []byte, contentType string, allowedScopes []string, requestID, traceID string) (RawResponse, error)
@@ -388,6 +389,31 @@ func (c *HTTPGatewayClient) GetDocument(ctx context.Context, docID, tenantID str
 		q.Set("data_scopes", strings.Join(allowedScopes, ","))
 	}
 	req, err := c.newRequest(ctx, http.MethodGet, "/v1/documents/"+url.PathEscape(docID), q.Encode(), nil, c.searchAPIKey, requestID, traceID)
+	if err != nil {
+		return RawResponse{}, err
+	}
+	return c.doRaw(req)
+}
+
+func (c *HTTPGatewayClient) ListDocumentChunks(
+	ctx context.Context,
+	docID, tenantID string,
+	allowedScopes []string,
+	limit, offset int,
+	requestID, traceID string,
+) (RawResponse, error) {
+	q := url.Values{}
+	q.Set("tenant_id", tenantID)
+	if len(allowedScopes) > 0 {
+		q.Set("data_scopes", strings.Join(allowedScopes, ","))
+	}
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if offset > 0 {
+		q.Set("offset", fmt.Sprintf("%d", offset))
+	}
+	req, err := c.newRequest(ctx, http.MethodGet, "/v1/documents/"+url.PathEscape(docID)+"/chunks", q.Encode(), nil, c.searchAPIKey, requestID, traceID)
 	if err != nil {
 		return RawResponse{}, err
 	}

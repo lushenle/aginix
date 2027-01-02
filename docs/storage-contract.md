@@ -43,8 +43,9 @@ storage.
   runs this command before rolling out application pods.
 - **Startup schema gate**: on normal startup, `search-gateway` runs `VerifySchemaVersion` and fails
   closed if `schema_migrations` is missing, `dirty = true`, or does not match `TargetSchemaVersion`
-  (currently `4`: `0001_baseline`, `0002_m1_chunks_hnsw_jobs`, `0003_m2_oidc_api_keys`,
-  `0004_m3_fallback_token_ledger`).
+  (currently `7`: `0001_baseline`, `0002_m1_chunks_hnsw_jobs`, `0003_m2_oidc_api_keys`,
+  `0004_m3_fallback_token_ledger`, `0005_m4_governance_controls`, `0006_m5_dynamic_providers`,
+  `0007_m6_eval_persistence`).
 
 ### Document Chunks & HNSW Vector Index (`document_chunks`)
 

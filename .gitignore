@@ -58,3 +58,4 @@ services/web-console/web/*.tsbuildinfo
 services/web-console/bff/internal/server/dist/
 __pycache__/
 *.pyc
+docs/specs/

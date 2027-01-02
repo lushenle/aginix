@@ -131,6 +131,8 @@ data_scopes = ["docs", "wiki"]
 # allowed_hosts = ["search-gateway"]
 # api_key_ref = "env:AGINIX_CONTROL_PLANE_API_KEY"
 # api_key_hmac_key_ref = "env:AGINIX_API_KEY_HMAC_KEY"
+# Optional 32-byte AES-256-GCM key shared with search-gateway for decrypting dynamic Model/OIDC providers.
+# provider_secrets_aes_key_ref = "env:AGINIX_PROVIDER_SECRETS_AES_KEY"
 # sync_interval_secs = 5
 # timeout_secs = 5
 # ca_cert_path = "/etc/aginix/certs/ca.pem"

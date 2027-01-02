@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"aginix/search-gateway/internal/store/db"
 )
 
 var (
@@ -130,6 +132,10 @@ type TenantPolicyRecord struct {
 	MonthlyCostLimitMicros *int64             `json:"monthly_cost_limit_micros,omitempty"`
 	BudgetWarnPercent      int                `json:"budget_warn_percent"`
 	BudgetExceededAction   string             `json:"budget_exceeded_action"`
+	RerankerEnabled        *bool              `json:"reranker_enabled,omitempty"`
+	RerankerTopN           *int               `json:"reranker_top_n,omitempty"`
+	ChunkMaxChars          *int               `json:"chunk_max_chars,omitempty"`
+	ChunkOverlapChars      *int               `json:"chunk_overlap_chars,omitempty"`
 	Revision               int64              `json:"revision"`
 	UpdatedAt              time.Time          `json:"updated_at"`
 }
@@ -248,14 +254,25 @@ func ValidateTenantAPIKeyInput(
 	return cleanTenant, cleanName, cleanPerms, cleanScopes, nil
 }
 
+// RuntimeObservabilitySettings stores singleton dynamic observability settings managed by the control plane.
+type RuntimeObservabilitySettings struct {
+	TraceSampleRatio     float64   `json:"trace_sample_ratio"`
+	SlowQueryThresholdMs int       `json:"slow_query_threshold_ms"`
+	Revision             int64     `json:"revision"`
+	UpdatedAt            time.Time `json:"updated_at"`
+}
+
 type ControlPlaneSnapshot struct {
-	Revision       int64                 `json:"revision"`
-	Tenants        []TenantRecord        `json:"tenants"`
-	OrgMappings    []OrgTenantMapping    `json:"org_mappings"`
-	TenantPolicies []TenantPolicyRecord  `json:"tenant_policies"`
-	PromptProfiles []PromptProfileRecord `json:"prompt_profiles"`
-	APIKeys        []TenantAPIKeyRecord  `json:"api_keys"`
-	ModelPricing   []ModelPricingRecord  `json:"model_pricing"`
+	Revision              int64                         `json:"revision"`
+	Tenants               []TenantRecord                `json:"tenants"`
+	OrgMappings           []OrgTenantMapping            `json:"org_mappings"`
+	TenantPolicies        []TenantPolicyRecord          `json:"tenant_policies"`
+	PromptProfiles        []PromptProfileRecord         `json:"prompt_profiles"`
+	APIKeys               []TenantAPIKeyRecord          `json:"api_keys"`
+	ModelPricing          []ModelPricingRecord          `json:"model_pricing"`
+	Observability         *RuntimeObservabilitySettings `json:"observability,omitempty"`
+	DynamicModelProviders []DynamicModelProviderRecord  `json:"dynamic_model_providers,omitempty"`
+	DynamicOidcProviders  []DynamicOidcProviderRecord   `json:"dynamic_oidc_providers,omitempty"`
 }
 
 // EmbeddingJobRecord tracks an asynchronous background embedding backfill/re-index job.
@@ -315,6 +332,14 @@ type ControlPlaneStore interface {
 	DeletePromptProfile(ctx context.Context, profileID string, actor ControlPlaneActor) (int64, error)
 	ListModelPricing(ctx context.Context) ([]ModelPricingRecord, error)
 	UpsertModelPricing(ctx context.Context, rec ModelPricingRecord, actor ControlPlaneActor) (ModelPricingRecord, int64, error)
+	GetObservabilitySettings(ctx context.Context) (RuntimeObservabilitySettings, error)
+	UpsertObservabilitySettings(ctx context.Context, rec RuntimeObservabilitySettings, expectedRevision *int64, actor ControlPlaneActor) (RuntimeObservabilitySettings, int64, error)
+	ListDynamicModelProviders(ctx context.Context, includeSecrets bool) ([]DynamicModelProviderRecord, error)
+	UpsertDynamicModelProvider(ctx context.Context, rec DynamicModelProviderRecord, expectedRevision *int64, actor ControlPlaneActor) (DynamicModelProviderRecord, int64, error)
+	DeleteDynamicModelProvider(ctx context.Context, providerID string, actor ControlPlaneActor) (int64, error)
+	ListDynamicOidcProviders(ctx context.Context, includeSecrets bool) ([]DynamicOidcProviderRecord, error)
+	UpsertDynamicOidcProvider(ctx context.Context, rec DynamicOidcProviderRecord, expectedRevision *int64, actor ControlPlaneActor) (DynamicOidcProviderRecord, int64, error)
+	DeleteDynamicOidcProvider(ctx context.Context, providerID string, actor ControlPlaneActor) (int64, error)
 	ListAPIKeys(ctx context.Context, tenantID string) ([]TenantAPIKeyRecord, error)
 	GetAPIKey(ctx context.Context, keyID string) (*TenantAPIKeyRecord, error)
 	CreateAPIKey(ctx context.Context, rec TenantAPIKeyRecord, actor ControlPlaneActor) (TenantAPIKeyRecord, int64, error)
@@ -443,14 +468,41 @@ func (s *PostgresStore) GetControlPlaneSnapshot(ctx context.Context, sinceRevisi
 	if err != nil {
 		return nil, false, err
 	}
+	obs, err := s.GetObservabilitySettings(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	dynModels, err := s.ListDynamicModelProviders(ctx, true)
+	if err != nil {
+		return nil, false, err
+	}
+	enabledModels := make([]DynamicModelProviderRecord, 0, len(dynModels))
+	for _, m := range dynModels {
+		if m.Enabled {
+			enabledModels = append(enabledModels, m)
+		}
+	}
+	dynOidc, err := s.ListDynamicOidcProviders(ctx, true)
+	if err != nil {
+		return nil, false, err
+	}
+	enabledOidc := make([]DynamicOidcProviderRecord, 0, len(dynOidc))
+	for _, o := range dynOidc {
+		if o.Enabled {
+			enabledOidc = append(enabledOidc, o)
+		}
+	}
 	return &ControlPlaneSnapshot{
-		Revision:       latestRev,
-		Tenants:        tenants,
-		OrgMappings:    mappings,
-		TenantPolicies: policies,
-		PromptProfiles: profiles,
-		APIKeys:        apiKeys,
-		ModelPricing:   pricing,
+		Revision:              latestRev,
+		Tenants:               tenants,
+		OrgMappings:           mappings,
+		TenantPolicies:        policies,
+		PromptProfiles:        profiles,
+		APIKeys:               apiKeys,
+		ModelPricing:          pricing,
+		Observability:         &obs,
+		DynamicModelProviders: enabledModels,
+		DynamicOidcProviders:  enabledOidc,
 	}, true, nil
 }
 
@@ -705,6 +757,29 @@ func ValidateAndNormalizeTenantPolicy(rec TenantPolicyRecord) (TenantPolicyRecor
 	if rec.BudgetExceededAction != "degrade_to_retrieval" && rec.BudgetExceededAction != "reject_429" {
 		return TenantPolicyRecord{}, fmt.Errorf("%w: budget_exceeded_action must be degrade_to_retrieval or reject_429", ErrInvalidControlPlaneInput)
 	}
+	if rec.RerankerTopN != nil && (*rec.RerankerTopN < 1 || *rec.RerankerTopN > 100) {
+		return TenantPolicyRecord{}, fmt.Errorf("%w: reranker_top_n must be within 1..=100", ErrInvalidControlPlaneInput)
+	}
+	if rec.ChunkMaxChars != nil && (*rec.ChunkMaxChars < 100 || *rec.ChunkMaxChars > 4000) {
+		return TenantPolicyRecord{}, fmt.Errorf("%w: chunk_max_chars must be within 100..=4000", ErrInvalidControlPlaneInput)
+	}
+	if rec.ChunkOverlapChars != nil && (*rec.ChunkOverlapChars < 0 || *rec.ChunkOverlapChars > 1000) {
+		return TenantPolicyRecord{}, fmt.Errorf("%w: chunk_overlap_chars must be within 0..=1000", ErrInvalidControlPlaneInput)
+	}
+	if rec.ChunkMaxChars != nil && rec.ChunkOverlapChars != nil && *rec.ChunkOverlapChars >= *rec.ChunkMaxChars {
+		return TenantPolicyRecord{}, fmt.Errorf("%w: chunk_overlap_chars must be less than chunk_max_chars", ErrInvalidControlPlaneInput)
+	}
+	return rec, nil
+}
+
+// ValidateObservabilitySettings checks strict bounds for dynamic trace sampling and slow-query threshold.
+func ValidateObservabilitySettings(rec RuntimeObservabilitySettings) (RuntimeObservabilitySettings, error) {
+	if rec.TraceSampleRatio < 0.0 || rec.TraceSampleRatio > 1.0 || rec.TraceSampleRatio != rec.TraceSampleRatio {
+		return RuntimeObservabilitySettings{}, fmt.Errorf("%w: trace_sample_ratio must be within 0.0..=1.0", ErrInvalidControlPlaneInput)
+	}
+	if rec.SlowQueryThresholdMs < 50 || rec.SlowQueryThresholdMs > 60000 {
+		return RuntimeObservabilitySettings{}, fmt.Errorf("%w: slow_query_threshold_ms must be within 50..=60000", ErrInvalidControlPlaneInput)
+	}
 	return rec, nil
 }
 
@@ -829,6 +904,7 @@ func (s *PostgresStore) listAllTenantPolicies(ctx context.Context) ([]TenantPoli
 		       allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id,
 		       daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros,
 		       budget_warn_percent, budget_exceeded_action,
+		       reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars,
 		       revision, updated_at
 		FROM tenant_policies
 		ORDER BY tenant_id ASC
@@ -848,6 +924,7 @@ func (s *PostgresStore) listAllTenantPolicies(ctx context.Context) ([]TenantPoli
 			&r.AllowedMetadataFields, &r.ChatProviderID, &r.ChatModel, &rawFallbacks, &r.PromptProfileID,
 			&r.DailyTokenLimit, &r.MonthlyTokenLimit, &r.DailyCostLimitMicros, &r.MonthlyCostLimitMicros,
 			&r.BudgetWarnPercent, &r.BudgetExceededAction,
+			&r.RerankerEnabled, &r.RerankerTopN, &r.ChunkMaxChars, &r.ChunkOverlapChars,
 			&r.Revision, &r.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan tenant policy: %w", err)
@@ -873,6 +950,7 @@ func (s *PostgresStore) GetTenantPolicy(ctx context.Context, tenantID string) (*
 		       allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id,
 		       daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros,
 		       budget_warn_percent, budget_exceeded_action,
+		       reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars,
 		       revision, updated_at
 		FROM tenant_policies
 		WHERE tenant_id = $1
@@ -883,6 +961,7 @@ func (s *PostgresStore) GetTenantPolicy(ctx context.Context, tenantID string) (*
 		&r.AllowedMetadataFields, &r.ChatProviderID, &r.ChatModel, &rawFallbacks, &r.PromptProfileID,
 		&r.DailyTokenLimit, &r.MonthlyTokenLimit, &r.DailyCostLimitMicros, &r.MonthlyCostLimitMicros,
 		&r.BudgetWarnPercent, &r.BudgetExceededAction,
+		&r.RerankerEnabled, &r.RerankerTopN, &r.ChunkMaxChars, &r.ChunkOverlapChars,
 		&r.Revision, &r.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -954,11 +1033,14 @@ func (s *PostgresStore) UpsertTenantPolicy(ctx context.Context, rec TenantPolicy
 			allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id,
 			daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros,
 			budget_warn_percent, budget_exceeded_action,
+			reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars,
 			revision, updated_at
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8,
 			$9, $10, $11, $12, $13, $14, $15::jsonb, $16,
-			$17, $18, $19, $20, $21, $22, $23, NOW()
+			$17, $18, $19, $20, $21, $22,
+			$23, $24, $25, $26,
+			$27, NOW()
 		)
 		ON CONFLICT (tenant_id) DO UPDATE SET
 			quota_window_secs = EXCLUDED.quota_window_secs,
@@ -982,6 +1064,10 @@ func (s *PostgresStore) UpsertTenantPolicy(ctx context.Context, rec TenantPolicy
 			monthly_cost_limit_micros = EXCLUDED.monthly_cost_limit_micros,
 			budget_warn_percent = EXCLUDED.budget_warn_percent,
 			budget_exceeded_action = EXCLUDED.budget_exceeded_action,
+			reranker_enabled = EXCLUDED.reranker_enabled,
+			reranker_top_n = EXCLUDED.reranker_top_n,
+			chunk_max_chars = EXCLUDED.chunk_max_chars,
+			chunk_overlap_chars = EXCLUDED.chunk_overlap_chars,
 			revision = EXCLUDED.revision,
 			updated_at = NOW()
 		RETURNING tenant_id, quota_window_secs, quota_max_requests, quota_max_active,
@@ -990,13 +1076,16 @@ func (s *PostgresStore) UpsertTenantPolicy(ctx context.Context, rec TenantPolicy
 		          allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id,
 		          daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros,
 		          budget_warn_percent, budget_exceeded_action,
+		          reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars,
 		          revision, updated_at
 	`, rec.TenantID, rec.QuotaWindowSecs, rec.QuotaMaxRequests, rec.QuotaMaxActive,
 		rec.MaxIterations, rec.MaxTasks, rec.MaxCandidates, rec.MaxLimit,
 		rec.DefaultAnswerMode, rec.RequireGrounding, rec.MaxSensitivity,
 		rec.AllowedMetadataFields, rec.ChatProviderID, rec.ChatModel, fallbackJSON, rec.PromptProfileID,
 		rec.DailyTokenLimit, rec.MonthlyTokenLimit, rec.DailyCostLimitMicros, rec.MonthlyCostLimitMicros,
-		rec.BudgetWarnPercent, rec.BudgetExceededAction, nextRev,
+		rec.BudgetWarnPercent, rec.BudgetExceededAction,
+		rec.RerankerEnabled, rec.RerankerTopN, rec.ChunkMaxChars, rec.ChunkOverlapChars,
+		nextRev,
 	).Scan(
 		&saved.TenantID, &saved.QuotaWindowSecs, &saved.QuotaMaxRequests, &saved.QuotaMaxActive,
 		&saved.MaxIterations, &saved.MaxTasks, &saved.MaxCandidates, &saved.MaxLimit,
@@ -1004,6 +1093,7 @@ func (s *PostgresStore) UpsertTenantPolicy(ctx context.Context, rec TenantPolicy
 		&saved.AllowedMetadataFields, &saved.ChatProviderID, &saved.ChatModel, &savedRawFallbacks, &saved.PromptProfileID,
 		&saved.DailyTokenLimit, &saved.MonthlyTokenLimit, &saved.DailyCostLimitMicros, &saved.MonthlyCostLimitMicros,
 		&saved.BudgetWarnPercent, &saved.BudgetExceededAction,
+		&saved.RerankerEnabled, &saved.RerankerTopN, &saved.ChunkMaxChars, &saved.ChunkOverlapChars,
 		&saved.Revision, &saved.UpdatedAt,
 	); err != nil {
 		return TenantPolicyRecord{}, 0, fmt.Errorf("upsert tenant policy: %w", err)
@@ -1209,6 +1299,86 @@ func (s *PostgresStore) UpsertModelPricing(ctx context.Context, rec ModelPricing
 	return saved, globalRev, nil
 }
 
+// GetObservabilitySettings returns the singleton dynamic observability settings.
+func (s *PostgresStore) GetObservabilitySettings(ctx context.Context) (RuntimeObservabilitySettings, error) {
+	row, err := s.queries.GetObservabilitySettings(ctx)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RuntimeObservabilitySettings{
+			TraceSampleRatio:     1.0,
+			SlowQueryThresholdMs: 1000,
+			Revision:             1,
+		}, nil
+	}
+	if err != nil {
+		return RuntimeObservabilitySettings{}, fmt.Errorf("get observability settings: %w", err)
+	}
+	return RuntimeObservabilitySettings{
+		TraceSampleRatio:     row.TraceSampleRatio,
+		SlowQueryThresholdMs: int(row.SlowQueryThresholdMs),
+		Revision:             row.Revision,
+		UpdatedAt:            row.UpdatedAt.Time,
+	}, nil
+}
+
+// UpsertObservabilitySettings updates the singleton dynamic observability settings with CAS and audit.
+func (s *PostgresStore) UpsertObservabilitySettings(
+	ctx context.Context,
+	rec RuntimeObservabilitySettings,
+	expectedRevision *int64,
+	actor ControlPlaneActor,
+) (RuntimeObservabilitySettings, int64, error) {
+	rec, err := ValidateObservabilitySettings(rec)
+	if err != nil {
+		return RuntimeObservabilitySettings{}, 0, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return RuntimeObservabilitySettings{}, 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	qtx := s.queries.WithTx(tx)
+	currentRev, err := qtx.LockObservabilitySettingsRevision(ctx)
+	exists := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return RuntimeObservabilitySettings{}, 0, err
+	}
+	if expectedRevision != nil {
+		if !exists && *expectedRevision != 0 && *expectedRevision != 1 {
+			return RuntimeObservabilitySettings{}, 0, ErrRevisionConflict
+		}
+		if exists && currentRev != *expectedRevision {
+			return RuntimeObservabilitySettings{}, 0, ErrRevisionConflict
+		}
+	}
+	nextRev := int64(1)
+	if exists {
+		nextRev = currentRev + 1
+	}
+	savedRow, err := qtx.UpsertObservabilitySettings(ctx, db.UpsertObservabilitySettingsParams{
+		TraceSampleRatio:     rec.TraceSampleRatio,
+		SlowQueryThresholdMs: int32(rec.SlowQueryThresholdMs),
+		Revision:             nextRev,
+	})
+	if err != nil {
+		return RuntimeObservabilitySettings{}, 0, fmt.Errorf("upsert observability settings: %w", err)
+	}
+	saved := RuntimeObservabilitySettings{
+		TraceSampleRatio:     savedRow.TraceSampleRatio,
+		SlowQueryThresholdMs: int(savedRow.SlowQueryThresholdMs),
+		Revision:             savedRow.Revision,
+		UpdatedAt:            savedRow.UpdatedAt.Time,
+	}
+	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "observability_settings", "global", "control_plane.observability.upsert", saved, actor)
+	if err != nil {
+		return RuntimeObservabilitySettings{}, 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RuntimeObservabilitySettings{}, 0, err
+	}
+	return saved, globalRev, nil
+}
+
 // GetRevision returns a single immutable control-plane revision by number, or nil if not found.
 func (s *PostgresStore) GetRevision(ctx context.Context, revision int64) (*ControlPlaneRevision, error) {
 	var r ControlPlaneRevision
@@ -1309,8 +1479,16 @@ func (s *PostgresStore) RollbackRevision(ctx context.Context, revision int64, ac
 			return ControlPlaneRevision{}, err
 		}
 		_, newRev, err = s.UpsertModelPricing(ctx, rec, actor)
+	case "observability_settings":
+		var rec RuntimeObservabilitySettings
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return ControlPlaneRevision{}, err
+		}
+		_, newRev, err = s.UpsertObservabilitySettings(ctx, rec, nil, actor)
 	case "api_key":
 		return ControlPlaneRevision{}, fmt.Errorf("%w: api_key revisions cannot be rolled back", ErrInvalidControlPlaneInput)
+	case "model_provider", "oidc_provider":
+		return ControlPlaneRevision{}, fmt.Errorf("%w: %s revisions cannot be rolled back because secrets are redacted", ErrInvalidControlPlaneInput, src.Kind)
 	default:
 		return ControlPlaneRevision{}, fmt.Errorf("%w: unsupported revision kind %q", ErrInvalidControlPlaneInput, src.Kind)
 	}

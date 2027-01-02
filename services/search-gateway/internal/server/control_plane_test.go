@@ -27,6 +27,9 @@ type fakeCPStore struct {
 	policies  map[string]store.TenantPolicyRecord
 	profiles  map[string]store.PromptProfileRecord
 	pricing   map[string]store.ModelPricingRecord
+	obs       store.RuntimeObservabilitySettings
+	dynModels map[string]store.DynamicModelProviderRecord
+	dynOidc   map[string]store.DynamicOidcProviderRecord
 	usage     *store.InMemoryUsageStore
 	apiKeys   map[string]store.TenantAPIKeyRecord
 	keySeq    int
@@ -41,8 +44,15 @@ func newFakeCPStore() *fakeCPStore {
 		tenants:  map[string]store.TenantRecord{},
 		policies: map[string]store.TenantPolicyRecord{},
 		pricing:  map[string]store.ModelPricingRecord{},
-		usage:    store.NewInMemoryUsageStore(),
-		apiKeys:  map[string]store.TenantAPIKeyRecord{},
+		obs: store.RuntimeObservabilitySettings{
+			TraceSampleRatio:     1.0,
+			SlowQueryThresholdMs: 1000,
+			Revision:             1,
+		},
+		dynModels: map[string]store.DynamicModelProviderRecord{},
+		dynOidc:   map[string]store.DynamicOidcProviderRecord{},
+		usage:     store.NewInMemoryUsageStore(),
+		apiKeys:   map[string]store.TenantAPIKeyRecord{},
 		profiles: map[string]store.PromptProfileRecord{
 			"default-grounded": {
 				ProfileID:       "default-grounded",
@@ -435,6 +445,142 @@ func (f *fakeCPStore) GetRevision(_ context.Context, rev int64) (*store.ControlP
 		}
 	}
 	return nil, nil
+}
+
+func (f *fakeCPStore) GetObservabilitySettings(_ context.Context) (store.RuntimeObservabilitySettings, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.obs, nil
+}
+
+func (f *fakeCPStore) UpsertObservabilitySettings(_ context.Context, rec store.RuntimeObservabilitySettings, expectedRev *int64, actor store.ControlPlaneActor) (store.RuntimeObservabilitySettings, int64, error) {
+	rec, err := store.ValidateObservabilitySettings(rec)
+	if err != nil {
+		return store.RuntimeObservabilitySettings{}, 0, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if expectedRev != nil && f.obs.Revision != *expectedRev {
+		return store.RuntimeObservabilitySettings{}, 0, store.ErrRevisionConflict
+	}
+	rec.Revision = f.obs.Revision + 1
+	rec.UpdatedAt = time.Now()
+	f.obs = rec
+	f.rev++
+	raw, _ := json.Marshal(rec)
+	f.revisions = append(f.revisions, store.ControlPlaneRevision{
+		Revision: f.rev, Kind: "observability_settings", TargetID: "global", PayloadJSON: raw,
+		ChangeSummary: actor.ChangeSummary, ActorSubjectFP: actor.SubjectFP, AuditEventID: "audit-obs", CreatedAt: time.Now(),
+	})
+	return rec, f.rev, nil
+}
+
+func (f *fakeCPStore) ListDynamicModelProviders(_ context.Context, includeSecrets bool) ([]store.DynamicModelProviderRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]store.DynamicModelProviderRecord, 0, len(f.dynModels))
+	for _, r := range f.dynModels {
+		if !includeSecrets {
+			r = r.RedactedCopy()
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (f *fakeCPStore) UpsertDynamicModelProvider(_ context.Context, rec store.DynamicModelProviderRecord, expectedRev *int64, actor store.ControlPlaneActor) (store.DynamicModelProviderRecord, int64, error) {
+	rec, err := store.ValidateDynamicModelProvider(rec)
+	if err != nil {
+		return store.DynamicModelProviderRecord{}, 0, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	prev, exists := f.dynModels[rec.ProviderID]
+	if expectedRev != nil && ((exists && prev.Revision != *expectedRev) || (!exists && *expectedRev != 0)) {
+		return store.DynamicModelProviderRecord{}, 0, store.ErrRevisionConflict
+	}
+	if strings.TrimSpace(rec.APIKeyCiphertext) == "" {
+		if !exists || prev.APIKeyCiphertext == "" {
+			return store.DynamicModelProviderRecord{}, 0, store.ErrInvalidControlPlaneInput
+		}
+		rec.APIKeyCiphertext = prev.APIKeyCiphertext
+	}
+	rec.SecretConfigured = true
+	rec.Revision = prev.Revision + 1
+	rec.UpdatedAt = time.Now()
+	f.dynModels[rec.ProviderID] = rec
+	f.rev++
+	raw, _ := json.Marshal(rec.RedactedCopy())
+	f.revisions = append(f.revisions, store.ControlPlaneRevision{
+		Revision: f.rev, Kind: "model_provider", TargetID: rec.ProviderID, PayloadJSON: raw,
+		ChangeSummary: actor.ChangeSummary, ActorSubjectFP: actor.SubjectFP, AuditEventID: "audit-mp", CreatedAt: time.Now(),
+	})
+	return rec.RedactedCopy(), f.rev, nil
+}
+
+func (f *fakeCPStore) DeleteDynamicModelProvider(_ context.Context, pid string, _ store.ControlPlaneActor) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.dynModels[pid]; !ok {
+		return 0, store.ErrControlPlaneNotFound
+	}
+	delete(f.dynModels, pid)
+	f.rev++
+	return f.rev, nil
+}
+
+func (f *fakeCPStore) ListDynamicOidcProviders(_ context.Context, includeSecrets bool) ([]store.DynamicOidcProviderRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]store.DynamicOidcProviderRecord, 0, len(f.dynOidc))
+	for _, r := range f.dynOidc {
+		if !includeSecrets {
+			r = r.RedactedCopy()
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (f *fakeCPStore) UpsertDynamicOidcProvider(_ context.Context, rec store.DynamicOidcProviderRecord, expectedRev *int64, actor store.ControlPlaneActor) (store.DynamicOidcProviderRecord, int64, error) {
+	rec, err := store.ValidateDynamicOidcProvider(rec)
+	if err != nil {
+		return store.DynamicOidcProviderRecord{}, 0, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	prev, exists := f.dynOidc[rec.ProviderID]
+	if expectedRev != nil && ((exists && prev.Revision != *expectedRev) || (!exists && *expectedRev != 0)) {
+		return store.DynamicOidcProviderRecord{}, 0, store.ErrRevisionConflict
+	}
+	if strings.TrimSpace(rec.ClientSecretCiphertext) == "" {
+		if !exists || prev.ClientSecretCiphertext == "" {
+			return store.DynamicOidcProviderRecord{}, 0, store.ErrInvalidControlPlaneInput
+		}
+		rec.ClientSecretCiphertext = prev.ClientSecretCiphertext
+	}
+	rec.SecretConfigured = true
+	rec.Revision = prev.Revision + 1
+	rec.UpdatedAt = time.Now()
+	f.dynOidc[rec.ProviderID] = rec
+	f.rev++
+	raw, _ := json.Marshal(rec.RedactedCopy())
+	f.revisions = append(f.revisions, store.ControlPlaneRevision{
+		Revision: f.rev, Kind: "oidc_provider", TargetID: rec.ProviderID, PayloadJSON: raw,
+		ChangeSummary: actor.ChangeSummary, ActorSubjectFP: actor.SubjectFP, AuditEventID: "audit-oidc", CreatedAt: time.Now(),
+	})
+	return rec.RedactedCopy(), f.rev, nil
+}
+
+func (f *fakeCPStore) DeleteDynamicOidcProvider(_ context.Context, pid string, _ store.ControlPlaneActor) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.dynOidc[pid]; !ok {
+		return 0, store.ErrControlPlaneNotFound
+	}
+	delete(f.dynOidc, pid)
+	f.rev++
+	return f.rev, nil
 }
 
 func (f *fakeCPStore) RollbackRevision(_ context.Context, rev int64, _ store.ControlPlaneActor) (store.ControlPlaneRevision, error) {
@@ -1509,5 +1655,172 @@ func TestUsageBatchSummaryAndModelPricingHandlers(t *testing.T) {
 	rc.Engine.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for control character in tenant_id, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestControlPlaneObservabilityAndPolicyExtensions(t *testing.T) {
+	cp := newFakeCPStore()
+	cfg := config.Config{
+		SearchAPIKey:   "search-secret",
+		MaxBodyBytes:   1 << 20,
+		MaxConcurrency: 4,
+		IndexVersion:   "v1",
+		ControlPlane: config.ControlPlaneConfig{
+			APIKey: "cp-secret",
+		},
+	}
+	rc := server.NewRouterController(cfg, cp, nil, nil, nil)
+
+	// 1. GET /internal/v1/control-plane/observability returns default settings.
+	req := httptest.NewRequest(http.MethodGet, "/internal/v1/control-plane/observability", nil)
+	req.Header.Set("Authorization", "Bearer cp-secret")
+	rec := httptest.NewRecorder()
+	rc.Engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"slow_query_threshold_ms":1000`) {
+		t.Fatalf("GET observability: got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. PUT invalid bounds returns 400.
+	for _, body := range []string{
+		`{"trace_sample_ratio":1.5,"slow_query_threshold_ms":1000}`,
+		`{"trace_sample_ratio":0.5,"slow_query_threshold_ms":10}`,
+	} {
+		req = httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/observability", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer cp-secret")
+		rec = httptest.NewRecorder()
+		rc.Engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d %s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. PUT valid observability succeeds and CAS conflict returns 409.
+	req = httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/observability", strings.NewReader(`{"trace_sample_ratio":0.25,"slow_query_threshold_ms":500,"expected_revision":1,"change_summary":"tune sampling"}`))
+	req.Header.Set("Authorization", "Bearer cp-secret")
+	rec = httptest.NewRecorder()
+	rc.Engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"trace_sample_ratio":0.25`) {
+		t.Fatalf("PUT observability: got %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/observability", strings.NewReader(`{"trace_sample_ratio":0.5,"slow_query_threshold_ms":800,"expected_revision":1}`))
+	req.Header.Set("Authorization", "Bearer cp-secret")
+	rec = httptest.NewRecorder()
+	rc.Engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 CAS conflict, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Policy governance extensions (reranker + chunking) validate and persist.
+	req = httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/policies/tenant-a", strings.NewReader(`{"reranker_enabled":false,"reranker_top_n":12,"chunk_max_chars":800,"chunk_overlap_chars":100}`))
+	req.Header.Set("Authorization", "Bearer cp-secret")
+	rec = httptest.NewRecorder()
+	rc.Engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"reranker_top_n":12`) || !strings.Contains(rec.Body.String(), `"chunk_max_chars":800`) {
+		t.Fatalf("PUT policy governance: got %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/policies/tenant-a", strings.NewReader(`{"chunk_max_chars":300,"chunk_overlap_chars":300}`))
+	req.Header.Set("Authorization", "Bearer cp-secret")
+	rec = httptest.NewRecorder()
+	rc.Engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when overlap >= max_chars, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestControlPlaneDynamicProviders(t *testing.T) {
+	cp := newFakeCPStore()
+	cfgNoKey := config.Config{
+		SearchAPIKey:   "search-secret",
+		MaxBodyBytes:   1 << 20,
+		MaxConcurrency: 4,
+		IndexVersion:   "v1",
+		ControlPlane:   config.ControlPlaneConfig{APIKey: "cp-secret"},
+	}
+	rcNoKey := server.NewRouterController(cfgNoKey, cp, nil, nil, nil)
+	req := httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/model-providers/dyn-1", strings.NewReader(`{"display_name":"Dyn","endpoint":"https://api.example.com/v1/chat/completions","allowed_hosts":["api.example.com"],"default_model":"m1","api_key":"sk-secret"}`))
+	req.Header.Set("Authorization", "Bearer cp-secret")
+	rec := httptest.NewRecorder()
+	rcNoKey.Engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 without provider AES key, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	aesKey := bytes.Repeat([]byte{0x42}, 32)
+	cfg := cfgNoKey
+	cfg.ControlPlane.ProviderSecretsAESKey = aesKey
+	rc := server.NewRouterController(cfg, cp, nil, nil, nil)
+
+	for _, bad := range []string{
+		`{"display_name":"Bad","endpoint":"http://api.example.com/v1","allowed_hosts":["api.example.com"],"default_model":"m1","api_key":"sk-1"}`,
+		`{"display_name":"Bad","endpoint":"https://evil.example.com/v1","allowed_hosts":["api.example.com"],"default_model":"m1","api_key":"sk-1"}`,
+		`{"display_name":"Bad","endpoint":"https://api.example.com/v1","allowed_hosts":["*.example.com"],"default_model":"m1","api_key":"sk-1"}`,
+	} {
+		req = httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/model-providers/bad-1", strings.NewReader(bad))
+		req.Header.Set("Authorization", "Bearer cp-secret")
+		rec = httptest.NewRecorder()
+		rc.Engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d %s", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/model-providers/deepseek-dyn", strings.NewReader(`{"display_name":"DeepSeek Dyn","endpoint":"https://api.deepseek.com/v1/chat/completions","allowed_hosts":["api.deepseek.com"],"default_model":"deepseek-chat","allowed_models":["deepseek-chat"],"api_key":"sk-live-secret"}`))
+	req.Header.Set("Authorization", "Bearer cp-secret")
+	rec = httptest.NewRecorder()
+	rc.Engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "sk-live-secret") || strings.Contains(rec.Body.String(), "v1:") {
+		t.Fatalf("PUT model provider: got %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/model-providers/deepseek-dyn", strings.NewReader(`{"display_name":"DeepSeek Updated","endpoint":"https://api.deepseek.com/v1/chat/completions","allowed_hosts":["api.deepseek.com"],"default_model":"deepseek-chat","allowed_models":["deepseek-chat"],"expected_revision":1}`))
+	req.Header.Set("Authorization", "Bearer cp-secret")
+	rec = httptest.NewRecorder()
+	rc.Engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT update without secret failed: %d %s", rec.Code, rec.Body.String())
+	}
+	opened, err := store.OpenProviderSecret(aesKey, "model_provider", "deepseek-dyn", cp.dynModels["deepseek-dyn"].APIKeyCiphertext)
+	if err != nil || opened != "sk-live-secret" {
+		t.Fatalf("expected preserved ciphertext to decrypt to sk-live-secret, got %q err=%v", opened, err)
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/oidc-providers/github", strings.NewReader(`{"display_name":"Bad","issuer":"https://idp.example.com","client_id":"cid","client_secret":"sec","redirect_uri":"https://app.example.com/auth/oidc/github/callback","allowed_hosts":["idp.example.com"]}`))
+	req.Header.Set("Authorization", "Bearer cp-secret")
+	rec = httptest.NewRecorder()
+	rc.Engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for reserved oidc provider_id=github, got %d", rec.Code)
+	}
+
+	for _, badRedirect := range []string{
+		"http://app.example.com/auth/oidc/okta-dyn/callback",
+		"https://app.example.com/auth/oidc/other/callback",
+		"https://app.example.com/auth/oidc/okta-dyn/callback?foo=1",
+	} {
+		req = httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/oidc-providers/okta-dyn", strings.NewReader(`{"display_name":"Okta Bad","issuer":"https://corp.okta.com","client_id":"okta-cid","client_secret":"okta-secret-1","redirect_uri":"`+badRedirect+`","allowed_hosts":["corp.okta.com"]}`))
+		req.Header.Set("Authorization", "Bearer cp-secret")
+		rec = httptest.NewRecorder()
+		rc.Engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid redirect_uri %q, got %d", badRedirect, rec.Code)
+		}
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/internal/v1/control-plane/oidc-providers/okta-dyn", strings.NewReader(`{"display_name":"Okta Corp","issuer":"https://corp.okta.com","client_id":"okta-cid","client_secret":"okta-secret-1","redirect_uri":"https://app.example.com/auth/oidc/okta-dyn/callback","allowed_hosts":["corp.okta.com"]}`))
+	req.Header.Set("Authorization", "Bearer cp-secret")
+	rec = httptest.NewRecorder()
+	rc.Engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "okta-secret-1") {
+		t.Fatalf("PUT oidc provider: got %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodDelete, "/internal/v1/control-plane/oidc-providers/okta-dyn", nil)
+	req.Header.Set("Authorization", "Bearer cp-secret")
+	rec = httptest.NewRecorder()
+	rc.Engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE oidc provider: got %d %s", rec.Code, rec.Body.String())
 	}
 }

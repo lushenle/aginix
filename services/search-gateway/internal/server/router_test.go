@@ -52,6 +52,7 @@ type fakeStore struct {
 	upsertErr    error
 	deleted      map[string]string
 	docsByID     map[string]store.DocumentDetail
+	chunksByDoc  map[string][]store.DocumentChunkView
 	deleteCalls  int
 	poolStats    store.PoolStatSnapshot
 
@@ -324,6 +325,53 @@ func (f *fakeStore) GetDocument(_ context.Context, docID, tenantID string, allow
 		return store.DocumentDetail{}, store.ErrNotFound
 	}
 	return doc, nil
+}
+
+func (f *fakeStore) ListDocumentChunks(_ context.Context, docID, tenantID string, allowedScopes []string, limit, offset int) (store.DocumentChunksPage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.docsByID != nil {
+		if doc, ok := f.docsByID[docID]; ok && (doc.TenantID != tenantID || !fakeScopeAllowed(allowedScopes, doc.DataScope)) {
+			return store.DocumentChunksPage{}, store.ErrNotFound
+		}
+	}
+	if f.chunksByDoc == nil {
+		return store.DocumentChunksPage{}, store.ErrNotFound
+	}
+	all, ok := f.chunksByDoc[tenantID+"/"+docID]
+	if !ok {
+		return store.DocumentChunksPage{}, store.ErrNotFound
+	}
+	embedded := 0
+	for _, ch := range all {
+		if ch.HasEmbedding {
+			embedded++
+		}
+	}
+	if offset >= len(all) {
+		return store.DocumentChunksPage{
+			DocumentID:    docID,
+			Total:         len(all),
+			EmbeddedCount: embedded,
+			Limit:         limit,
+			Offset:        offset,
+			Chunks:        []store.DocumentChunkView{},
+		}, nil
+	}
+	end := offset + limit
+	if end > len(all) {
+		end = len(all)
+	}
+	out := make([]store.DocumentChunkView, end-offset)
+	copy(out, all[offset:end])
+	return store.DocumentChunksPage{
+		DocumentID:    docID,
+		Total:         len(all),
+		EmbeddedCount: embedded,
+		Limit:         limit,
+		Offset:        offset,
+		Chunks:        out,
+	}, nil
 }
 
 func (f *fakeStore) DocumentStats(_ context.Context, tenantID string, allowedScopes []string) (store.DocumentStats, error) {
@@ -2592,6 +2640,114 @@ func TestUploadDocumentEdgeCasesAndEmbedderFallbacks(t *testing.T) {
 		}
 		if !strings.Contains(logBuf.String(), "upload_chunk_embedding_count_mismatch") {
 			t.Fatalf("expected upload_chunk_embedding_count_mismatch warning log, got %q", logBuf.String())
+		}
+	}
+}
+
+func TestListDocumentChunks(t *testing.T) {
+	cfg := testConfig()
+	st := &fakeStore{
+		healthy: true,
+		chunksByDoc: map[string][]store.DocumentChunkView{
+			"tenant-a/doc-1": {
+				{ID: "doc-1#0", ChunkIndex: 0, HeadingPath: "Intro", Content: "First chunk", CharCount: 11, HasEmbedding: true},
+				{ID: "doc-1#1", ChunkIndex: 1, HeadingPath: "Details", Content: "Second chunk", CharCount: 12, HasEmbedding: false},
+				{ID: "doc-1#2", ChunkIndex: 2, HeadingPath: "Summary", Content: "Third chunk", CharCount: 11, HasEmbedding: true},
+			},
+		},
+	}
+	r := server.NewRouter(cfg, st, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// 1. Valid paginated query.
+	req := httptest.NewRequest(http.MethodGet, "/v1/documents/doc-1/chunks?tenant_id=tenant-a&data_scopes=docs&limit=2&offset=0", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.SearchAPIKey)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid chunks query, got %d %s", w.Code, w.Body.String())
+	}
+	var page store.DocumentChunksPage
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+		t.Fatalf("unmarshal chunks page: %v", err)
+	}
+	if page.DocumentID != "doc-1" || page.Total != 3 || page.EmbeddedCount != 2 || len(page.Chunks) != 2 {
+		t.Fatalf("unexpected chunks page: %+v", page)
+	}
+	if page.Chunks[0].ChunkIndex != 0 || !page.Chunks[0].HasEmbedding || page.Chunks[1].HasEmbedding {
+		t.Fatalf("unexpected chunk items: %+v", page.Chunks)
+	}
+
+	// 2. Missing or unauthorized document returns 404.
+	reqMissing := httptest.NewRequest(http.MethodGet, "/v1/documents/doc-missing/chunks?tenant_id=tenant-a&data_scopes=docs", nil)
+	reqMissing.Header.Set("Authorization", "Bearer "+cfg.SearchAPIKey)
+	wMissing := httptest.NewRecorder()
+	r.ServeHTTP(wMissing, reqMissing)
+	if wMissing.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing doc chunks, got %d", wMissing.Code)
+	}
+
+	// 3. Invalid pagination bounds return 400.
+	for _, badQuery := range []string{"limit=0", "limit=101", "offset=-1", "limit=abc"} {
+		reqBad := httptest.NewRequest(http.MethodGet, "/v1/documents/doc-1/chunks?tenant_id=tenant-a&"+badQuery, nil)
+		reqBad.Header.Set("Authorization", "Bearer "+cfg.SearchAPIKey)
+		wBad := httptest.NewRecorder()
+		r.ServeHTTP(wBad, reqBad)
+		if wBad.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", badQuery, wBad.Code)
+		}
+	}
+}
+
+func TestUploadDocumentChunkingOverrides(t *testing.T) {
+	cp := newFakeCPStore()
+	cfg := testConfig()
+	rc := server.NewRouterController(cfg, cp, nil, nil, nil)
+	r := rc.Engine
+
+	buildUpload := func(extraFields map[string]string, content string) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("tenant_id", "tenant-a")
+		_ = mw.WriteField("data_scope", "docs")
+		_ = mw.WriteField("allowed_data_scopes", "docs")
+		for k, v := range extraFields {
+			_ = mw.WriteField(k, v)
+		}
+		fw, _ := mw.CreateFormFile("file", "guide.md")
+		_, _ = fw.Write([]byte(content))
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/v1/documents/upload", &buf)
+		req.Header.Set("Authorization", "Bearer "+cfg.SearchAPIKey)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	longDoc := strings.Repeat("Aginix hybrid search paragraph. ", 30)
+
+	// 1. Valid explicit override splits into smaller chunks.
+	wOK := buildUpload(map[string]string{"chunk_max_chars": "200", "chunk_overlap_chars": "40"}, longDoc)
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid chunk overrides, got %d %s", wOK.Code, wOK.Body.String())
+	}
+
+	// 1b. Setting chunk_max_chars <= default overlap (150) without explicit overlap must clamp default overlap instead of 400.
+	wSmall := buildUpload(map[string]string{"chunk_max_chars": "120"}, longDoc)
+	if wSmall.Code != http.StatusOK {
+		t.Fatalf("expected 200 when chunk_max_chars=120 without explicit overlap, got %d %s", wSmall.Code, wSmall.Body.String())
+	}
+
+	// 2. Out-of-bounds or overlap >= max_chars returns 400.
+	for _, bad := range []map[string]string{
+		{"chunk_max_chars": "50"},
+		{"chunk_max_chars": "5000"},
+		{"chunk_overlap_chars": "-1"},
+		{"chunk_max_chars": "200", "chunk_overlap_chars": "200"},
+	} {
+		wBad := buildUpload(bad, longDoc)
+		if wBad.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for bad chunk override %v, got %d %s", bad, wBad.Code, wBad.Body.String())
 		}
 	}
 }

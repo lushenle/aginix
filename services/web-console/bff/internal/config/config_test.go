@@ -224,3 +224,50 @@ func TestK8sAndDockerConsoleTemplatesValidateOffline(t *testing.T) {
 		t.Fatalf("k8s base configmap-web-console.yaml max_kb_upload_bytes = %d, want 12582912", k8sCfg.Upstream.SearchGateway.MaxKBUploadBytes)
 	}
 }
+
+func TestGrafanaURLConfig(t *testing.T) {
+	t.Setenv("TEST_GRAFANA_COOKIE_KEY", strings.Repeat("a", 64))
+	base := `
+env = "local"
+[server]
+bind_addr = "127.0.0.1:8090"
+[upstream.aginix]
+base_url = "http://127.0.0.1:8080"
+allowed_hosts = ["127.0.0.1"]
+[auth]
+cookie_aes_key_ref = "env:TEST_GRAFANA_COOKIE_KEY"
+allowed_origins = ["http://127.0.0.1:8090"]
+`
+	for _, tc := range []struct {
+		name    string
+		rawURL  string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty allowed", rawURL: "", want: ""},
+		{name: "root slash preserved", rawURL: "/", want: "/"},
+		{name: "relative path", rawURL: "/grafana/", want: "/grafana"},
+		{name: "https url", rawURL: "https://grafana.example.com/", want: "https://grafana.example.com"},
+		{name: "javascript rejected", rawURL: "javascript:alert(1)", wantErr: true},
+		{name: "protocol relative rejected", rawURL: "//evil.example.com", wantErr: true},
+		{name: "fragment rejected", rawURL: "/grafana#frag", wantErr: true},
+		{name: "control char rejected", rawURL: `/grafana\u001fevil`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tomlBody := base + "\n[observability]\ngrafana_url = " + `"` + tc.rawURL + `"` + "\n"
+			cfg, err := config.LoadFromTOML([]byte(tomlBody))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for grafana_url=%q, got nil", tc.rawURL)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for grafana_url=%q: %v", tc.rawURL, err)
+			}
+			if cfg.Observability.GrafanaURL != tc.want {
+				t.Fatalf("grafana_url = %q, want %q", cfg.Observability.GrafanaURL, tc.want)
+			}
+		})
+	}
+}

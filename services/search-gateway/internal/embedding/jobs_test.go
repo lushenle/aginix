@@ -115,6 +115,30 @@ func (s *fakeDurableJobStore) ListModelPricing(context.Context) ([]store.ModelPr
 func (s *fakeDurableJobStore) UpsertModelPricing(context.Context, store.ModelPricingRecord, store.ControlPlaneActor) (store.ModelPricingRecord, int64, error) {
 	return store.ModelPricingRecord{}, 0, nil
 }
+func (s *fakeDurableJobStore) GetObservabilitySettings(context.Context) (store.RuntimeObservabilitySettings, error) {
+	return store.RuntimeObservabilitySettings{TraceSampleRatio: 1.0, SlowQueryThresholdMs: 1000, Revision: 1}, nil
+}
+func (s *fakeDurableJobStore) UpsertObservabilitySettings(context.Context, store.RuntimeObservabilitySettings, *int64, store.ControlPlaneActor) (store.RuntimeObservabilitySettings, int64, error) {
+	return store.RuntimeObservabilitySettings{}, 0, nil
+}
+func (s *fakeDurableJobStore) ListDynamicModelProviders(context.Context, bool) ([]store.DynamicModelProviderRecord, error) {
+	return nil, nil
+}
+func (s *fakeDurableJobStore) UpsertDynamicModelProvider(context.Context, store.DynamicModelProviderRecord, *int64, store.ControlPlaneActor) (store.DynamicModelProviderRecord, int64, error) {
+	return store.DynamicModelProviderRecord{}, 0, nil
+}
+func (s *fakeDurableJobStore) DeleteDynamicModelProvider(context.Context, string, store.ControlPlaneActor) (int64, error) {
+	return 0, nil
+}
+func (s *fakeDurableJobStore) ListDynamicOidcProviders(context.Context, bool) ([]store.DynamicOidcProviderRecord, error) {
+	return nil, nil
+}
+func (s *fakeDurableJobStore) UpsertDynamicOidcProvider(context.Context, store.DynamicOidcProviderRecord, *int64, store.ControlPlaneActor) (store.DynamicOidcProviderRecord, int64, error) {
+	return store.DynamicOidcProviderRecord{}, 0, nil
+}
+func (s *fakeDurableJobStore) DeleteDynamicOidcProvider(context.Context, string, store.ControlPlaneActor) (int64, error) {
+	return 0, nil
+}
 func (s *fakeDurableJobStore) ListAPIKeys(context.Context, string) ([]store.TenantAPIKeyRecord, error) {
 	return nil, nil
 }

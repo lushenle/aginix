@@ -881,6 +881,166 @@ async fn search_stream_happy_path_emits_meta_hits_deltas_done_and_preserves_sync
 }
 
 #[tokio::test]
+async fn search_data_scopes_subset_and_rejection() {
+    struct MultiScopeIdentity;
+    impl IdentityProvider for MultiScopeIdentity {
+        fn authenticate<'a>(
+            &'a self,
+            request: &'a AuthenticationRequest<'a>,
+        ) -> BoxFuture<'a, aginix::Result<AuthenticatedIdentity>> {
+            let ok = request.credential == "valid-scope-token";
+            Box::pin(async move {
+                if !ok {
+                    return Err(aginix::AginixError::Unauthorized);
+                }
+                AuthenticatedIdentity::new(
+                    "user-scope",
+                    "tenant-scope",
+                    vec!["search:read".into()],
+                    vec!["docs".into(), "wiki".into()],
+                    "stub-auth",
+                    "v1",
+                )
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScopeCapturingBackend {
+        seen_scopes: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    }
+    impl RetrievalBackend for ScopeCapturingBackend {
+        fn search_page<'a>(
+            &'a self,
+            request: &'a RetrievalBackendRequest,
+            _context: &'a ExecutionContext,
+        ) -> BoxFuture<'a, aginix::Result<RetrievalPage>> {
+            let query = request.query.clone();
+            let scopes = request.data_scopes.clone();
+            self.seen_scopes.lock().unwrap().push(scopes);
+            Box::pin(async move {
+                Ok(RetrievalPage {
+                    hits: vec![SearchHit {
+                        document: Document::new("doc-scope-1", "Scope Doc", "Scoped content"),
+                        score: 0.9,
+                        matched_query: query.clone(),
+                        provenance: HitProvenance {
+                            backend: "pg".into(),
+                            index_version: Some("v1".into()),
+                            matched_queries: vec![query],
+                        },
+                    }],
+                    next_page_token: None,
+                    backend: "pg".into(),
+                    index_version: Some("v1".into()),
+                    response_bytes: 128,
+                })
+            })
+        }
+    }
+
+    let seen_scopes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let backend = ScopeCapturingBackend {
+        seen_scopes: Arc::clone(&seen_scopes),
+    };
+    let retriever = ProductionRetriever::new(
+        backend,
+        "pg",
+        RetrievalCapabilities {
+            tenant_filter_pushdown: true,
+            data_scope_filter_pushdown: true,
+            bounded_pagination: true,
+            bounded_response: true,
+            provenance: true,
+            max_page_items: 25,
+            max_response_bytes: 128 * 1024,
+        },
+    )
+    .expect("production retriever");
+    let runtime = AsyncAgentRuntime::new(DefaultQueryPlanner, retriever, DefaultReranker)
+        .with_data_governance_policy(DataGovernancePolicy::production_strict())
+        .expect("governance")
+        .require_production_retriever()
+        .expect("require production retriever");
+    let quota = InMemoryQuota::new(QuotaPolicy::default()).expect("quota");
+    let service = DeliveryService::new(
+        runtime,
+        MultiScopeIdentity,
+        quota,
+        DeliveryServicePolicy::default(),
+    )
+    .expect("delivery");
+    let endpoint = Arc::new(DeliveryEndpoint::new(service, None).expect("endpoint"));
+    let router = CompositeServerRouter::new(endpoint, Arc::new(StubOAuth), 64 * 1024, None)
+        .expect("composite")
+        .into_axum_router();
+    let server = AxumServer::bind(
+        HttpServerConfig::new("127.0.0.1:0".parse().unwrap()),
+        router,
+        || {},
+    )
+    .await
+    .expect("bind");
+    let addr = server.local_addr();
+    let shutdown = server.shutdown_handle();
+    let task = tokio::spawn(server.run());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Valid subset ["docs"] narrows backend retrieval to ["docs"] only.
+    let ok_resp = client
+        .post(format!("http://{addr}/v1/search"))
+        .header("authorization", "Bearer valid-scope-token")
+        .header("content-type", "application/json")
+        .body(r#"{"query":"refund","limit":5,"answer_mode":false,"data_scopes":["docs"]}"#)
+        .send()
+        .await
+        .expect("ok response");
+    assert_eq!(ok_resp.status(), 200);
+    let captured = seen_scopes.lock().unwrap().clone();
+    assert!(!captured.is_empty(), "backend must have been called");
+    assert!(
+        captured.iter().all(|s| s == &vec!["docs".to_owned()]),
+        "expected narrowed data_scopes [\"docs\"], got {captured:?}"
+    );
+
+    // 2. Unauthorized scope returns 403.
+    let forbidden = client
+        .post(format!("http://{addr}/v1/search"))
+        .header("authorization", "Bearer valid-scope-token")
+        .header("content-type", "application/json")
+        .body(r#"{"query":"refund","limit":5,"answer_mode":false,"data_scopes":["secret-scope"]}"#)
+        .send()
+        .await
+        .expect("forbidden response");
+    assert_eq!(forbidden.status(), 403);
+
+    // 3. Empty array returns 400.
+    let empty = client
+        .post(format!("http://{addr}/v1/search"))
+        .header("authorization", "Bearer valid-scope-token")
+        .header("content-type", "application/json")
+        .body(r#"{"query":"refund","limit":5,"answer_mode":false,"data_scopes":[]}"#)
+        .send()
+        .await
+        .expect("empty response");
+    assert_eq!(empty.status(), 400);
+
+    // 4. Non-string array element returns 400.
+    let non_str = client
+        .post(format!("http://{addr}/v1/search"))
+        .header("authorization", "Bearer valid-scope-token")
+        .header("content-type", "application/json")
+        .body(r#"{"query":"refund","limit":5,"answer_mode":false,"data_scopes":[123]}"#)
+        .send()
+        .await
+        .expect("non-string response");
+    assert_eq!(non_str.status(), 400);
+
+    shutdown.shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test]
 async fn search_stream_emits_hits_then_deltas_and_rejects_ungrounded_answers() {
     let harness = StreamingServerHarness::spawn(
         MockStreamScenario::UngroundedZeroCitations,

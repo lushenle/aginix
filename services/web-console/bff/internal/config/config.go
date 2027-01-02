@@ -46,6 +46,7 @@ type ObservabilityConfig struct {
 	OTLPEndpoint         string
 	SampleRatio          float64
 	InternalTraceEnabled bool
+	GrafanaURL           string
 }
 
 // String returns a redacted representation that never prints resolved secret material.
@@ -140,6 +141,7 @@ type rawObservabilityConfig struct {
 	OTLPEndpoint         string   `toml:"otlp_endpoint"`
 	SampleRatio          *float64 `toml:"sample_ratio"`
 	InternalTraceEnabled *bool    `toml:"internal_trace_enabled"`
+	GrafanaURL           string   `toml:"grafana_url"`
 }
 
 type rawServerConfig struct {
@@ -340,6 +342,11 @@ func LoadFromTOML(rawBytes []byte) (Config, error) {
 		if raw.Observability.InternalTraceEnabled != nil {
 			obsCfg.InternalTraceEnabled = *raw.Observability.InternalTraceEnabled
 		}
+		grafanaURL, err := validateOptionalGrafanaURL(raw.Observability.GrafanaURL)
+		if err != nil {
+			return Config{}, err
+		}
+		obsCfg.GrafanaURL = grafanaURL
 	}
 
 	cfg := Config{
@@ -645,4 +652,28 @@ func defaultDurationSecs(secs int, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return time.Duration(secs) * time.Second
+}
+
+func validateOptionalGrafanaURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || r == '#' {
+			return "", errors.New("observability.grafana_url must not contain control characters or fragments")
+		}
+	}
+	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
+		cleaned := strings.TrimRight(trimmed, "/")
+		if cleaned == "" {
+			return "/", nil
+		}
+		return cleaned, nil
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", errors.New("observability.grafana_url must be a relative path starting with / or an http(s) URL")
+	}
+	return strings.TrimRight(trimmed, "/"), nil
 }

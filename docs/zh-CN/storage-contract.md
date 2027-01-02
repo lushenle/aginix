@@ -19,7 +19,7 @@
 
 - **执行与加锁**：`search-gateway migrate --config <gateway.toml>` 获取会话级 `pg_advisory_lock`，在迁移事务内临时关闭 `statement_timeout`（兼容大表 DDL 与 HNSW 建索引），将 `[vector].embedding_dims`（默认 `1536`，范围 `64..=2000`）渲染进迁移脚本，并在 `schema_migrations(version, dirty, applied_at)` 中原子记录状态。
 - **直连 PostgreSQL 要求**：迁移必须直连 PostgreSQL（`[database].pgbouncer_compat = false`），不得经过事务池化 PgBouncer。Kubernetes 中通过独立预发布清单 `deploy/k8s/jobs/db-migrate/job-db-migrate.yaml`（`kubectl apply -k deploy/k8s/jobs/db-migrate`，重复运行前先删除旧 Job）在应用滚动升级前执行。
-- **启动门禁**：服务正常启动时强制执行 `VerifySchemaVersion`，若 `schema_migrations` 缺失、`dirty = true` 或版本不等于 `TargetSchemaVersion`（当前为 `4`），立即 fail-closed 退出。
+- **启动门禁**：服务正常启动时强制执行 `VerifySchemaVersion`，若 `schema_migrations` 缺失、`dirty = true` 或版本不等于 `TargetSchemaVersion`（当前为 `7`：`0001`–`0007`），立即 fail-closed 退出。
 
 ### 父子文档表与 HNSW 向量索引（`documents` / `document_chunks`）
 

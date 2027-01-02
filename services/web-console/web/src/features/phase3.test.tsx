@@ -248,4 +248,135 @@ describe("Phase 3 Platform Ops (/ops) and Evaluation Workbench (/eval)", () => {
     expect(await screen.findByText("$1.000001 / 1M")).toBeInTheDocument();
     expect(screen.getByText("$2.00 / 1M")).toBeInTheDocument();
   });
+
+  it("renders Grafana link on /ops only when grafana_url is configured", async () => {
+    server.use(
+      http.get("/api/auth/config", () =>
+        HttpResponse.json({
+          github_enabled: true,
+          github_oauth_enabled: true,
+          oidc_providers: [],
+          dev_session_login_enabled: true,
+          env: "local",
+          grafana_url: "/grafana",
+        }),
+      ),
+    );
+    renderAt("/ops", "zh-CN");
+    const grafanaLink = await screen.findByRole("link", { name: "打开 Grafana 大盘" });
+    expect(grafanaLink).toHaveAttribute("href", "/grafana");
+    expect(grafanaLink).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("manages OAuth revoke DLQ with confirmation modal and saves dynamic observability settings on /ops", async () => {
+    server.use(
+      http.get("/api/auth/me", () =>
+        HttpResponse.json({
+          subject_fingerprint: "h:ops-admin",
+          tenant_fingerprint: "h:tenant-acme",
+          tenant_id: "tenant-acme",
+          permissions: ["ops:read", "policy:read", "policy:write"],
+          data_scopes: ["docs"],
+          policy_version: "policy-v1",
+          authentication_source: "github-oauth",
+          expires_at_unix_secs: Math.floor(Date.now() / 1000) + 3600,
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderAt("/ops", "zh-CN");
+
+    // Redacted DLQ list rendered; legacy entry without retained payload disables Replay button.
+    expect(await screen.findByText("0123456789abcdef")).toBeInTheDocument();
+    expect(screen.getByText("fedcba9876543210")).toBeInTheDocument();
+    const replayButtons = screen.getAllByRole("button", { name: "重新入队" });
+    expect(replayButtons[0]).toBeEnabled();
+    expect(replayButtons[1]).toBeDisabled();
+
+    // Confirmed replay invokes POST /api/ops/revoke-dead-letters/:id/replay.
+    await user.click(replayButtons[0]);
+    const dialog = await screen.findByRole("dialog");
+    await user.click(
+      Array.from(dialog.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("重新入队"),
+      )!,
+    );
+    expect(await screen.findByText(/已将记录 0123456789abcdef 重新入队/)).toBeInTheDocument();
+
+    // Dynamic observability form saves sampling ratio and slow-query threshold without exposing OTLP endpoint.
+    const ratioInput = screen.getByLabelText("Trace 采样率（0.0 ~ 1.0）");
+    const slowInput = screen.getByLabelText("慢查询阈值（ms，50 ~ 60000）");
+    await user.clear(ratioInput);
+    await user.type(ratioInput, "0.25");
+    await user.clear(slowInput);
+    await user.type(slowInput, "500");
+    await user.click(screen.getByRole("button", { name: "保存并热同步" }));
+    expect(await screen.findByText(/可观测性参数已保存（修订 #12）/)).toBeInTheDocument();
+  });
+
+  it("persists eval datasets, saves runs via /api/eval/compare, and displays historical Delta regression on /eval", async () => {
+    let compareCalled = 0;
+    let savedDatasetName = "";
+    server.use(
+      http.post("/api/eval/compare", async ({ request }) => {
+        compareCalled += 1;
+        const body = (await request.json()) as { query: string };
+        return HttpResponse.json({
+          request_id: "req-eval-cmp",
+          trace_id: "0123456789abcdef0123456789abcdef",
+          status: "completed",
+          stop_reason: "completed",
+          grounding: "grounded",
+          answer: `Grounded answer for ${body.query}`,
+          citations: [],
+          hits: [
+            {
+              id: "h:doc-aginix-runtime",
+              title: "Runtime",
+              content: "Body",
+              metadata: {},
+              score: 0.95,
+            },
+          ],
+        });
+      }),
+      http.put("/api/eval/datasets/:dataset_id", async ({ params, request }) => {
+        const body = (await request.json()) as { name: string; description: string; cases: unknown[] };
+        savedDatasetName = body.name;
+        return HttpResponse.json({
+          dataset: {
+            dataset_id: String(params.dataset_id),
+            tenant_id: "tenant-acme",
+            name: body.name,
+            description: body.description,
+            cases: body.cases,
+            case_count: body.cases.length,
+            revision: 2,
+          },
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAt("/eval", "zh-CN");
+
+    // Persisted datasets and historical regression delta render from MSW mocks.
+    expect(await screen.findByText(/核心 RAG 回归集/)).toBeInTheDocument();
+    expect(await screen.findByText("回归指标变化（Target − Baseline）")).toBeInTheDocument();
+    expect(await screen.findByText("Target grounded answer [1].")).toBeInTheDocument();
+
+    // Save dataset
+    await user.click(screen.getByRole("button", { name: "保存评测集" }));
+    expect(await screen.findByText(/已持久化保存/)).toBeInTheDocument();
+    expect(savedDatasetName).toBe("Default Eval Suite");
+
+    // Select reranker override -> runs through /api/eval/compare and allows saving run to history.
+    const rerankSelect = screen.getByLabelText("Reranker 覆盖");
+    await user.selectOptions(rerankSelect, "on");
+    await user.click(screen.getByRole("button", { name: /开始评测/ }));
+    const saveRunBtn = await screen.findByRole("button", { name: "保存至历史回归" });
+    expect(compareCalled).toBeGreaterThan(0);
+    await user.click(saveRunBtn);
+    expect(await screen.findByText(/评测运行已保存至历史回归（run-saved-99）/)).toBeInTheDocument();
+  });
 });

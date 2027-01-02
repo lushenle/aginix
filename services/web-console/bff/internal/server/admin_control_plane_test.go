@@ -1379,3 +1379,460 @@ func TestAdminAPIKeysStrictCanonicalJSONAndRotateFailClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminRevisionDetailSyncAndKBChunks(t *testing.T) {
+	var mu sync.Mutex
+	var perms []string
+	var syncCalls int
+	var lastChunksQuery string
+
+	aginixSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/auth/me":
+			mu.Lock()
+			p := append([]string(nil), perms...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject_id":  "user-1",
+				"tenant_id":   "tenant-ops",
+				"permissions": p,
+				"data_scopes": []string{"docs", "wiki"},
+			})
+		case "/v1/auth/providers":
+			_, _ = w.Write([]byte(`{"github_enabled":true,"oidc_providers":[]}`))
+		case "/v1/admin/control-plane/sync":
+			mu.Lock()
+			syncCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"synced":true,"revision":7}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer aginixSrv.Close()
+
+	gwSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/v1/control-plane/revisions/7":
+			_, _ = w.Write([]byte(`{"revision":7,"change_summary":"update policy","snapshot":{"tenants":[]}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/documents/doc-1/chunks":
+			mu.Lock()
+			lastChunksQuery = r.URL.RawQuery
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"document_id":"doc-1","total":2,"embedded_count":2,"limit":10,"offset":0,"chunks":[{"id":"doc-1#0","chunk_index":0,"heading_path":"Intro","content":"hi","char_count":2,"has_embedding":true}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gwSrv.Close()
+
+	cfg := testBFFConfig(aginixSrv.URL, "local", false)
+	cfg.Observability.GrafanaURL = "/grafana"
+	gwURL, _ := url.Parse(gwSrv.URL)
+	gwCfg := config.SearchGatewayUpstreamConfig{
+		BaseURL:            gwSrv.URL,
+		AllowedHosts:       []string{gwURL.Hostname()},
+		SearchAPIKey:       "search-key",
+		AuditAPIKey:        "audit-key",
+		ControlPlaneAPIKey: "cp-secret-key",
+		Timeout:            5 * time.Second,
+		MaxKBBodyBytes:     1024 * 1024,
+	}
+	cfg.Upstream.SearchGateway = &gwCfg
+	aginixClient, err := proxy.NewHTTPClient(cfg.Upstream.Aginix)
+	if err != nil {
+		t.Fatalf("aginix client: %v", err)
+	}
+	gwClient := proxy.NewHTTPGatewayClientWithTransport(gwCfg, gwSrv.Client().Transport)
+	ctrl, err := server.NewRouterControllerWithGateway(cfg, aginixClient, gwClient, nil, nil)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	protector, err := auth.NewSessionCookieProtector(cfg.Auth.CookieName, cfg.Auth.CookieAESKey)
+	if err != nil {
+		t.Fatalf("protector: %v", err)
+	}
+	cookieVal, err := protector.Seal("tok-ops", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	sessionCk := &http.Cookie{Name: cfg.Auth.CookieName, Value: cookieVal}
+	csrfToken := "csrf-sync-token-123"
+
+	// 1. /api/auth/config exposes configured grafana_url.
+	cfgReq := httptest.NewRequest(http.MethodGet, "/api/auth/config", nil)
+	cfgW := httptest.NewRecorder()
+	ctrl.Engine.ServeHTTP(cfgW, cfgReq)
+	if cfgW.Code != http.StatusOK || !strings.Contains(cfgW.Body.String(), `"grafana_url":"/grafana"`) {
+		t.Fatalf("expected grafana_url in /api/auth/config, got %d %s", cfgW.Code, cfgW.Body.String())
+	}
+
+	// 2. Revision detail requires policy:read or ops:read.
+	mu.Lock()
+	perms = []string{"search:read"}
+	mu.Unlock()
+	revDenied := httptest.NewRequest(http.MethodGet, "/api/admin/revisions/7", nil)
+	revDenied.AddCookie(sessionCk)
+	revDeniedW := httptest.NewRecorder()
+	ctrl.Engine.ServeHTTP(revDeniedW, revDenied)
+	if revDeniedW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for revision detail without policy:read, got %d", revDeniedW.Code)
+	}
+
+	mu.Lock()
+	perms = []string{"policy:read", "policy:write", "documents:read"}
+	mu.Unlock()
+	revReq := httptest.NewRequest(http.MethodGet, "/api/admin/revisions/7", nil)
+	revReq.AddCookie(sessionCk)
+	revW := httptest.NewRecorder()
+	ctrl.Engine.ServeHTTP(revW, revReq)
+	if revW.Code != http.StatusOK || !strings.Contains(revW.Body.String(), `"revision":7`) {
+		t.Fatalf("expected 200 revision detail, got %d %s", revW.Code, revW.Body.String())
+	}
+
+	// 3. Control-plane sync requires CSRF + policy:write.
+	syncNoCSRF := httptest.NewRequest(http.MethodPost, "/api/admin/control-plane/sync", nil)
+	syncNoCSRF.AddCookie(sessionCk)
+	syncNoCSRF.Header.Set("Origin", cfg.Auth.AllowedOrigins[0])
+	syncNoCSRFW := httptest.NewRecorder()
+	ctrl.Engine.ServeHTTP(syncNoCSRFW, syncNoCSRF)
+	if syncNoCSRFW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for sync without CSRF, got %d", syncNoCSRFW.Code)
+	}
+
+	syncReq := httptest.NewRequest(http.MethodPost, "/api/admin/control-plane/sync", nil)
+	syncReq.AddCookie(sessionCk)
+	syncReq.AddCookie(&http.Cookie{Name: cfg.Auth.CSRFCookieName, Value: csrfToken})
+	syncReq.Header.Set("Origin", cfg.Auth.AllowedOrigins[0])
+	syncReq.Header.Set("X-CSRF-Token", csrfToken)
+	syncW := httptest.NewRecorder()
+	ctrl.Engine.ServeHTTP(syncW, syncReq)
+	if syncW.Code != http.StatusOK || !strings.Contains(syncW.Body.String(), `"revision":7`) {
+		t.Fatalf("expected 200 for control-plane sync, got %d %s", syncW.Code, syncW.Body.String())
+	}
+	mu.Lock()
+	gotSync := syncCalls
+	mu.Unlock()
+	if gotSync != 1 {
+		t.Fatalf("expected 1 sync call, got %d", gotSync)
+	}
+
+	// 4. KB document chunks injects authoritative tenant_id + data_scopes.
+	chunkReq := httptest.NewRequest(http.MethodGet, "/api/kb/documents/doc-1/chunks?tenant_id=evil&limit=10&offset=0", nil)
+	chunkReq.AddCookie(sessionCk)
+	chunkW := httptest.NewRecorder()
+	ctrl.Engine.ServeHTTP(chunkW, chunkReq)
+	if chunkW.Code != http.StatusOK || !strings.Contains(chunkW.Body.String(), `"embedded_count":2`) {
+		t.Fatalf("expected 200 for kb chunks, got %d %s", chunkW.Code, chunkW.Body.String())
+	}
+	mu.Lock()
+	gotChunksQ := lastChunksQuery
+	mu.Unlock()
+	if !strings.Contains(gotChunksQ, "tenant_id=tenant-ops") || !strings.Contains(gotChunksQ, "data_scopes=docs%2Cwiki") {
+		t.Fatalf("expected BFF to inject tenant_id and data_scopes, got %q", gotChunksQ)
+	}
+}
+
+func TestPhaseB1GovernanceRoutes(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		syncCalls   int
+		obsPutCalls int
+	)
+	aginixSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1/auth/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"subject_fingerprint":   "h:ops",
+				"tenant_fingerprint":    "h:tenant-ops",
+				"tenant_id":             "tenant-ops",
+				"permissions":           []string{"ops:read", "model:read", "policy:read", "policy:write"},
+				"data_scopes":           []string{"docs"},
+				"policy_version":        "v1",
+				"authentication_source": "github-oauth",
+			})
+		case r.URL.Path == "/v1/admin/reranker/probe" && r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"configured":true,"reachable":true,"model":"bge-reranker-v2-m3","latency_ms":12,"status_code":"200"}`))
+		case r.URL.Path == "/v1/admin/control-plane/sync" && r.Method == http.MethodPost:
+			mu.Lock()
+			syncCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"enabled":true,"synced":true,"revision":11}`))
+		case r.URL.Path == "/v1/admin/revoke-outbox/dead-letters" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"configured":true,"items":[{"record_id":"0123456789abcdef","attempt":5,"dead_lettered_at_unix_ms":1700000000000,"replayable":true}]}`))
+		case r.URL.Path == "/v1/admin/revoke-outbox/dead-letters/0123456789abcdef/replay" && r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"replayed":true,"record_id":"0123456789abcdef"}`))
+		case r.URL.Path == "/v1/admin/revoke-outbox/dead-letters/0123456789abcdef" && r.Method == http.MethodDelete:
+			_, _ = w.Write([]byte(`{"purged":true,"record_id":"0123456789abcdef"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer aginixSrv.Close()
+
+	gwSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/internal/v1/control-plane/observability" && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"observability":{"trace_sample_ratio":1.0,"slow_query_threshold_ms":1000,"revision":1}}`))
+		case r.URL.Path == "/internal/v1/control-plane/observability" && r.Method == http.MethodPut:
+			mu.Lock()
+			obsPutCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"observability":{"trace_sample_ratio":0.25,"slow_query_threshold_ms":500,"revision":2},"global_revision":12}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gwSrv.Close()
+
+	cfg := testBFFConfig(aginixSrv.URL, "local", false)
+	gwURL, _ := url.Parse(gwSrv.URL)
+	gwCfg := config.SearchGatewayUpstreamConfig{
+		BaseURL:            gwSrv.URL,
+		AllowedHosts:       []string{gwURL.Hostname()},
+		SearchAPIKey:       "search-key",
+		AuditAPIKey:        "audit-key",
+		ControlPlaneAPIKey: "cp-secret-key",
+		Timeout:            5 * time.Second,
+		MaxKBBodyBytes:     1024 * 1024,
+	}
+	cfg.Upstream.SearchGateway = &gwCfg
+	aginixClient, err := proxy.NewHTTPClient(cfg.Upstream.Aginix)
+	if err != nil {
+		t.Fatalf("aginix client: %v", err)
+	}
+	gwClient := proxy.NewHTTPGatewayClientWithTransport(gwCfg, gwSrv.Client().Transport)
+	ctrl, err := server.NewRouterControllerWithGateway(cfg, aginixClient, gwClient, nil, nil)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	protector, err := auth.NewSessionCookieProtector(cfg.Auth.CookieName, cfg.Auth.CookieAESKey)
+	if err != nil {
+		t.Fatalf("protector: %v", err)
+	}
+	cookieVal, err := protector.Seal("tok-ops", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	sessionCk := &http.Cookie{Name: cfg.Auth.CookieName, Value: cookieVal}
+	csrfToken := "csrf-b1-token-123"
+
+	doReq := func(method, path, body string, withCSRF bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.AddCookie(sessionCk)
+		if withCSRF {
+			req.Header.Set("Origin", cfg.Auth.AllowedOrigins[0])
+			req.Header.Set("X-CSRF-Token", csrfToken)
+			req.AddCookie(&http.Cookie{Name: cfg.Auth.CSRFCookieName, Value: csrfToken})
+		}
+		w := httptest.NewRecorder()
+		ctrl.Engine.ServeHTTP(w, req)
+		return w
+	}
+
+	if w := doReq(http.MethodPost, "/api/admin/reranker/probe", "", false); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF on reranker probe, got %d", w.Code)
+	}
+	if w := doReq(http.MethodPost, "/api/admin/reranker/probe", "", true); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"reachable":true`) {
+		t.Fatalf("expected 200 on reranker probe, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(http.MethodGet, "/api/admin/observability", "", false); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"slow_query_threshold_ms":1000`) {
+		t.Fatalf("expected 200 on GET observability, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(http.MethodPut, "/api/admin/observability", `{"trace_sample_ratio":0.25,"slow_query_threshold_ms":500,"expected_revision":1}`, true); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PUT observability, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(http.MethodGet, "/api/ops/revoke-dead-letters", "", false); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "0123456789abcdef") {
+		t.Fatalf("expected 200 on GET revoke DLQ, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(http.MethodPost, "/api/ops/revoke-dead-letters/0123456789abcdef/replay", "", true); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"replayed":true`) {
+		t.Fatalf("expected 200 on replay DLQ, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(http.MethodDelete, "/api/ops/revoke-dead-letters/0123456789abcdef", "", true); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"purged":true`) {
+		t.Fatalf("expected 200 on purge DLQ, got %d %s", w.Code, w.Body.String())
+	}
+
+	mu.Lock()
+	gotObsPut, gotSync := obsPutCalls, syncCalls
+	mu.Unlock()
+	if gotObsPut != 1 || gotSync != 1 {
+		t.Fatalf("expected obsPut=1 sync=1, got obsPut=%d sync=%d", gotObsPut, gotSync)
+	}
+}
+
+func TestPhaseB2DynamicProviderRoutes(t *testing.T) {
+	var mu sync.Mutex
+	syncCalls := 0
+	modelPutCalls := 0
+	modelDelCalls := 0
+	oidcPutCalls := 0
+	oidcDelCalls := 0
+
+	aginixSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/auth/me":
+			authHeader := r.Header.Get("Authorization")
+			if authHeader == "Bearer tok-apikey" {
+				_, _ = w.Write([]byte(`{"subject_fingerprint":"sub_k","tenant_fingerprint":"ten_k","tenant_id":"tenant-ops","permissions":["model:read","model:write","policy:read","policy:write","ops:read"],"data_scopes":["docs"],"policy_version":"v1","authentication_source":"api_key"}`))
+				return
+			}
+			if authHeader == "Bearer tok-ro" {
+				_, _ = w.Write([]byte(`{"subject_fingerprint":"sub_ro","tenant_fingerprint":"ten_ro","tenant_id":"tenant-ops","permissions":["model:read","policy:read"],"data_scopes":["docs"],"policy_version":"v1","authentication_source":"github_oauth"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"subject_fingerprint":"sub_admin","tenant_fingerprint":"ten_admin","tenant_id":"tenant-ops","permissions":["model:read","model:write","policy:read","policy:write","ops:read"],"data_scopes":["docs"],"policy_version":"v1","authentication_source":"github_oauth"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/control-plane/sync":
+			mu.Lock()
+			syncCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"synced":true,"revision":10}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer aginixSrv.Close()
+
+	gwSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/v1/control-plane/model-providers":
+			_, _ = w.Write([]byte(`{"encryption_configured":true,"items":[{"provider_id":"deepseek-dyn","display_name":"DeepSeek Dyn","endpoint":"https://api.deepseek.com/v1/chat/completions","allowed_hosts":["api.deepseek.com"],"default_model":"deepseek-chat","allowed_models":["deepseek-chat"],"timeout_secs":30,"secret_configured":true,"enabled":true,"revision":1}]}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/internal/v1/control-plane/model-providers/deepseek-dyn":
+			mu.Lock()
+			modelPutCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"provider":{"provider_id":"deepseek-dyn","display_name":"DeepSeek Dyn","endpoint":"https://api.deepseek.com/v1/chat/completions","allowed_hosts":["api.deepseek.com"],"default_model":"deepseek-chat","allowed_models":["deepseek-chat"],"timeout_secs":30,"secret_configured":true,"enabled":true,"revision":2},"global_revision":11}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/internal/v1/control-plane/model-providers/deepseek-dyn":
+			mu.Lock()
+			modelDelCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"deleted":true,"provider_id":"deepseek-dyn","global_revision":12}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/v1/control-plane/oidc-providers":
+			_, _ = w.Write([]byte(`{"encryption_configured":true,"items":[{"provider_id":"keycloak-dyn","display_name":"Keycloak Dyn","issuer":"https://idp.example.com","client_id":"cid","secret_configured":true,"redirect_uri":"https://console.example.com/auth/oidc/keycloak-dyn/callback","allowed_hosts":["idp.example.com"],"scopes":["openid"],"groups_claim":"groups","enabled":true,"revision":1}]}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/internal/v1/control-plane/oidc-providers/keycloak-dyn":
+			mu.Lock()
+			oidcPutCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"provider":{"provider_id":"keycloak-dyn","display_name":"Keycloak Dyn","issuer":"https://idp.example.com","client_id":"cid","secret_configured":true,"redirect_uri":"https://console.example.com/auth/oidc/keycloak-dyn/callback","allowed_hosts":["idp.example.com"],"scopes":["openid"],"groups_claim":"groups","enabled":true,"revision":2},"global_revision":13}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/internal/v1/control-plane/oidc-providers/keycloak-dyn":
+			mu.Lock()
+			oidcDelCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"deleted":true,"provider_id":"keycloak-dyn","global_revision":14}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gwSrv.Close()
+
+	cfg := testBFFConfig(aginixSrv.URL, "local", false)
+	gwURL, _ := url.Parse(gwSrv.URL)
+	gwCfg := config.SearchGatewayUpstreamConfig{
+		BaseURL:            gwSrv.URL,
+		AllowedHosts:       []string{gwURL.Hostname()},
+		SearchAPIKey:       "search-key",
+		AuditAPIKey:        "audit-key",
+		ControlPlaneAPIKey: "cp-secret-key",
+		Timeout:            5 * time.Second,
+		MaxKBBodyBytes:     1024 * 1024,
+	}
+	cfg.Upstream.SearchGateway = &gwCfg
+	aginixClient, err := proxy.NewHTTPClient(cfg.Upstream.Aginix)
+	if err != nil {
+		t.Fatalf("aginix client: %v", err)
+	}
+	gwClient := proxy.NewHTTPGatewayClientWithTransport(gwCfg, gwSrv.Client().Transport)
+	ctrl, err := server.NewRouterControllerWithGateway(cfg, aginixClient, gwClient, nil, nil)
+	if err != nil {
+		t.Fatalf("new router: %v", err)
+	}
+	protector, err := auth.NewSessionCookieProtector(cfg.Auth.CookieName, cfg.Auth.CookieAESKey)
+	if err != nil {
+		t.Fatalf("protector: %v", err)
+	}
+	sealCookie := func(tok string) *http.Cookie {
+		val, err := protector.Seal(tok, time.Now().Add(time.Hour))
+		if err != nil {
+			t.Fatalf("seal %s: %v", tok, err)
+		}
+		return &http.Cookie{Name: cfg.Auth.CookieName, Value: val}
+	}
+	adminCk := sealCookie("tok-admin")
+	apiKeyCk := sealCookie("tok-apikey")
+	roCk := sealCookie("tok-ro")
+	csrfToken := "csrf-b2-token-456"
+
+	doReq := func(ck *http.Cookie, method, path, body string, withCSRF bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.AddCookie(ck)
+		if withCSRF {
+			req.Header.Set("Origin", cfg.Auth.AllowedOrigins[0])
+			req.Header.Set("X-CSRF-Token", csrfToken)
+			req.AddCookie(&http.Cookie{Name: cfg.Auth.CSRFCookieName, Value: csrfToken})
+		}
+		w := httptest.NewRecorder()
+		ctrl.Engine.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. CSRF missing on writes -> 403.
+	if w := doReq(adminCk, http.MethodPut, "/api/admin/model-providers/deepseek-dyn", `{}`, false); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF on PUT model-provider, got %d", w.Code)
+	}
+	if w := doReq(adminCk, http.MethodDelete, "/api/admin/oidc-providers/keycloak-dyn", "", false); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF on DELETE oidc-provider, got %d", w.Code)
+	}
+
+	// 2. api_key authentication must be rejected on all dynamic provider writes -> 403.
+	if w := doReq(apiKeyCk, http.MethodPut, "/api/admin/model-providers/deepseek-dyn", `{}`, true); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for api_key PUT model-provider, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(apiKeyCk, http.MethodPut, "/api/admin/oidc-providers/keycloak-dyn", `{}`, true); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for api_key PUT oidc-provider, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 3. Read-only user can GET but cannot PUT/DELETE -> 403.
+	if w := doReq(roCk, http.MethodGet, "/api/admin/model-providers", "", false); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "ciphertext") {
+		t.Fatalf("expected 200 without ciphertext on GET model-providers, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(roCk, http.MethodGet, "/api/admin/oidc-providers", "", false); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "ciphertext") {
+		t.Fatalf("expected 200 without ciphertext on GET oidc-providers, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(roCk, http.MethodPut, "/api/admin/model-providers/deepseek-dyn", `{}`, true); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for ro PUT model-provider, got %d", w.Code)
+	}
+	if w := doReq(roCk, http.MethodPut, "/api/admin/oidc-providers/keycloak-dyn", `{}`, true); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for ro PUT oidc-provider, got %d", w.Code)
+	}
+
+	// 4. Reserved "github" OIDC provider_id rejected with 400.
+	if w := doReq(adminCk, http.MethodPut, "/api/admin/oidc-providers/github", `{}`, true); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for github oidc provider_id, got %d", w.Code)
+	}
+
+	// 5. Full CRUD for admin session triggers control-plane sync on all 4 writes.
+	if w := doReq(adminCk, http.MethodPut, "/api/admin/model-providers/deepseek-dyn", `{"display_name":"DeepSeek Dyn"}`, true); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PUT model-provider, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(adminCk, http.MethodDelete, "/api/admin/model-providers/deepseek-dyn", "", true); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE model-provider, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(adminCk, http.MethodPut, "/api/admin/oidc-providers/keycloak-dyn", `{"display_name":"Keycloak Dyn"}`, true); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PUT oidc-provider, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(adminCk, http.MethodDelete, "/api/admin/oidc-providers/keycloak-dyn", "", true); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE oidc-provider, got %d %s", w.Code, w.Body.String())
+	}
+
+	mu.Lock()
+	gotModelPut, gotModelDel, gotOidcPut, gotOidcDel, gotSync := modelPutCalls, modelDelCalls, oidcPutCalls, oidcDelCalls, syncCalls
+	mu.Unlock()
+	if gotModelPut != 1 || gotModelDel != 1 || gotOidcPut != 1 || gotOidcDel != 1 || gotSync != 4 {
+		t.Fatalf("expected modelPut=1 modelDel=1 oidcPut=1 oidcDel=1 sync=4, got %d/%d/%d/%d/%d", gotModelPut, gotModelDel, gotOidcPut, gotOidcDel, gotSync)
+	}
+}

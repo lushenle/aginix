@@ -274,8 +274,108 @@ CREATE INDEX IF NOT EXISTS idx_token_usage_ledger_tenant_date
     ON token_usage_ledger (tenant_id, usage_date DESC);
 
 INSERT INTO schema_migrations (version, dirty)
-VALUES (1, FALSE), (2, FALSE), (3, FALSE), (4, FALSE)
+VALUES (1, FALSE), (2, FALSE), (3, FALSE), (4, FALSE), (5, FALSE), (6, FALSE), (7, FALSE)
 ON CONFLICT (version) DO NOTHING;
+
+-- Migration 0005: tenant reranker/chunking governance & runtime observability settings
+ALTER TABLE tenant_policies
+    ADD COLUMN IF NOT EXISTS reranker_enabled BOOLEAN,
+    ADD COLUMN IF NOT EXISTS reranker_top_n INT CHECK (reranker_top_n IS NULL OR reranker_top_n BETWEEN 1 AND 100),
+    ADD COLUMN IF NOT EXISTS chunk_max_chars INT CHECK (chunk_max_chars IS NULL OR chunk_max_chars BETWEEN 100 AND 4000),
+    ADD COLUMN IF NOT EXISTS chunk_overlap_chars INT CHECK (chunk_overlap_chars IS NULL OR chunk_overlap_chars BETWEEN 0 AND 1000);
+
+CREATE TABLE IF NOT EXISTS runtime_observability_settings (
+    id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    trace_sample_ratio DOUBLE PRECISION NOT NULL DEFAULT 1.0 CHECK (trace_sample_ratio >= 0.0 AND trace_sample_ratio <= 1.0),
+    slow_query_threshold_ms INT NOT NULL DEFAULT 1000 CHECK (slow_query_threshold_ms BETWEEN 50 AND 60000),
+    revision BIGINT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO runtime_observability_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+-- Migration 0006: encrypted dynamic model & OIDC providers
+CREATE TABLE IF NOT EXISTS dynamic_model_providers (
+    provider_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    allowed_hosts TEXT[] NOT NULL,
+    default_model TEXT NOT NULL,
+    allowed_models TEXT[] NOT NULL,
+    timeout_secs INT NOT NULL DEFAULT 30 CHECK (timeout_secs BETWEEN 1 AND 120),
+    api_key_ciphertext TEXT NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    revision BIGINT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS dynamic_oidc_providers (
+    provider_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    issuer TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    client_secret_ciphertext TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    allowed_hosts TEXT[] NOT NULL,
+    scopes TEXT[] NOT NULL DEFAULT ARRAY['openid', 'profile', 'email'],
+    groups_claim TEXT NOT NULL DEFAULT 'groups',
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    revision BIGINT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE control_plane_revisions
+    DROP CONSTRAINT IF EXISTS control_plane_revisions_kind_check;
+
+ALTER TABLE control_plane_revisions
+    ADD CONSTRAINT control_plane_revisions_kind_check
+    CHECK (kind IN (
+        'tenant',
+        'org_mapping',
+        'tenant_policy',
+        'prompt_profile',
+        'api_key',
+        'model_pricing',
+        'observability_settings',
+        'model_provider',
+        'oidc_provider'
+    ));
+
+-- Migration 0007: tenant-isolated evaluation datasets & historical runs
+CREATE TABLE IF NOT EXISTS eval_datasets (
+    dataset_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    cases_json JSONB NOT NULL,
+    case_count INT NOT NULL CHECK (case_count BETWEEN 1 AND 100),
+    revision BIGINT NOT NULL DEFAULT 1,
+    created_by_fp TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_datasets_tenant_updated
+    ON eval_datasets (tenant_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    run_id TEXT PRIMARY KEY,
+    dataset_id TEXT NULL,
+    tenant_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    experiment_config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    summary_json JSONB NOT NULL,
+    case_outcomes_json JSONB NOT NULL,
+    status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('completed', 'partial', 'failed')),
+    created_by_fp TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_runs_tenant_created
+    ON eval_runs (tenant_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_eval_runs_tenant_dataset_created
+    ON eval_runs (tenant_id, dataset_id, created_at DESC);
 
 INSERT INTO tenants (tenant_id, display_name, status, revision)
 VALUES ('tenant-local', 'Local Default Tenant', 'active', 1)

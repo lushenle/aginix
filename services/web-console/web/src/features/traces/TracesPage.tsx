@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Clock,
+  ExternalLink,
   GitBranch,
   RotateCcw,
   Search,
@@ -116,6 +117,8 @@ function buildSpanTree(spans: TraceSpanRecord[]): TreeSpanNode[] {
 
 function TraceDetailView({ traceId }: { traceId: string }) {
   const { t, locale } = useI18n();
+  const { authConfig } = useAuth();
+  const grafanaUrl = (authConfig.grafana_url || "").trim().replace(/\/+$/, "");
   const [detail, setDetail] = useState<TraceDetailResponse | null>(null);
   const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -176,7 +179,20 @@ function TraceDetailView({ traceId }: { traceId: string }) {
           <ArrowLeft className="h-3.5 w-3.5" />
           <span>{t("traces.backToList")}</span>
         </Link>
-        <div className="font-mono text-xs text-slate-500">trace_id={traceId}</div>
+        <div className="flex flex-wrap items-center gap-2">
+          {grafanaUrl && (
+            <a
+              href={`${grafanaUrl}/explore`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>{t("traces.openInGrafana")}</span>
+            </a>
+          )}
+          <div className="font-mono text-xs text-slate-500">trace_id={traceId}</div>
+        </div>
       </div>
 
       {loading ? (
@@ -391,7 +407,8 @@ export function TracesPage() {
 
 function TraceListView() {
   const { t, locale } = useI18n();
-  const { hasPermission } = useAuth();
+  const { authConfig, hasPermission } = useAuth();
+  const grafanaUrl = (authConfig.grafana_url || "").trim().replace(/\/+$/, "");
   const [searchParams, setSearchParams] = useSearchParams();
   const isOps = hasPermission("ops:read");
 
@@ -495,9 +512,22 @@ function TraceListView() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-slate-900">{t("traces.title")}</h1>
-        <p className="mt-1 text-sm text-slate-600">{t("traces.subtitle")}</p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-900">{t("traces.title")}</h1>
+          <p className="mt-1 text-sm text-slate-600">{t("traces.subtitle")}</p>
+        </div>
+        {grafanaUrl && (
+          <a
+            href={`${grafanaUrl}/explore`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            <span>{t("traces.openInGrafana")}</span>
+          </a>
+        )}
       </div>
 
       <form
