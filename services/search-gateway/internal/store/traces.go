@@ -8,7 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"aginix/search-gateway/internal/store/db"
 )
 
 const (
@@ -219,8 +221,7 @@ func (s *PostgresStore) InsertTraceSpans(ctx context.Context, spans []TraceSpanR
 		return 0, fmt.Errorf("%w: trace span batch exceeds %d", ErrInvalidControlPlaneInput, maxTraceBatchSpans)
 	}
 
-	batch := &pgx.Batch{}
-	validCount := 0
+	params := make([]db.InsertTraceSpansBatchParams, 0, len(spans))
 	for _, raw := range spans {
 		sp, err := ValidateTraceSpan(raw)
 		if err != nil {
@@ -230,94 +231,40 @@ func (s *PostgresStore) InsertTraceSpans(ctx context.Context, spans []TraceSpanR
 		if err != nil || len(attrBytes) > maxAttrJSONBytes {
 			attrBytes = []byte("{}")
 		}
-		batch.Queue(`
-			INSERT INTO trace_spans (
-				trace_id, span_id, parent_span_id, request_id,
-				service_name, operation_name, span_kind, tenant_fp,
-				status_code, http_status, start_time_us, duration_us,
-				attributes_json
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-			ON CONFLICT (trace_id, span_id) DO NOTHING
-		`,
-			sp.TraceID, sp.SpanID, sp.ParentSpanID, sp.RequestID,
-			sp.ServiceName, sp.OperationName, sp.SpanKind, sp.TenantFP,
-			sp.StatusCode, sp.HTTPStatus, sp.StartTimeUs, sp.DurationUs,
-			attrBytes,
-		)
-		validCount++
+		params = append(params, db.InsertTraceSpansBatchParams{
+			TraceID:        sp.TraceID,
+			SpanID:         sp.SpanID,
+			ParentSpanID:   sp.ParentSpanID,
+			RequestID:      sp.RequestID,
+			ServiceName:    sp.ServiceName,
+			OperationName:  sp.OperationName,
+			SpanKind:       sp.SpanKind,
+			TenantFp:       sp.TenantFP,
+			StatusCode:     sp.StatusCode,
+			HttpStatus:     pgInt4FromPtr(sp.HTTPStatus),
+			StartTimeUs:    sp.StartTimeUs,
+			DurationUs:     sp.DurationUs,
+			AttributesJson: attrBytes,
+		})
 	}
 
-	br := s.pool.SendBatch(ctx, batch)
-	defer br.Close()
-	for i := 0; i < validCount; i++ {
-		if _, err := br.Exec(); err != nil {
-			return 0, err
+	var batchErr error
+	results := s.queries.InsertTraceSpansBatch(ctx, params)
+	results.Exec(func(_ int, err error) {
+		if err != nil && batchErr == nil {
+			batchErr = err
 		}
+	})
+	if err := results.Close(); err != nil && batchErr == nil {
+		batchErr = err
 	}
-	return validCount, nil
+	if batchErr != nil {
+		return 0, batchErr
+	}
+	return len(params), nil
 }
 
-// ListTraces returns paginated trace summaries matching the provided filters.
-func (s *PostgresStore) ListTraces(ctx context.Context, filter TraceListFilter) (TraceListPage, error) {
-	sqlQuery, args, limit, offset := buildListTracesQuery(filter)
-
-	rows, err := s.pool.Query(ctx, sqlQuery, args...)
-	if err != nil {
-		return TraceListPage{}, err
-	}
-	defer rows.Close()
-
-	var total int64
-	items := make([]TraceSummary, 0, limit)
-	for rows.Next() {
-		var (
-			rowTotal int64
-			traceID  *string
-			item     TraceSummary
-		)
-		if err := rows.Scan(
-			&rowTotal,
-			&traceID,
-			&item.RequestID,
-			&item.RootService,
-			&item.RootOperation,
-			&item.TenantFP,
-			&item.StatusCode,
-			&item.HTTPStatus,
-			&item.StartTimeUs,
-			&item.DurationUs,
-			&item.SpanCount,
-			&item.ErrorCount,
-			&item.Services,
-		); err != nil {
-			return TraceListPage{}, err
-		}
-		total = rowTotal
-		if traceID == nil {
-			continue
-		}
-		item.TraceID = *traceID
-		if item.Services == nil {
-			item.Services = []string{}
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return TraceListPage{}, err
-	}
-
-	var nextOffset *int
-	if len(items) > limit {
-		items = items[:limit]
-		next := offset + limit
-		nextOffset = &next
-	}
-	return TraceListPage{Items: items, Total: total, NextOffset: nextOffset}, nil
-}
-
-// buildListTracesQuery constructs a single-snapshot materialized CTE query that computes both
-// the filtered trace total and the requested page without scanning or aggregating trace_spans twice.
-func buildListTracesQuery(filter TraceListFilter) (string, []any, int, int) {
+func buildListTracesParams(filter TraceListFilter) (db.ListTracesParams, int, int) {
 	limit := filter.Limit
 	if limit <= 0 {
 		limit = 30
@@ -329,121 +276,83 @@ func buildListTracesQuery(filter TraceListFilter) (string, []any, int, int) {
 	if offset < 0 {
 		offset = 0
 	}
-
-	var args []any
-	var where []string
-	var fromArg, toArg string
-	addArg := func(v any) string {
-		args = append(args, v)
-		return fmt.Sprintf("$%d", len(args))
+	p := db.ListTracesParams{
+		PageLimit:  int32(limit + 1),
+		PageOffset: int32(offset),
 	}
-
 	if !filter.From.IsZero() {
-		fromArg = addArg(filter.From.UTC())
-		where = append(where, "created_at >= "+fromArg)
+		t := filter.From.UTC()
+		p.FromTs = &t
 	}
 	if !filter.To.IsZero() {
-		toArg = addArg(filter.To.UTC())
-		where = append(where, "created_at <= "+toArg)
+		t := filter.To.UTC()
+		p.ToTs = &t
 	}
 	if tid := strings.ToLower(strings.TrimSpace(filter.TraceID)); tid != "" {
-		where = append(where, "trace_id = "+addArg(tid))
+		p.TraceID = pgtype.Text{String: tid, Valid: true}
 	}
 	if rid := strings.TrimSpace(filter.RequestID); rid != "" {
-		where = append(where, "request_id = "+addArg(rid))
+		p.RequestID = pgtype.Text{String: rid, Valid: true}
 	}
 	if tfp := strings.TrimSpace(filter.TenantFP); tfp != "" {
-		// Authorize full trace_ids belonging to this tenant within the requested time window
-		// so idx_trace_spans_tenant_created (tenant_fp, created_at DESC) bounds the scan.
-		subWhere := []string{"tenant_fp = " + addArg(tfp)}
-		if fromArg != "" {
-			subWhere = append(subWhere, "created_at >= "+fromArg)
-		}
-		if toArg != "" {
-			subWhere = append(subWhere, "created_at <= "+toArg)
-		}
-		where = append(where, "trace_id IN (SELECT DISTINCT trace_id FROM trace_spans WHERE "+strings.Join(subWhere, " AND ")+")")
+		p.TenantFp = pgtype.Text{String: tfp, Valid: true}
 	}
-
-	whereClause := ""
-	if len(where) > 0 {
-		whereClause = "WHERE " + strings.Join(where, " AND ")
-	}
-
-	var having []string
 	if svc := strings.TrimSpace(filter.ServiceName); svc != "" {
-		having = append(having, addArg(svc)+" = ANY(ARRAY_AGG(DISTINCT service_name))")
+		p.ServiceName = pgtype.Text{String: svc, Valid: true}
 	}
 	if st := strings.ToLower(strings.TrimSpace(filter.StatusCode)); st != "" {
-		if st == "error" {
-			having = append(having, "COUNT(*) FILTER (WHERE status_code <> 'ok') > 0")
-		} else if st == "ok" {
-			having = append(having, "COUNT(*) FILTER (WHERE status_code <> 'ok') = 0")
+		if st == "error" || st == "ok" {
+			p.StatusCode = pgtype.Text{String: st, Valid: true}
 		}
 	}
 	if filter.MinDurationMs > 0 {
-		having = append(having, "(MAX(start_time_us + duration_us) - MIN(start_time_us)) >= "+addArg(filter.MinDurationMs*1000))
+		p.MinDurationUs = pgtype.Int8{Int64: filter.MinDurationMs * 1000, Valid: true}
 	}
-	havingClause := ""
-	if len(having) > 0 {
-		havingClause = "HAVING " + strings.Join(having, " AND ")
+	return p, limit, offset
+}
+
+// ListTraces returns paginated trace summaries matching the provided filters.
+func (s *PostgresStore) ListTraces(ctx context.Context, filter TraceListFilter) (TraceListPage, error) {
+	params, limit, offset := buildListTracesParams(filter)
+	rows, err := s.queries.ListTraces(ctx, params)
+	if err != nil {
+		return TraceListPage{}, err
 	}
 
-	limitArg := addArg(limit + 1)
-	offsetArg := addArg(offset)
+	var total int64
+	items := make([]TraceSummary, 0, limit)
+	for _, row := range rows {
+		total = row.TotalCount
+		if !row.TraceID.Valid {
+			continue
+		}
+		services := row.Services
+		if services == nil {
+			services = []string{}
+		}
+		items = append(items, TraceSummary{
+			TraceID:       row.TraceID.String,
+			RequestID:     row.RequestID,
+			RootService:   row.RootService,
+			RootOperation: row.RootOperation,
+			TenantFP:      row.TenantFp,
+			StatusCode:    row.StatusCode,
+			HTTPStatus:    intPtrFromPgInt4(row.HttpStatus),
+			StartTimeUs:   row.StartTimeUs,
+			DurationUs:    row.DurationUs,
+			SpanCount:     int(row.SpanCount),
+			ErrorCount:    int(row.ErrorCount),
+			Services:      services,
+		})
+	}
 
-	sqlQuery := fmt.Sprintf(`
-		WITH all_grouped AS MATERIALIZED (
-			SELECT
-				trace_id,
-				COALESCE(MAX(NULLIF(request_id, '')), '') AS request_id,
-				COALESCE(MAX(NULLIF(tenant_fp, '')), '') AS tenant_fp,
-				MIN(start_time_us) AS start_time_us,
-				GREATEST(0, MAX(start_time_us + duration_us) - MIN(start_time_us)) AS duration_us,
-				COUNT(*)::int AS span_count,
-				(COUNT(*) FILTER (WHERE status_code <> 'ok'))::int AS error_count,
-				ARRAY_AGG(DISTINCT service_name ORDER BY service_name) AS services
-			FROM trace_spans
-			%s
-			GROUP BY trace_id
-			%s
-		),
-		total_cnt AS (
-			SELECT COUNT(*)::bigint AS total_count FROM all_grouped
-		),
-		paged AS (
-			SELECT *
-			FROM all_grouped
-			ORDER BY start_time_us DESC
-			LIMIT %s OFFSET %s
-		)
-		SELECT
-			tc.total_count,
-			p.trace_id,
-			COALESCE(p.request_id, '') AS request_id,
-			COALESCE(r.service_name, '') AS root_service,
-			COALESCE(r.operation_name, '') AS root_operation,
-			COALESCE(p.tenant_fp, '') AS tenant_fp,
-			CASE WHEN COALESCE(p.error_count, 0) > 0 THEN 'error' ELSE 'ok' END AS status_code,
-			r.http_status,
-			COALESCE(p.start_time_us, 0) AS start_time_us,
-			COALESCE(p.duration_us, 0) AS duration_us,
-			COALESCE(p.span_count, 0) AS span_count,
-			COALESCE(p.error_count, 0) AS error_count,
-			COALESCE(p.services, ARRAY[]::text[]) AS services
-		FROM total_cnt tc
-		LEFT JOIN paged p ON TRUE
-		LEFT JOIN LATERAL (
-			SELECT service_name, operation_name, http_status
-			FROM trace_spans s
-			WHERE s.trace_id = p.trace_id
-			ORDER BY (s.parent_span_id = '') DESC, s.start_time_us ASC
-			LIMIT 1
-		) r ON p.trace_id IS NOT NULL
-		ORDER BY p.start_time_us DESC NULLS LAST
-	`, whereClause, havingClause, limitArg, offsetArg)
-
-	return sqlQuery, args, limit, offset
+	var nextOffset *int
+	if len(items) > limit {
+		items = items[:limit]
+		next := offset + limit
+		nextOffset = &next
+	}
+	return TraceListPage{Items: items, Total: total, NextOffset: nextOffset}, nil
 }
 
 // GetTrace loads all redacted spans for one trace_id, enforcing tenant isolation when lockedTenantFP is non-empty.
@@ -453,23 +362,15 @@ func (s *PostgresStore) GetTrace(ctx context.Context, traceID string, lockedTena
 		return TraceDetail{}, ErrTraceNotFound
 	}
 
-	rows, err := s.pool.Query(ctx, `
-		SELECT
-			trace_id, span_id, parent_span_id, request_id,
-			service_name, operation_name, span_kind, tenant_fp,
-			status_code, http_status, start_time_us, duration_us,
-			attributes_json
-		FROM trace_spans
-		WHERE trace_id = $1
-		ORDER BY start_time_us ASC, span_id ASC
-		LIMIT $2
-	`, tid, maxTraceDetailSpans)
+	dbRows, err := s.queries.ListTraceSpansByTraceID(ctx, db.ListTraceSpansByTraceIDParams{
+		TraceID:   tid,
+		PageLimit: int32(maxTraceDetailSpans),
+	})
 	if err != nil {
 		return TraceDetail{}, err
 	}
-	defer rows.Close()
 
-	spans := make([]TraceSpanRecord, 0, 16)
+	spans := make([]TraceSpanRecord, 0, len(dbRows))
 	serviceSet := map[string]struct{}{}
 	var (
 		minStart   int64
@@ -479,31 +380,29 @@ func (s *PostgresStore) GetTrace(ctx context.Context, traceID string, lockedTena
 		tenantFP   string
 		rootSpan   *TraceSpanRecord
 	)
-	for rows.Next() {
-		var (
-			sp        TraceSpanRecord
-			attrBytes []byte
-		)
-		if err := rows.Scan(
-			&sp.TraceID,
-			&sp.SpanID,
-			&sp.ParentSpanID,
-			&sp.RequestID,
-			&sp.ServiceName,
-			&sp.OperationName,
-			&sp.SpanKind,
-			&sp.TenantFP,
-			&sp.StatusCode,
-			&sp.HTTPStatus,
-			&sp.StartTimeUs,
-			&sp.DurationUs,
-			&attrBytes,
-		); err != nil {
-			return TraceDetail{}, err
+	for _, row := range dbRows {
+		var httpStatus *int
+		if row.HttpStatus.Valid {
+			v := int(row.HttpStatus.Int32)
+			httpStatus = &v
 		}
-		sp.Attributes = map[string]any{}
-		if len(attrBytes) > 0 {
-			_ = json.Unmarshal(attrBytes, &sp.Attributes)
+		sp := TraceSpanRecord{
+			TraceID:       row.TraceID,
+			SpanID:        row.SpanID,
+			ParentSpanID:  row.ParentSpanID,
+			RequestID:     row.RequestID,
+			ServiceName:   row.ServiceName,
+			OperationName: row.OperationName,
+			SpanKind:      row.SpanKind,
+			TenantFP:      row.TenantFp,
+			StatusCode:    row.StatusCode,
+			HTTPStatus:    httpStatus,
+			StartTimeUs:   row.StartTimeUs,
+			DurationUs:    row.DurationUs,
+			Attributes:    map[string]any{},
+		}
+		if len(row.AttributesJson) > 0 {
+			_ = json.Unmarshal(row.AttributesJson, &sp.Attributes)
 		}
 		if len(spans) == 0 || sp.StartTimeUs < minStart {
 			minStart = sp.StartTimeUs
@@ -526,9 +425,6 @@ func (s *PostgresStore) GetTrace(ctx context.Context, traceID string, lockedTena
 			cp := sp
 			rootSpan = &cp
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return TraceDetail{}, err
 	}
 	if len(spans) == 0 {
 		return TraceDetail{}, ErrTraceNotFound
@@ -590,9 +486,9 @@ func (s *PostgresStore) PruneOldTraceSpans(ctx context.Context, retention time.D
 		retention = 7 * 24 * time.Hour
 	}
 	cutoff := time.Now().UTC().Add(-retention)
-	tag, err := s.pool.Exec(ctx, `DELETE FROM trace_spans WHERE created_at < $1`, cutoff)
+	affected, err := s.queries.DeleteExpiredTraceSpans(ctx, cutoff)
 	if err != nil {
 		return 0, err
 	}
-	return tag.RowsAffected(), nil
+	return affected, nil
 }

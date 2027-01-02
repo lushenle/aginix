@@ -63,7 +63,14 @@ func main() {
 		promClient = pr
 	}
 
-	ctrl, err := server.NewRouterControllerWithUpstreams(cfg, aginixClient, gatewayClient, promClient, logger, nil)
+	ctrl, err := server.NewRouterController(
+		cfg,
+		aginixClient,
+		logger,
+		nil,
+		server.WithGateway(gatewayClient),
+		server.WithPrometheus(promClient),
+	)
 	if err != nil {
 		logger.Error("router_init_failed", "error", err.Error())
 		os.Exit(1)

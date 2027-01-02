@@ -5,273 +5,275 @@
 package db
 
 import (
+	"time"
+
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type AuditEvent struct {
-	EventID            string
-	Kind               string
-	Outcome            string
-	RequestID          string
-	TraceID            string
-	TenantFingerprint  pgtype.Text
-	SubjectFingerprint pgtype.Text
-	PolicyVersion      pgtype.Text
-	Operation          string
-	Reason             string
-	RelatedEventID     pgtype.Text
-	CreatedAt          pgtype.Timestamptz
+	EventID            string      `json:"event_id"`
+	Kind               string      `json:"kind"`
+	Outcome            string      `json:"outcome"`
+	RequestID          string      `json:"request_id"`
+	TraceID            string      `json:"trace_id"`
+	TenantFingerprint  pgtype.Text `json:"tenant_fingerprint"`
+	SubjectFingerprint pgtype.Text `json:"subject_fingerprint"`
+	PolicyVersion      pgtype.Text `json:"policy_version"`
+	Operation          string      `json:"operation"`
+	Reason             string      `json:"reason"`
+	RelatedEventID     pgtype.Text `json:"related_event_id"`
+	CreatedAt          time.Time   `json:"created_at"`
 }
 
 type ControlPlaneRevision struct {
-	Revision       int64
-	Kind           string
-	TargetID       string
-	PayloadJson    []byte
-	ChangeSummary  string
-	ActorSubjectFp string
-	AuditEventID   string
-	CreatedAt      pgtype.Timestamptz
+	Revision       int64     `json:"revision"`
+	Kind           string    `json:"kind"`
+	TargetID       string    `json:"target_id"`
+	PayloadJson    []byte    `json:"payload_json"`
+	ChangeSummary  string    `json:"change_summary"`
+	ActorSubjectFp string    `json:"actor_subject_fp"`
+	AuditEventID   string    `json:"audit_event_id"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type Document struct {
-	ID           string
-	TenantID     string
-	DataScope    string
-	Title        string
-	Content      string
-	Sensitivity  string
-	Metadata     []byte
-	IndexVersion string
-	ContentHash  string
-	SourceFormat string
-	ChunkCount   int32
-	IngestStatus string
-	ContentTsv   any
-	Embedding    *string
-	CreatedAt    pgtype.Timestamptz
-	UpdatedAt    pgtype.Timestamptz
+	ID           string    `json:"id"`
+	TenantID     string    `json:"tenant_id"`
+	DataScope    string    `json:"data_scope"`
+	Title        string    `json:"title"`
+	Content      string    `json:"content"`
+	Sensitivity  string    `json:"sensitivity"`
+	Metadata     []byte    `json:"metadata"`
+	IndexVersion string    `json:"index_version"`
+	ContentHash  string    `json:"content_hash"`
+	SourceFormat string    `json:"source_format"`
+	ChunkCount   int32     `json:"chunk_count"`
+	IngestStatus string    `json:"ingest_status"`
+	ContentTsv   any       `json:"content_tsv"`
+	Embedding    *string   `json:"embedding"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 type DocumentChunk struct {
-	ID          string
-	DocumentID  string
-	TenantID    string
-	DataScope   string
-	ChunkIndex  int32
-	HeadingPath string
-	Content     string
-	ContentTsv  any
-	Embedding   *string
-	CreatedAt   pgtype.Timestamptz
-	UpdatedAt   pgtype.Timestamptz
+	ID          string    `json:"id"`
+	DocumentID  string    `json:"document_id"`
+	TenantID    string    `json:"tenant_id"`
+	DataScope   string    `json:"data_scope"`
+	ChunkIndex  int32     `json:"chunk_index"`
+	HeadingPath string    `json:"heading_path"`
+	Content     string    `json:"content"`
+	ContentTsv  any       `json:"content_tsv"`
+	Embedding   *string   `json:"embedding"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 type DynamicModelProvider struct {
-	ProviderID       string
-	DisplayName      string
-	Endpoint         string
-	AllowedHosts     []string
-	DefaultModel     string
-	AllowedModels    []string
-	TimeoutSecs      int32
-	ApiKeyCiphertext string
-	Enabled          bool
-	Revision         int64
-	UpdatedAt        pgtype.Timestamptz
+	ProviderID       string    `json:"provider_id"`
+	DisplayName      string    `json:"display_name"`
+	Endpoint         string    `json:"endpoint"`
+	AllowedHosts     []string  `json:"allowed_hosts"`
+	DefaultModel     string    `json:"default_model"`
+	AllowedModels    []string  `json:"allowed_models"`
+	TimeoutSecs      int32     `json:"timeout_secs"`
+	ApiKeyCiphertext string    `json:"api_key_ciphertext"`
+	Enabled          bool      `json:"enabled"`
+	Revision         int64     `json:"revision"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 type DynamicOidcProvider struct {
-	ProviderID             string
-	DisplayName            string
-	Issuer                 string
-	ClientID               string
-	ClientSecretCiphertext string
-	RedirectUri            string
-	AllowedHosts           []string
-	Scopes                 []string
-	GroupsClaim            string
-	Enabled                bool
-	Revision               int64
-	UpdatedAt              pgtype.Timestamptz
+	ProviderID             string    `json:"provider_id"`
+	DisplayName            string    `json:"display_name"`
+	Issuer                 string    `json:"issuer"`
+	ClientID               string    `json:"client_id"`
+	ClientSecretCiphertext string    `json:"client_secret_ciphertext"`
+	RedirectUri            string    `json:"redirect_uri"`
+	AllowedHosts           []string  `json:"allowed_hosts"`
+	Scopes                 []string  `json:"scopes"`
+	GroupsClaim            string    `json:"groups_claim"`
+	Enabled                bool      `json:"enabled"`
+	Revision               int64     `json:"revision"`
+	UpdatedAt              time.Time `json:"updated_at"`
 }
 
 type EmbeddingJob struct {
-	JobID          string
-	TenantID       string
-	DataScope      pgtype.Text
-	Mode           string
-	TargetModel    string
-	Status         string
-	TotalDocs      int32
-	ProcessedDocs  int32
-	FailedDocs     int32
-	LastErrorCode  pgtype.Text
-	LeaseOwner     pgtype.Text
-	LeaseExpiresAt pgtype.Timestamptz
-	Attempt        int32
-	MaxAttempts    int32
-	NextRunAt      pgtype.Timestamptz
-	CursorChunkID  string
-	CreatedByFp    string
-	CreatedAt      pgtype.Timestamptz
-	UpdatedAt      pgtype.Timestamptz
-	FinishedAt     pgtype.Timestamptz
+	JobID          string      `json:"job_id"`
+	TenantID       string      `json:"tenant_id"`
+	DataScope      pgtype.Text `json:"data_scope"`
+	Mode           string      `json:"mode"`
+	TargetModel    string      `json:"target_model"`
+	Status         string      `json:"status"`
+	TotalDocs      int32       `json:"total_docs"`
+	ProcessedDocs  int32       `json:"processed_docs"`
+	FailedDocs     int32       `json:"failed_docs"`
+	LastErrorCode  pgtype.Text `json:"last_error_code"`
+	LeaseOwner     pgtype.Text `json:"lease_owner"`
+	LeaseExpiresAt *time.Time  `json:"lease_expires_at"`
+	Attempt        int32       `json:"attempt"`
+	MaxAttempts    int32       `json:"max_attempts"`
+	NextRunAt      time.Time   `json:"next_run_at"`
+	CursorChunkID  string      `json:"cursor_chunk_id"`
+	CreatedByFp    string      `json:"created_by_fp"`
+	CreatedAt      time.Time   `json:"created_at"`
+	UpdatedAt      time.Time   `json:"updated_at"`
+	FinishedAt     *time.Time  `json:"finished_at"`
 }
 
 type EvalDataset struct {
-	DatasetID   string
-	TenantID    string
-	Name        string
-	Description string
-	CasesJson   []byte
-	CaseCount   int32
-	Revision    int64
-	CreatedByFp string
-	CreatedAt   pgtype.Timestamptz
-	UpdatedAt   pgtype.Timestamptz
+	DatasetID   string    `json:"dataset_id"`
+	TenantID    string    `json:"tenant_id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	CasesJson   []byte    `json:"cases_json"`
+	CaseCount   int32     `json:"case_count"`
+	Revision    int64     `json:"revision"`
+	CreatedByFp string    `json:"created_by_fp"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 type EvalRun struct {
-	RunID                string
-	DatasetID            pgtype.Text
-	TenantID             string
-	Label                string
-	ExperimentConfigJson []byte
-	SummaryJson          []byte
-	CaseOutcomesJson     []byte
-	Status               string
-	CreatedByFp          string
-	CreatedAt            pgtype.Timestamptz
+	RunID                string      `json:"run_id"`
+	DatasetID            pgtype.Text `json:"dataset_id"`
+	TenantID             string      `json:"tenant_id"`
+	Label                string      `json:"label"`
+	ExperimentConfigJson []byte      `json:"experiment_config_json"`
+	SummaryJson          []byte      `json:"summary_json"`
+	CaseOutcomesJson     []byte      `json:"case_outcomes_json"`
+	Status               string      `json:"status"`
+	CreatedByFp          string      `json:"created_by_fp"`
+	CreatedAt            time.Time   `json:"created_at"`
 }
 
 type ModelPricing struct {
-	ProviderID                 string
-	Model                      string
-	InputCostPerMillionMicros  int64
-	OutputCostPerMillionMicros int64
-	UpdatedAt                  pgtype.Timestamptz
+	ProviderID                 string    `json:"provider_id"`
+	Model                      string    `json:"model"`
+	InputCostPerMillionMicros  int64     `json:"input_cost_per_million_micros"`
+	OutputCostPerMillionMicros int64     `json:"output_cost_per_million_micros"`
+	UpdatedAt                  time.Time `json:"updated_at"`
 }
 
 type OrgTenantMapping struct {
-	Provider     string
-	Organization string
-	TenantID     string
-	Permissions  []string
-	DataScopes   []string
-	Enabled      bool
-	Revision     int64
-	UpdatedAt    pgtype.Timestamptz
+	Provider     string    `json:"provider"`
+	Organization string    `json:"organization"`
+	TenantID     string    `json:"tenant_id"`
+	Permissions  []string  `json:"permissions"`
+	DataScopes   []string  `json:"data_scopes"`
+	Enabled      bool      `json:"enabled"`
+	Revision     int64     `json:"revision"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 type PromptProfile struct {
-	ProfileID       string
-	Name            string
-	SystemPrompt    string
-	Temperature     float32
-	MaxContextChars int32
-	MinCitations    int32
-	Revision        int64
-	UpdatedAt       pgtype.Timestamptz
+	ProfileID       string    `json:"profile_id"`
+	Name            string    `json:"name"`
+	SystemPrompt    string    `json:"system_prompt"`
+	Temperature     float32   `json:"temperature"`
+	MaxContextChars int32     `json:"max_context_chars"`
+	MinCitations    int32     `json:"min_citations"`
+	Revision        int64     `json:"revision"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 type RuntimeObservabilitySetting struct {
-	ID                   int16
-	TraceSampleRatio     float64
-	SlowQueryThresholdMs int32
-	Revision             int64
-	UpdatedAt            pgtype.Timestamptz
+	ID                   int16     `json:"id"`
+	TraceSampleRatio     float64   `json:"trace_sample_ratio"`
+	SlowQueryThresholdMs int32     `json:"slow_query_threshold_ms"`
+	Revision             int64     `json:"revision"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 type SchemaMigration struct {
-	Version   int64
-	Dirty     bool
-	AppliedAt pgtype.Timestamptz
+	Version   int64     `json:"version"`
+	Dirty     bool      `json:"dirty"`
+	AppliedAt time.Time `json:"applied_at"`
 }
 
 type Tenant struct {
-	TenantID    string
-	DisplayName string
-	Status      string
-	Revision    int64
-	UpdatedAt   pgtype.Timestamptz
+	TenantID    string    `json:"tenant_id"`
+	DisplayName string    `json:"display_name"`
+	Status      string    `json:"status"`
+	Revision    int64     `json:"revision"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 type TenantApiKey struct {
-	KeyID       string
-	TenantID    string
-	Name        string
-	KeyPrefix   string
-	KeyHash     string
-	Permissions []string
-	DataScopes  []string
-	Status      string
-	ExpiresAt   pgtype.Timestamptz
-	LastUsedAt  pgtype.Timestamptz
-	CreatedByFp string
-	RevokedByFp pgtype.Text
-	RevokedAt   pgtype.Timestamptz
-	Revision    int64
-	CreatedAt   pgtype.Timestamptz
+	KeyID       string      `json:"key_id"`
+	TenantID    string      `json:"tenant_id"`
+	Name        string      `json:"name"`
+	KeyPrefix   string      `json:"key_prefix"`
+	KeyHash     string      `json:"key_hash"`
+	Permissions []string    `json:"permissions"`
+	DataScopes  []string    `json:"data_scopes"`
+	Status      string      `json:"status"`
+	ExpiresAt   *time.Time  `json:"expires_at"`
+	LastUsedAt  *time.Time  `json:"last_used_at"`
+	CreatedByFp string      `json:"created_by_fp"`
+	RevokedByFp pgtype.Text `json:"revoked_by_fp"`
+	RevokedAt   *time.Time  `json:"revoked_at"`
+	Revision    int64       `json:"revision"`
+	CreatedAt   time.Time   `json:"created_at"`
 }
 
 type TenantPolicy struct {
-	TenantID               string
-	QuotaWindowSecs        pgtype.Int4
-	QuotaMaxRequests       pgtype.Int4
-	QuotaMaxActive         pgtype.Int4
-	MaxIterations          pgtype.Int4
-	MaxTasks               pgtype.Int4
-	MaxCandidates          pgtype.Int4
-	MaxLimit               pgtype.Int4
-	DefaultAnswerMode      bool
-	RequireGrounding       bool
-	MaxSensitivity         string
-	AllowedMetadataFields  []string
-	ChatProviderID         pgtype.Text
-	ChatModel              pgtype.Text
-	ChatFallbackModels     []byte
-	PromptProfileID        pgtype.Text
-	DailyTokenLimit        pgtype.Int8
-	MonthlyTokenLimit      pgtype.Int8
-	DailyCostLimitMicros   pgtype.Int8
-	MonthlyCostLimitMicros pgtype.Int8
-	BudgetWarnPercent      int32
-	BudgetExceededAction   string
-	Revision               int64
-	UpdatedAt              pgtype.Timestamptz
-	RerankerEnabled        pgtype.Bool
-	RerankerTopN           pgtype.Int4
-	ChunkMaxChars          pgtype.Int4
-	ChunkOverlapChars      pgtype.Int4
+	TenantID               string      `json:"tenant_id"`
+	QuotaWindowSecs        pgtype.Int4 `json:"quota_window_secs"`
+	QuotaMaxRequests       pgtype.Int4 `json:"quota_max_requests"`
+	QuotaMaxActive         pgtype.Int4 `json:"quota_max_active"`
+	MaxIterations          pgtype.Int4 `json:"max_iterations"`
+	MaxTasks               pgtype.Int4 `json:"max_tasks"`
+	MaxCandidates          pgtype.Int4 `json:"max_candidates"`
+	MaxLimit               pgtype.Int4 `json:"max_limit"`
+	DefaultAnswerMode      bool        `json:"default_answer_mode"`
+	RequireGrounding       bool        `json:"require_grounding"`
+	MaxSensitivity         string      `json:"max_sensitivity"`
+	AllowedMetadataFields  []string    `json:"allowed_metadata_fields"`
+	ChatProviderID         pgtype.Text `json:"chat_provider_id"`
+	ChatModel              pgtype.Text `json:"chat_model"`
+	ChatFallbackModels     []byte      `json:"chat_fallback_models"`
+	PromptProfileID        pgtype.Text `json:"prompt_profile_id"`
+	DailyTokenLimit        pgtype.Int8 `json:"daily_token_limit"`
+	MonthlyTokenLimit      pgtype.Int8 `json:"monthly_token_limit"`
+	DailyCostLimitMicros   pgtype.Int8 `json:"daily_cost_limit_micros"`
+	MonthlyCostLimitMicros pgtype.Int8 `json:"monthly_cost_limit_micros"`
+	BudgetWarnPercent      int32       `json:"budget_warn_percent"`
+	BudgetExceededAction   string      `json:"budget_exceeded_action"`
+	Revision               int64       `json:"revision"`
+	UpdatedAt              time.Time   `json:"updated_at"`
+	RerankerEnabled        pgtype.Bool `json:"reranker_enabled"`
+	RerankerTopN           pgtype.Int4 `json:"reranker_top_n"`
+	ChunkMaxChars          pgtype.Int4 `json:"chunk_max_chars"`
+	ChunkOverlapChars      pgtype.Int4 `json:"chunk_overlap_chars"`
 }
 
 type TokenUsageLedger struct {
-	RequestID    string
-	TenantID     string
-	ProviderID   string
-	Model        string
-	InputTokens  int64
-	OutputTokens int64
-	CostMicros   int64
-	Estimated    bool
-	UsageDate    pgtype.Date
-	CreatedAt    pgtype.Timestamptz
+	RequestID    string      `json:"request_id"`
+	TenantID     string      `json:"tenant_id"`
+	ProviderID   string      `json:"provider_id"`
+	Model        string      `json:"model"`
+	InputTokens  int64       `json:"input_tokens"`
+	OutputTokens int64       `json:"output_tokens"`
+	CostMicros   int64       `json:"cost_micros"`
+	Estimated    bool        `json:"estimated"`
+	UsageDate    pgtype.Date `json:"usage_date"`
+	CreatedAt    time.Time   `json:"created_at"`
 }
 
 type TraceSpan struct {
-	TraceID        string
-	SpanID         string
-	ParentSpanID   string
-	RequestID      string
-	ServiceName    string
-	OperationName  string
-	SpanKind       string
-	TenantFp       string
-	StatusCode     string
-	HttpStatus     pgtype.Int4
-	StartTimeUs    int64
-	DurationUs     int64
-	AttributesJson []byte
-	CreatedAt      pgtype.Timestamptz
+	TraceID        string      `json:"trace_id"`
+	SpanID         string      `json:"span_id"`
+	ParentSpanID   string      `json:"parent_span_id"`
+	RequestID      string      `json:"request_id"`
+	ServiceName    string      `json:"service_name"`
+	OperationName  string      `json:"operation_name"`
+	SpanKind       string      `json:"span_kind"`
+	TenantFp       string      `json:"tenant_fp"`
+	StatusCode     string      `json:"status_code"`
+	HttpStatus     pgtype.Int4 `json:"http_status"`
+	StartTimeUs    int64       `json:"start_time_us"`
+	DurationUs     int64       `json:"duration_us"`
+	AttributesJson []byte      `json:"attributes_json"`
+	CreatedAt      time.Time   `json:"created_at"`
 }

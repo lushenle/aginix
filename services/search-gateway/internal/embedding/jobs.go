@@ -163,8 +163,7 @@ func NewJobManagerWithOptions(
 		jobCancels:     make(map[string]context.CancelFunc),
 	}
 	if st != nil {
-		m.wg.Add(1)
-		go m.runWorker()
+		m.wg.Go(m.runWorker)
 	}
 	return m
 }
@@ -355,7 +354,6 @@ func (m *JobManager) CancelJob(ctx context.Context, jobID, requiredTenantID stri
 }
 
 func (m *JobManager) runWorker() {
-	defer m.wg.Done()
 	ticker := time.NewTicker(m.pollInterval)
 	defer ticker.Stop()
 	for {
@@ -453,9 +451,7 @@ func (m *JobManager) executeClaimedJob(job *store.EmbeddingJobRecord) {
 	var leaseLost atomic.Bool
 	var renewWg sync.WaitGroup
 	renewCtx, stopRenew := context.WithCancel(jobCtx)
-	renewWg.Add(1)
-	go func() {
-		defer renewWg.Done()
+	renewWg.Go(func() {
 		t := time.NewTicker(m.renewInterval)
 		defer t.Stop()
 		lastRenewedAt := time.Now()
@@ -493,7 +489,7 @@ func (m *JobManager) executeClaimedJob(job *store.EmbeddingJobRecord) {
 				lastRenewedAt = renewStart
 			}
 		}
-	}()
+	})
 	defer func() {
 		stopRenew()
 		renewWg.Wait()

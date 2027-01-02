@@ -7,9 +7,89 @@ package db
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const clearOrgMappings = `-- name: ClearOrgMappings :exec
+DELETE FROM org_tenant_mappings
+`
+
+func (q *Queries) ClearOrgMappings(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, clearOrgMappings)
+	return err
+}
+
+const deletePromptProfile = `-- name: DeletePromptProfile :execrows
+DELETE FROM prompt_profiles
+WHERE profile_id = $1::text
+`
+
+func (q *Queries) DeletePromptProfile(ctx context.Context, profileID string) (int64, error) {
+	result, err := q.db.Exec(ctx, deletePromptProfile, profileID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const ensureTenantExists = `-- name: EnsureTenantExists :exec
+INSERT INTO tenants (tenant_id, display_name, status, revision, updated_at)
+VALUES ($1::text, $1::text, 'active', 1, NOW())
+ON CONFLICT (tenant_id) DO NOTHING
+`
+
+func (q *Queries) EnsureTenantExists(ctx context.Context, tenantID string) error {
+	_, err := q.db.Exec(ctx, ensureTenantExists, tenantID)
+	return err
+}
+
+const getControlPlaneRevision = `-- name: GetControlPlaneRevision :one
+SELECT revision, kind, target_id, payload_json, change_summary, actor_subject_fp, audit_event_id, created_at
+FROM control_plane_revisions
+WHERE revision = $1::bigint
+`
+
+func (q *Queries) GetControlPlaneRevision(ctx context.Context, revision int64) (ControlPlaneRevision, error) {
+	row := q.db.QueryRow(ctx, getControlPlaneRevision, revision)
+	var i ControlPlaneRevision
+	err := row.Scan(
+		&i.Revision,
+		&i.Kind,
+		&i.TargetID,
+		&i.PayloadJson,
+		&i.ChangeSummary,
+		&i.ActorSubjectFp,
+		&i.AuditEventID,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getLatestControlPlaneRevision = `-- name: GetLatestControlPlaneRevision :one
+SELECT COALESCE(MAX(revision), 0)::bigint AS latest_revision
+FROM control_plane_revisions
+`
+
+func (q *Queries) GetLatestControlPlaneRevision(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, getLatestControlPlaneRevision)
+	var latest_revision int64
+	err := row.Scan(&latest_revision)
+	return latest_revision, err
+}
+
+const getMaxOrgMappingRevision = `-- name: GetMaxOrgMappingRevision :one
+SELECT COALESCE(MAX(revision), 0)::bigint AS max_revision
+FROM org_tenant_mappings
+`
+
+func (q *Queries) GetMaxOrgMappingRevision(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, getMaxOrgMappingRevision)
+	var max_revision int64
+	err := row.Scan(&max_revision)
+	return max_revision, err
+}
 
 const getObservabilitySettings = `-- name: GetObservabilitySettings :one
 SELECT trace_sample_ratio, slow_query_threshold_ms, revision, updated_at
@@ -18,10 +98,10 @@ WHERE id = 1
 `
 
 type GetObservabilitySettingsRow struct {
-	TraceSampleRatio     float64
-	SlowQueryThresholdMs int32
-	Revision             int64
-	UpdatedAt            pgtype.Timestamptz
+	TraceSampleRatio     float64   `json:"trace_sample_ratio"`
+	SlowQueryThresholdMs int32     `json:"slow_query_threshold_ms"`
+	Revision             int64     `json:"revision"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 func (q *Queries) GetObservabilitySettings(ctx context.Context) (GetObservabilitySettingsRow, error) {
@@ -34,6 +114,413 @@ func (q *Queries) GetObservabilitySettings(ctx context.Context) (GetObservabilit
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const getTenantPolicy = `-- name: GetTenantPolicy :one
+SELECT tenant_id, quota_window_secs, quota_max_requests, quota_max_active, max_iterations, max_tasks, max_candidates, max_limit, default_answer_mode, require_grounding, max_sensitivity, allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id, daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros, budget_warn_percent, budget_exceeded_action, revision, updated_at, reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars
+FROM tenant_policies
+WHERE tenant_id = $1::text
+`
+
+func (q *Queries) GetTenantPolicy(ctx context.Context, tenantID string) (TenantPolicy, error) {
+	row := q.db.QueryRow(ctx, getTenantPolicy, tenantID)
+	var i TenantPolicy
+	err := row.Scan(
+		&i.TenantID,
+		&i.QuotaWindowSecs,
+		&i.QuotaMaxRequests,
+		&i.QuotaMaxActive,
+		&i.MaxIterations,
+		&i.MaxTasks,
+		&i.MaxCandidates,
+		&i.MaxLimit,
+		&i.DefaultAnswerMode,
+		&i.RequireGrounding,
+		&i.MaxSensitivity,
+		&i.AllowedMetadataFields,
+		&i.ChatProviderID,
+		&i.ChatModel,
+		&i.ChatFallbackModels,
+		&i.PromptProfileID,
+		&i.DailyTokenLimit,
+		&i.MonthlyTokenLimit,
+		&i.DailyCostLimitMicros,
+		&i.MonthlyCostLimitMicros,
+		&i.BudgetWarnPercent,
+		&i.BudgetExceededAction,
+		&i.Revision,
+		&i.UpdatedAt,
+		&i.RerankerEnabled,
+		&i.RerankerTopN,
+		&i.ChunkMaxChars,
+		&i.ChunkOverlapChars,
+	)
+	return i, err
+}
+
+const insertControlPlaneAuditEvent = `-- name: InsertControlPlaneAuditEvent :exec
+INSERT INTO audit_events (
+    event_id, kind, outcome, request_id, trace_id,
+    tenant_fingerprint, subject_fingerprint, policy_version,
+    operation, reason
+)
+VALUES (
+    $1::text,
+    'mutation',
+    'succeeded',
+    $2::text,
+    $3::text,
+    $4::text,
+    $5::text,
+    $6::text,
+    $7::text,
+    $8::text
+)
+`
+
+type InsertControlPlaneAuditEventParams struct {
+	EventID            string      `json:"event_id"`
+	RequestID          string      `json:"request_id"`
+	TraceID            string      `json:"trace_id"`
+	TenantFingerprint  pgtype.Text `json:"tenant_fingerprint"`
+	SubjectFingerprint string      `json:"subject_fingerprint"`
+	PolicyVersion      pgtype.Text `json:"policy_version"`
+	Operation          string      `json:"operation"`
+	Reason             string      `json:"reason"`
+}
+
+func (q *Queries) InsertControlPlaneAuditEvent(ctx context.Context, arg InsertControlPlaneAuditEventParams) error {
+	_, err := q.db.Exec(ctx, insertControlPlaneAuditEvent,
+		arg.EventID,
+		arg.RequestID,
+		arg.TraceID,
+		arg.TenantFingerprint,
+		arg.SubjectFingerprint,
+		arg.PolicyVersion,
+		arg.Operation,
+		arg.Reason,
+	)
+	return err
+}
+
+const insertControlPlaneRevision = `-- name: InsertControlPlaneRevision :one
+INSERT INTO control_plane_revisions (
+    kind, target_id, payload_json, change_summary, actor_subject_fp, audit_event_id
+)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::jsonb,
+    $4::text,
+    $5::text,
+    $6::text
+)
+RETURNING revision
+`
+
+type InsertControlPlaneRevisionParams struct {
+	Kind           string `json:"kind"`
+	TargetID       string `json:"target_id"`
+	PayloadJson    []byte `json:"payload_json"`
+	ChangeSummary  string `json:"change_summary"`
+	ActorSubjectFp string `json:"actor_subject_fp"`
+	AuditEventID   string `json:"audit_event_id"`
+}
+
+func (q *Queries) InsertControlPlaneRevision(ctx context.Context, arg InsertControlPlaneRevisionParams) (int64, error) {
+	row := q.db.QueryRow(ctx, insertControlPlaneRevision,
+		arg.Kind,
+		arg.TargetID,
+		arg.PayloadJson,
+		arg.ChangeSummary,
+		arg.ActorSubjectFp,
+		arg.AuditEventID,
+	)
+	var revision int64
+	err := row.Scan(&revision)
+	return revision, err
+}
+
+const insertOrgMapping = `-- name: InsertOrgMapping :one
+INSERT INTO org_tenant_mappings (provider, organization, tenant_id, permissions, data_scopes, enabled, revision, updated_at)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text[],
+    $5::text[],
+    $6::boolean,
+    $7::bigint,
+    NOW()
+)
+RETURNING provider, organization, tenant_id, permissions, data_scopes, enabled, revision, updated_at
+`
+
+type InsertOrgMappingParams struct {
+	Provider     string   `json:"provider"`
+	Organization string   `json:"organization"`
+	TenantID     string   `json:"tenant_id"`
+	Permissions  []string `json:"permissions"`
+	DataScopes   []string `json:"data_scopes"`
+	Enabled      bool     `json:"enabled"`
+	Revision     int64    `json:"revision"`
+}
+
+func (q *Queries) InsertOrgMapping(ctx context.Context, arg InsertOrgMappingParams) (OrgTenantMapping, error) {
+	row := q.db.QueryRow(ctx, insertOrgMapping,
+		arg.Provider,
+		arg.Organization,
+		arg.TenantID,
+		arg.Permissions,
+		arg.DataScopes,
+		arg.Enabled,
+		arg.Revision,
+	)
+	var i OrgTenantMapping
+	err := row.Scan(
+		&i.Provider,
+		&i.Organization,
+		&i.TenantID,
+		&i.Permissions,
+		&i.DataScopes,
+		&i.Enabled,
+		&i.Revision,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const listControlPlaneRevisions = `-- name: ListControlPlaneRevisions :many
+SELECT revision, kind, target_id, payload_json, change_summary, actor_subject_fp, audit_event_id, created_at
+FROM control_plane_revisions
+WHERE ($1::text = '' OR kind = $1::text)
+  AND ($2::text = '' OR target_id = $2::text)
+ORDER BY revision DESC
+LIMIT $3::int
+`
+
+type ListControlPlaneRevisionsParams struct {
+	Kind      string `json:"kind"`
+	TargetID  string `json:"target_id"`
+	PageLimit int32  `json:"page_limit"`
+}
+
+func (q *Queries) ListControlPlaneRevisions(ctx context.Context, arg ListControlPlaneRevisionsParams) ([]ControlPlaneRevision, error) {
+	rows, err := q.db.Query(ctx, listControlPlaneRevisions, arg.Kind, arg.TargetID, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ControlPlaneRevision{}
+	for rows.Next() {
+		var i ControlPlaneRevision
+		if err := rows.Scan(
+			&i.Revision,
+			&i.Kind,
+			&i.TargetID,
+			&i.PayloadJson,
+			&i.ChangeSummary,
+			&i.ActorSubjectFp,
+			&i.AuditEventID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listModelPricing = `-- name: ListModelPricing :many
+SELECT provider_id, model, input_cost_per_million_micros, output_cost_per_million_micros, updated_at
+FROM model_pricing
+ORDER BY provider_id ASC, model ASC
+`
+
+func (q *Queries) ListModelPricing(ctx context.Context) ([]ModelPricing, error) {
+	rows, err := q.db.Query(ctx, listModelPricing)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ModelPricing{}
+	for rows.Next() {
+		var i ModelPricing
+		if err := rows.Scan(
+			&i.ProviderID,
+			&i.Model,
+			&i.InputCostPerMillionMicros,
+			&i.OutputCostPerMillionMicros,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOrgMappings = `-- name: ListOrgMappings :many
+SELECT provider, organization, tenant_id, permissions, data_scopes, enabled, revision, updated_at
+FROM org_tenant_mappings
+ORDER BY provider ASC, organization ASC
+`
+
+func (q *Queries) ListOrgMappings(ctx context.Context) ([]OrgTenantMapping, error) {
+	rows, err := q.db.Query(ctx, listOrgMappings)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []OrgTenantMapping{}
+	for rows.Next() {
+		var i OrgTenantMapping
+		if err := rows.Scan(
+			&i.Provider,
+			&i.Organization,
+			&i.TenantID,
+			&i.Permissions,
+			&i.DataScopes,
+			&i.Enabled,
+			&i.Revision,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPromptProfiles = `-- name: ListPromptProfiles :many
+SELECT profile_id, name, system_prompt, temperature, max_context_chars, min_citations, revision, updated_at
+FROM prompt_profiles
+ORDER BY profile_id ASC
+`
+
+func (q *Queries) ListPromptProfiles(ctx context.Context) ([]PromptProfile, error) {
+	rows, err := q.db.Query(ctx, listPromptProfiles)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []PromptProfile{}
+	for rows.Next() {
+		var i PromptProfile
+		if err := rows.Scan(
+			&i.ProfileID,
+			&i.Name,
+			&i.SystemPrompt,
+			&i.Temperature,
+			&i.MaxContextChars,
+			&i.MinCitations,
+			&i.Revision,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTenantPolicies = `-- name: ListTenantPolicies :many
+SELECT tenant_id, quota_window_secs, quota_max_requests, quota_max_active, max_iterations, max_tasks, max_candidates, max_limit, default_answer_mode, require_grounding, max_sensitivity, allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id, daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros, budget_warn_percent, budget_exceeded_action, revision, updated_at, reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars
+FROM tenant_policies
+ORDER BY tenant_id ASC
+`
+
+func (q *Queries) ListTenantPolicies(ctx context.Context) ([]TenantPolicy, error) {
+	rows, err := q.db.Query(ctx, listTenantPolicies)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TenantPolicy{}
+	for rows.Next() {
+		var i TenantPolicy
+		if err := rows.Scan(
+			&i.TenantID,
+			&i.QuotaWindowSecs,
+			&i.QuotaMaxRequests,
+			&i.QuotaMaxActive,
+			&i.MaxIterations,
+			&i.MaxTasks,
+			&i.MaxCandidates,
+			&i.MaxLimit,
+			&i.DefaultAnswerMode,
+			&i.RequireGrounding,
+			&i.MaxSensitivity,
+			&i.AllowedMetadataFields,
+			&i.ChatProviderID,
+			&i.ChatModel,
+			&i.ChatFallbackModels,
+			&i.PromptProfileID,
+			&i.DailyTokenLimit,
+			&i.MonthlyTokenLimit,
+			&i.DailyCostLimitMicros,
+			&i.MonthlyCostLimitMicros,
+			&i.BudgetWarnPercent,
+			&i.BudgetExceededAction,
+			&i.Revision,
+			&i.UpdatedAt,
+			&i.RerankerEnabled,
+			&i.RerankerTopN,
+			&i.ChunkMaxChars,
+			&i.ChunkOverlapChars,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTenants = `-- name: ListTenants :many
+SELECT tenant_id, display_name, status, revision, updated_at
+FROM tenants
+ORDER BY tenant_id ASC
+`
+
+func (q *Queries) ListTenants(ctx context.Context) ([]Tenant, error) {
+	rows, err := q.db.Query(ctx, listTenants)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Tenant{}
+	for rows.Next() {
+		var i Tenant
+		if err := rows.Scan(
+			&i.TenantID,
+			&i.DisplayName,
+			&i.Status,
+			&i.Revision,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockObservabilitySettingsRevision = `-- name: LockObservabilitySettingsRevision :one
@@ -50,6 +537,89 @@ func (q *Queries) LockObservabilitySettingsRevision(ctx context.Context) (int64,
 	return revision, err
 }
 
+const lockPromptProfileRevision = `-- name: LockPromptProfileRevision :one
+SELECT revision
+FROM prompt_profiles
+WHERE profile_id = $1::text
+FOR UPDATE
+`
+
+func (q *Queries) LockPromptProfileRevision(ctx context.Context, profileID string) (int64, error) {
+	row := q.db.QueryRow(ctx, lockPromptProfileRevision, profileID)
+	var revision int64
+	err := row.Scan(&revision)
+	return revision, err
+}
+
+const lockTenantPolicyRevision = `-- name: LockTenantPolicyRevision :one
+SELECT revision
+FROM tenant_policies
+WHERE tenant_id = $1::text
+FOR UPDATE
+`
+
+func (q *Queries) LockTenantPolicyRevision(ctx context.Context, tenantID string) (int64, error) {
+	row := q.db.QueryRow(ctx, lockTenantPolicyRevision, tenantID)
+	var revision int64
+	err := row.Scan(&revision)
+	return revision, err
+}
+
+const lockTenantRevision = `-- name: LockTenantRevision :one
+SELECT revision
+FROM tenants
+WHERE tenant_id = $1::text
+FOR UPDATE
+`
+
+func (q *Queries) LockTenantRevision(ctx context.Context, tenantID string) (int64, error) {
+	row := q.db.QueryRow(ctx, lockTenantRevision, tenantID)
+	var revision int64
+	err := row.Scan(&revision)
+	return revision, err
+}
+
+const upsertModelPricing = `-- name: UpsertModelPricing :one
+INSERT INTO model_pricing (provider_id, model, input_cost_per_million_micros, output_cost_per_million_micros, updated_at)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::bigint,
+    $4::bigint,
+    NOW()
+)
+ON CONFLICT (provider_id, model) DO UPDATE SET
+    input_cost_per_million_micros = EXCLUDED.input_cost_per_million_micros,
+    output_cost_per_million_micros = EXCLUDED.output_cost_per_million_micros,
+    updated_at = NOW()
+RETURNING provider_id, model, input_cost_per_million_micros, output_cost_per_million_micros, updated_at
+`
+
+type UpsertModelPricingParams struct {
+	ProviderID                 string `json:"provider_id"`
+	Model                      string `json:"model"`
+	InputCostPerMillionMicros  int64  `json:"input_cost_per_million_micros"`
+	OutputCostPerMillionMicros int64  `json:"output_cost_per_million_micros"`
+}
+
+func (q *Queries) UpsertModelPricing(ctx context.Context, arg UpsertModelPricingParams) (ModelPricing, error) {
+	row := q.db.QueryRow(ctx, upsertModelPricing,
+		arg.ProviderID,
+		arg.Model,
+		arg.InputCostPerMillionMicros,
+		arg.OutputCostPerMillionMicros,
+	)
+	var i ModelPricing
+	err := row.Scan(
+		&i.ProviderID,
+		&i.Model,
+		&i.InputCostPerMillionMicros,
+		&i.OutputCostPerMillionMicros,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const upsertObservabilitySettings = `-- name: UpsertObservabilitySettings :one
 INSERT INTO runtime_observability_settings (id, trace_sample_ratio, slow_query_threshold_ms, revision, updated_at)
 VALUES (1, $1::double precision, $2::int, $3::bigint, NOW())
@@ -62,16 +632,16 @@ RETURNING trace_sample_ratio, slow_query_threshold_ms, revision, updated_at
 `
 
 type UpsertObservabilitySettingsParams struct {
-	TraceSampleRatio     float64
-	SlowQueryThresholdMs int32
-	Revision             int64
+	TraceSampleRatio     float64 `json:"trace_sample_ratio"`
+	SlowQueryThresholdMs int32   `json:"slow_query_threshold_ms"`
+	Revision             int64   `json:"revision"`
 }
 
 type UpsertObservabilitySettingsRow struct {
-	TraceSampleRatio     float64
-	SlowQueryThresholdMs int32
-	Revision             int64
-	UpdatedAt            pgtype.Timestamptz
+	TraceSampleRatio     float64   `json:"trace_sample_ratio"`
+	SlowQueryThresholdMs int32     `json:"slow_query_threshold_ms"`
+	Revision             int64     `json:"revision"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 func (q *Queries) UpsertObservabilitySettings(ctx context.Context, arg UpsertObservabilitySettingsParams) (UpsertObservabilitySettingsRow, error) {
@@ -82,6 +652,264 @@ func (q *Queries) UpsertObservabilitySettings(ctx context.Context, arg UpsertObs
 		&i.SlowQueryThresholdMs,
 		&i.Revision,
 		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const upsertPromptProfile = `-- name: UpsertPromptProfile :one
+INSERT INTO prompt_profiles (profile_id, name, system_prompt, temperature, max_context_chars, min_citations, revision, updated_at)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::real,
+    $5::int,
+    $6::int,
+    $7::bigint,
+    NOW()
+)
+ON CONFLICT (profile_id) DO UPDATE SET
+    name = EXCLUDED.name,
+    system_prompt = EXCLUDED.system_prompt,
+    temperature = EXCLUDED.temperature,
+    max_context_chars = EXCLUDED.max_context_chars,
+    min_citations = EXCLUDED.min_citations,
+    revision = EXCLUDED.revision,
+    updated_at = NOW()
+RETURNING profile_id, name, system_prompt, temperature, max_context_chars, min_citations, revision, updated_at
+`
+
+type UpsertPromptProfileParams struct {
+	ProfileID       string  `json:"profile_id"`
+	Name            string  `json:"name"`
+	SystemPrompt    string  `json:"system_prompt"`
+	Temperature     float32 `json:"temperature"`
+	MaxContextChars int32   `json:"max_context_chars"`
+	MinCitations    int32   `json:"min_citations"`
+	Revision        int64   `json:"revision"`
+}
+
+func (q *Queries) UpsertPromptProfile(ctx context.Context, arg UpsertPromptProfileParams) (PromptProfile, error) {
+	row := q.db.QueryRow(ctx, upsertPromptProfile,
+		arg.ProfileID,
+		arg.Name,
+		arg.SystemPrompt,
+		arg.Temperature,
+		arg.MaxContextChars,
+		arg.MinCitations,
+		arg.Revision,
+	)
+	var i PromptProfile
+	err := row.Scan(
+		&i.ProfileID,
+		&i.Name,
+		&i.SystemPrompt,
+		&i.Temperature,
+		&i.MaxContextChars,
+		&i.MinCitations,
+		&i.Revision,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const upsertTenant = `-- name: UpsertTenant :one
+INSERT INTO tenants (tenant_id, display_name, status, revision, updated_at)
+VALUES ($1::text, $2::text, $3::text, $4::bigint, NOW())
+ON CONFLICT (tenant_id) DO UPDATE SET
+    display_name = EXCLUDED.display_name,
+    status = EXCLUDED.status,
+    revision = EXCLUDED.revision,
+    updated_at = NOW()
+RETURNING tenant_id, display_name, status, revision, updated_at
+`
+
+type UpsertTenantParams struct {
+	TenantID    string `json:"tenant_id"`
+	DisplayName string `json:"display_name"`
+	Status      string `json:"status"`
+	Revision    int64  `json:"revision"`
+}
+
+func (q *Queries) UpsertTenant(ctx context.Context, arg UpsertTenantParams) (Tenant, error) {
+	row := q.db.QueryRow(ctx, upsertTenant,
+		arg.TenantID,
+		arg.DisplayName,
+		arg.Status,
+		arg.Revision,
+	)
+	var i Tenant
+	err := row.Scan(
+		&i.TenantID,
+		&i.DisplayName,
+		&i.Status,
+		&i.Revision,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const upsertTenantPolicy = `-- name: UpsertTenantPolicy :one
+INSERT INTO tenant_policies (
+    tenant_id, quota_window_secs, quota_max_requests, quota_max_active,
+    max_iterations, max_tasks, max_candidates, max_limit,
+    default_answer_mode, require_grounding, max_sensitivity,
+    allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id,
+    daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros,
+    budget_warn_percent, budget_exceeded_action,
+    reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars,
+    revision, updated_at
+) VALUES (
+    $1::text,
+    $2::int,
+    $3::int,
+    $4::int,
+    $5::int,
+    $6::int,
+    $7::int,
+    $8::int,
+    $9::boolean,
+    $10::boolean,
+    $11::text,
+    $12::text[],
+    $13::text,
+    $14::text,
+    $15::jsonb,
+    $16::text,
+    $17::bigint,
+    $18::bigint,
+    $19::bigint,
+    $20::bigint,
+    $21::int,
+    $22::text,
+    $23::boolean,
+    $24::int,
+    $25::int,
+    $26::int,
+    $27::bigint,
+    NOW()
+)
+ON CONFLICT (tenant_id) DO UPDATE SET
+    quota_window_secs = EXCLUDED.quota_window_secs,
+    quota_max_requests = EXCLUDED.quota_max_requests,
+    quota_max_active = EXCLUDED.quota_max_active,
+    max_iterations = EXCLUDED.max_iterations,
+    max_tasks = EXCLUDED.max_tasks,
+    max_candidates = EXCLUDED.max_candidates,
+    max_limit = EXCLUDED.max_limit,
+    default_answer_mode = EXCLUDED.default_answer_mode,
+    require_grounding = EXCLUDED.require_grounding,
+    max_sensitivity = EXCLUDED.max_sensitivity,
+    allowed_metadata_fields = EXCLUDED.allowed_metadata_fields,
+    chat_provider_id = EXCLUDED.chat_provider_id,
+    chat_model = EXCLUDED.chat_model,
+    chat_fallback_models = EXCLUDED.chat_fallback_models,
+    prompt_profile_id = EXCLUDED.prompt_profile_id,
+    daily_token_limit = EXCLUDED.daily_token_limit,
+    monthly_token_limit = EXCLUDED.monthly_token_limit,
+    daily_cost_limit_micros = EXCLUDED.daily_cost_limit_micros,
+    monthly_cost_limit_micros = EXCLUDED.monthly_cost_limit_micros,
+    budget_warn_percent = EXCLUDED.budget_warn_percent,
+    budget_exceeded_action = EXCLUDED.budget_exceeded_action,
+    reranker_enabled = EXCLUDED.reranker_enabled,
+    reranker_top_n = EXCLUDED.reranker_top_n,
+    chunk_max_chars = EXCLUDED.chunk_max_chars,
+    chunk_overlap_chars = EXCLUDED.chunk_overlap_chars,
+    revision = EXCLUDED.revision,
+    updated_at = NOW()
+RETURNING tenant_id, quota_window_secs, quota_max_requests, quota_max_active, max_iterations, max_tasks, max_candidates, max_limit, default_answer_mode, require_grounding, max_sensitivity, allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id, daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros, budget_warn_percent, budget_exceeded_action, revision, updated_at, reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars
+`
+
+type UpsertTenantPolicyParams struct {
+	TenantID               string      `json:"tenant_id"`
+	QuotaWindowSecs        pgtype.Int4 `json:"quota_window_secs"`
+	QuotaMaxRequests       pgtype.Int4 `json:"quota_max_requests"`
+	QuotaMaxActive         pgtype.Int4 `json:"quota_max_active"`
+	MaxIterations          pgtype.Int4 `json:"max_iterations"`
+	MaxTasks               pgtype.Int4 `json:"max_tasks"`
+	MaxCandidates          pgtype.Int4 `json:"max_candidates"`
+	MaxLimit               pgtype.Int4 `json:"max_limit"`
+	DefaultAnswerMode      bool        `json:"default_answer_mode"`
+	RequireGrounding       bool        `json:"require_grounding"`
+	MaxSensitivity         string      `json:"max_sensitivity"`
+	AllowedMetadataFields  []string    `json:"allowed_metadata_fields"`
+	ChatProviderID         pgtype.Text `json:"chat_provider_id"`
+	ChatModel              pgtype.Text `json:"chat_model"`
+	ChatFallbackModels     []byte      `json:"chat_fallback_models"`
+	PromptProfileID        pgtype.Text `json:"prompt_profile_id"`
+	DailyTokenLimit        pgtype.Int8 `json:"daily_token_limit"`
+	MonthlyTokenLimit      pgtype.Int8 `json:"monthly_token_limit"`
+	DailyCostLimitMicros   pgtype.Int8 `json:"daily_cost_limit_micros"`
+	MonthlyCostLimitMicros pgtype.Int8 `json:"monthly_cost_limit_micros"`
+	BudgetWarnPercent      int32       `json:"budget_warn_percent"`
+	BudgetExceededAction   string      `json:"budget_exceeded_action"`
+	RerankerEnabled        pgtype.Bool `json:"reranker_enabled"`
+	RerankerTopN           pgtype.Int4 `json:"reranker_top_n"`
+	ChunkMaxChars          pgtype.Int4 `json:"chunk_max_chars"`
+	ChunkOverlapChars      pgtype.Int4 `json:"chunk_overlap_chars"`
+	Revision               int64       `json:"revision"`
+}
+
+func (q *Queries) UpsertTenantPolicy(ctx context.Context, arg UpsertTenantPolicyParams) (TenantPolicy, error) {
+	row := q.db.QueryRow(ctx, upsertTenantPolicy,
+		arg.TenantID,
+		arg.QuotaWindowSecs,
+		arg.QuotaMaxRequests,
+		arg.QuotaMaxActive,
+		arg.MaxIterations,
+		arg.MaxTasks,
+		arg.MaxCandidates,
+		arg.MaxLimit,
+		arg.DefaultAnswerMode,
+		arg.RequireGrounding,
+		arg.MaxSensitivity,
+		arg.AllowedMetadataFields,
+		arg.ChatProviderID,
+		arg.ChatModel,
+		arg.ChatFallbackModels,
+		arg.PromptProfileID,
+		arg.DailyTokenLimit,
+		arg.MonthlyTokenLimit,
+		arg.DailyCostLimitMicros,
+		arg.MonthlyCostLimitMicros,
+		arg.BudgetWarnPercent,
+		arg.BudgetExceededAction,
+		arg.RerankerEnabled,
+		arg.RerankerTopN,
+		arg.ChunkMaxChars,
+		arg.ChunkOverlapChars,
+		arg.Revision,
+	)
+	var i TenantPolicy
+	err := row.Scan(
+		&i.TenantID,
+		&i.QuotaWindowSecs,
+		&i.QuotaMaxRequests,
+		&i.QuotaMaxActive,
+		&i.MaxIterations,
+		&i.MaxTasks,
+		&i.MaxCandidates,
+		&i.MaxLimit,
+		&i.DefaultAnswerMode,
+		&i.RequireGrounding,
+		&i.MaxSensitivity,
+		&i.AllowedMetadataFields,
+		&i.ChatProviderID,
+		&i.ChatModel,
+		&i.ChatFallbackModels,
+		&i.PromptProfileID,
+		&i.DailyTokenLimit,
+		&i.MonthlyTokenLimit,
+		&i.DailyCostLimitMicros,
+		&i.MonthlyCostLimitMicros,
+		&i.BudgetWarnPercent,
+		&i.BudgetExceededAction,
+		&i.Revision,
+		&i.UpdatedAt,
+		&i.RerankerEnabled,
+		&i.RerankerTopN,
+		&i.ChunkMaxChars,
+		&i.ChunkOverlapChars,
 	)
 	return i, err
 }

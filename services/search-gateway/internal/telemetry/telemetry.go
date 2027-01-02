@@ -369,8 +369,7 @@ func newInternalSpanProcessor(serviceName string, ts store.TraceStore, logger *s
 		ch:          make(chan store.TraceSpanRecord, internalQueueCap),
 		stopCh:      make(chan struct{}),
 	}
-	p.wg.Add(1)
-	go p.loop()
+	p.wg.Go(p.loop)
 	return p
 }
 
@@ -420,7 +419,6 @@ func (p *internalSpanProcessor) Shutdown(ctx context.Context) error {
 func (p *internalSpanProcessor) ForceFlush(_ context.Context) error { return nil }
 
 func (p *internalSpanProcessor) loop() {
-	defer p.wg.Done()
 	ticker := time.NewTicker(internalFlushPeriod)
 	defer ticker.Stop()
 

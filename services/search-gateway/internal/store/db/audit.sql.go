@@ -7,6 +7,7 @@ package db
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -24,13 +25,13 @@ WHERE created_at >= $1::timestamptz
 `
 
 type CountAuditEventsParams struct {
-	FromTs            pgtype.Timestamptz
-	ToTs              pgtype.Timestamptz
-	TenantFingerprint pgtype.Text
-	RequestID         pgtype.Text
-	TraceID           pgtype.Text
-	Kind              pgtype.Text
-	Outcome           pgtype.Text
+	FromTs            time.Time   `json:"from_ts"`
+	ToTs              time.Time   `json:"to_ts"`
+	TenantFingerprint pgtype.Text `json:"tenant_fingerprint"`
+	RequestID         pgtype.Text `json:"request_id"`
+	TraceID           pgtype.Text `json:"trace_id"`
+	Kind              pgtype.Text `json:"kind"`
+	Outcome           pgtype.Text `json:"outcome"`
 }
 
 func (q *Queries) CountAuditEvents(ctx context.Context, arg CountAuditEventsParams) (int64, error) {
@@ -79,17 +80,17 @@ ON CONFLICT (event_id) DO NOTHING
 `
 
 type InsertAuditEventParams struct {
-	EventID            string
-	Kind               string
-	Outcome            string
-	RequestID          string
-	TraceID            string
-	TenantFingerprint  pgtype.Text
-	SubjectFingerprint pgtype.Text
-	PolicyVersion      pgtype.Text
-	Operation          string
-	Reason             string
-	RelatedEventID     pgtype.Text
+	EventID            string      `json:"event_id"`
+	Kind               string      `json:"kind"`
+	Outcome            string      `json:"outcome"`
+	RequestID          string      `json:"request_id"`
+	TraceID            string      `json:"trace_id"`
+	TenantFingerprint  pgtype.Text `json:"tenant_fingerprint"`
+	SubjectFingerprint pgtype.Text `json:"subject_fingerprint"`
+	PolicyVersion      pgtype.Text `json:"policy_version"`
+	Operation          string      `json:"operation"`
+	Reason             string      `json:"reason"`
+	RelatedEventID     pgtype.Text `json:"related_event_id"`
 }
 
 func (q *Queries) InsertAuditEvent(ctx context.Context, arg InsertAuditEventParams) error {
@@ -144,16 +145,16 @@ LIMIT $10::int
 `
 
 type ListAuditEventsParams struct {
-	FromTs            pgtype.Timestamptz
-	ToTs              pgtype.Timestamptz
-	TenantFingerprint pgtype.Text
-	RequestID         pgtype.Text
-	TraceID           pgtype.Text
-	Kind              pgtype.Text
-	Outcome           pgtype.Text
-	CursorCreatedAt   pgtype.Timestamptz
-	CursorEventID     string
-	PageLimit         int32
+	FromTs            time.Time   `json:"from_ts"`
+	ToTs              time.Time   `json:"to_ts"`
+	TenantFingerprint pgtype.Text `json:"tenant_fingerprint"`
+	RequestID         pgtype.Text `json:"request_id"`
+	TraceID           pgtype.Text `json:"trace_id"`
+	Kind              pgtype.Text `json:"kind"`
+	Outcome           pgtype.Text `json:"outcome"`
+	CursorCreatedAt   *time.Time  `json:"cursor_created_at"`
+	CursorEventID     string      `json:"cursor_event_id"`
+	PageLimit         int32       `json:"page_limit"`
 }
 
 func (q *Queries) ListAuditEvents(ctx context.Context, arg ListAuditEventsParams) ([]AuditEvent, error) {
@@ -227,15 +228,15 @@ LIMIT $8::int OFFSET $9::int
 `
 
 type ListAuditEventsOffsetParams struct {
-	FromTs            pgtype.Timestamptz
-	ToTs              pgtype.Timestamptz
-	TenantFingerprint pgtype.Text
-	RequestID         pgtype.Text
-	TraceID           pgtype.Text
-	Kind              pgtype.Text
-	Outcome           pgtype.Text
-	PageLimit         int32
-	PageOffset        int32
+	FromTs            time.Time   `json:"from_ts"`
+	ToTs              time.Time   `json:"to_ts"`
+	TenantFingerprint pgtype.Text `json:"tenant_fingerprint"`
+	RequestID         pgtype.Text `json:"request_id"`
+	TraceID           pgtype.Text `json:"trace_id"`
+	Kind              pgtype.Text `json:"kind"`
+	Outcome           pgtype.Text `json:"outcome"`
+	PageLimit         int32       `json:"page_limit"`
+	PageOffset        int32       `json:"page_offset"`
 }
 
 func (q *Queries) ListAuditEventsOffset(ctx context.Context, arg ListAuditEventsOffsetParams) ([]AuditEvent, error) {

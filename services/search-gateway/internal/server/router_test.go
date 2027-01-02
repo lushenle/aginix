@@ -820,16 +820,14 @@ func TestConcurrencyCapReturns503AndReleasesPermit(t *testing.T) {
 
 	body := `{"query":"rust","tenant_id":"tenant-local","data_scopes":["docs"]}`
 	var wg sync.WaitGroup
-	wg.Add(1)
 	firstCode := 0
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		req := httptest.NewRequest(http.MethodPost, "/v1/query", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer test-secret-key")
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
 		firstCode = w.Code
-	}()
+	})
 
 	<-st.queryStarted
 	// /healthz must stay responsive (200) even while /v1 concurrency is saturated.
@@ -1137,13 +1135,11 @@ func TestInternalAuditEndpointAuthValidationIdempotencyAndIsolation(t *testing.T
 
 	// Saturate /v1/query semaphore and verify /internal/v1/audit still succeeds (independent semaphore).
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		req := httptest.NewRequest(http.MethodPost, "/v1/query", strings.NewReader(`{"query":"rust","tenant_id":"t1","data_scopes":["docs"]}`))
 		req.Header.Set("Authorization", "Bearer "+cfg.SearchAPIKey)
 		ctrl.Engine.ServeHTTP(httptest.NewRecorder(), req)
-	}()
+	})
 	<-st.queryStarted
 
 	reqAuditUnderLoad := httptest.NewRequest(http.MethodPost, "/internal/v1/audit", strings.NewReader(`{"event_id":"evt-load","kind":"mutation","outcome":"succeeded","request_id":"req-2","trace_id":"trace-2","operation":"session.revoke","reason":"user_logout"}`))
@@ -1188,13 +1184,11 @@ func TestInternalAuditSemaphoreReturns503WhenAuditPoolSaturated(t *testing.T) {
 	payload := `{"event_id":"evt-busy","kind":"denial","outcome":"denied","request_id":"req-1","trace_id":"trace-1","operation":"search","reason":"acl_denied"}`
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		req := httptest.NewRequest(http.MethodPost, "/internal/v1/audit", strings.NewReader(payload))
 		req.Header.Set("Authorization", "Bearer "+cfg.Audit.APIKey)
 		ctrl.Engine.ServeHTTP(httptest.NewRecorder(), req)
-	}()
+	})
 	<-auditSt.insertStarted
 
 	reqBusy := httptest.NewRequest(http.MethodPost, "/internal/v1/audit", strings.NewReader(payload))
@@ -1296,14 +1290,12 @@ func TestCertReloaderHotReloadAndCorruptedFallback(t *testing.T) {
 	// Exercise concurrent GetCertificate calls under -race.
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			cert, err := reloader.GetCertificate(&tls.ClientHelloInfo{})
 			if err != nil || cert == nil {
 				t.Errorf("concurrent GetCertificate failed: cert=%v err=%v", cert, err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
