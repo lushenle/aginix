@@ -5,6 +5,7 @@ import {
   FileArchive,
   Globe,
   GitBranch,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -21,6 +22,7 @@ import {
   fetchKBSyncJobs,
   probeKBSource,
   triggerKBSourceSync,
+  updateKBSource,
   uploadKBBatchFiles,
 } from "../../lib/api";
 import type {
@@ -63,14 +65,18 @@ export function KnowledgeSourcesPanel({
   >({});
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
   const [kind, setKind] = useState<IngestSourceKind>("web_url");
   const [name, setName] = useState("");
   const [targetSpaceId, setTargetSpaceId] = useState(selectedSpaceId || spaces[0]?.space_id || "");
   const [webMode, setWebMode] = useState<"single" | "sitemap">("single");
   const [webUrl, setWebUrl] = useState("");
+  const [webUrlPrefix, setWebUrlPrefix] = useState("");
+  const [webMaxPages, setWebMaxPages] = useState<number>(50);
   const [ghRepo, setGhRepo] = useState("");
   const [ghBranch, setGhBranch] = useState("main");
   const [ghPath, setGhPath] = useState("");
+  const [ghExtensions, setGhExtensions] = useState("");
   const [ghToken, setGhToken] = useState("");
   const [scheduleSecs, setScheduleSecs] = useState<number>(0);
   const [extractionMode, setExtractionMode] = useState<IngestExtractionMode>("deterministic");
@@ -78,6 +84,7 @@ export function KnowledgeSourcesPanel({
   const [llmModel, setLlmModel] = useState("");
   const [llmApiKey, setLlmApiKey] = useState("");
   const [deletePolicy, setDeletePolicy] = useState<IngestDeletePolicy>("keep");
+  const [sourceEnabled, setSourceEnabled] = useState(true);
   const [creating, setCreating] = useState(false);
 
   const [batchFiles, setBatchFiles] = useState<File[]>([]);
@@ -120,7 +127,67 @@ export function KnowledgeSourcesPanel({
     return match?.data_scope ?? scopes[0] ?? "docs";
   };
 
-  const handleCreateSource = async (e: FormEvent) => {
+  const resetSourceForm = () => {
+    setEditingSourceId(null);
+    setKind("web_url");
+    setName("");
+    setTargetSpaceId(selectedSpaceId || spaces[0]?.space_id || "");
+    setWebMode("single");
+    setWebUrl("");
+    setWebUrlPrefix("");
+    setWebMaxPages(50);
+    setGhRepo("");
+    setGhBranch("main");
+    setGhPath("");
+    setGhExtensions("");
+    setGhToken("");
+    setScheduleSecs(0);
+    setExtractionMode("deterministic");
+    setLlmEndpoint("");
+    setLlmModel("");
+    setLlmApiKey("");
+    setDeletePolicy("keep");
+    setSourceEnabled(true);
+  };
+
+  const openCreateSource = () => {
+    if (createOpen && !editingSourceId) {
+      setCreateOpen(false);
+      return;
+    }
+    resetSourceForm();
+    setCreateOpen(true);
+  };
+
+  const openEditSource = (src: IngestSourceRecord) => {
+    const cfg = src.config ?? {};
+    setEditingSourceId(src.source_id);
+    setKind(src.kind);
+    setName(src.name);
+    setTargetSpaceId(src.space_id);
+    setWebMode(cfg.mode === "sitemap" ? "sitemap" : "single");
+    setWebUrl(typeof cfg.url === "string" ? cfg.url : "");
+    setWebUrlPrefix(typeof cfg.url_prefix === "string" ? cfg.url_prefix : "");
+    const rawMaxPages = typeof cfg.max_pages === "number" ? cfg.max_pages : Number(cfg.max_pages);
+    setWebMaxPages(Number.isFinite(rawMaxPages) ? Math.min(200, Math.max(1, Math.trunc(rawMaxPages))) : 50);
+    const owner = typeof cfg.owner === "string" ? cfg.owner.trim() : "";
+    const repo = typeof cfg.repo === "string" ? cfg.repo.trim() : "";
+    setGhRepo(owner && repo ? `${owner}/${repo}` : repo);
+    setGhBranch(typeof cfg.branch === "string" && cfg.branch.trim() ? cfg.branch : "main");
+    setGhPath(typeof cfg.path_prefix === "string" ? cfg.path_prefix : "");
+    setGhExtensions(Array.isArray(cfg.extensions) ? cfg.extensions.map(String).join(", ") : "");
+    setGhToken("");
+    setScheduleSecs(src.sync_interval_secs);
+    setExtractionMode(src.extraction_mode);
+    setLlmEndpoint(src.llm_endpoint ?? "");
+    setLlmModel(src.llm_model ?? "");
+    setLlmApiKey("");
+    setDeletePolicy(src.delete_policy);
+    setSourceEnabled(src.enabled);
+    setCreateOpen(true);
+  };
+
+  const handleSubmitSource = async (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !targetSpaceId) return;
     setCreating(true);
@@ -129,7 +196,15 @@ export function KnowledgeSourcesPanel({
     try {
       let config: Record<string, unknown>;
       if (kind === "web_url") {
-        config = { mode: webMode, url: webUrl.trim() };
+        const webCfg: Record<string, unknown> = { mode: webMode, url: webUrl.trim() };
+        if (webMode === "sitemap") {
+          if (webUrlPrefix.trim()) {
+            webCfg.url_prefix = webUrlPrefix.trim();
+          }
+          const clampedMax = Math.min(200, Math.max(1, Math.trunc(Number.isFinite(webMaxPages) ? webMaxPages : 50)));
+          webCfg.max_pages = clampedMax;
+        }
+        config = webCfg;
       } else {
         const repoParts = ghRepo
           .trim()
@@ -142,37 +217,57 @@ export function KnowledgeSourcesPanel({
           setCreating(false);
           return;
         }
-        config = {
+        const ghCfg: Record<string, unknown> = {
           owner: repoParts[0],
           repo: repoParts[1],
           branch: ghBranch.trim() || "main",
           path_prefix: ghPath.trim(),
         };
+        const parsedExts = ghExtensions
+          .split(",")
+          .map((ext) => ext.trim())
+          .filter(Boolean);
+        if (parsedExts.length > 0) {
+          ghCfg.extensions = parsedExts;
+        }
+        config = ghCfg;
       }
-      await createKBSource({
-        space_id: targetSpaceId,
-        data_scope: resolveScopeForSpace(targetSpaceId),
-        target_folder_id:
-          targetSpaceId === selectedSpaceId && selectedFolderId ? selectedFolderId : null,
-        kind,
-        name: name.trim(),
-        config,
-        credentials: kind === "github" && ghToken.trim() ? ghToken.trim() : undefined,
-        extraction_mode: extractionMode,
-        llm_endpoint: extractionMode === "llm" && llmEndpoint.trim() ? llmEndpoint.trim() : null,
-        llm_model: extractionMode === "llm" && llmModel.trim() ? llmModel.trim() : null,
-        llm_api_key: extractionMode === "llm" && llmApiKey.trim() ? llmApiKey.trim() : undefined,
-        sync_interval_secs: scheduleSecs,
-        delete_policy: deletePolicy,
-        enabled: true,
-      });
+      if (editingSourceId) {
+        await updateKBSource(editingSourceId, {
+          space_id: targetSpaceId,
+          data_scope: resolveScopeForSpace(targetSpaceId),
+          name: name.trim(),
+          config,
+          credentials: kind === "github" && ghToken.trim() ? ghToken.trim() : undefined,
+          extraction_mode: extractionMode,
+          llm_endpoint: extractionMode === "llm" ? llmEndpoint.trim() : undefined,
+          llm_model: extractionMode === "llm" ? llmModel.trim() : undefined,
+          llm_api_key: extractionMode === "llm" && llmApiKey.trim() ? llmApiKey.trim() : undefined,
+          sync_interval_secs: scheduleSecs,
+          delete_policy: deletePolicy,
+          enabled: sourceEnabled,
+        });
+      } else {
+        await createKBSource({
+          space_id: targetSpaceId,
+          data_scope: resolveScopeForSpace(targetSpaceId),
+          target_folder_id:
+            targetSpaceId === selectedSpaceId && selectedFolderId ? selectedFolderId : null,
+          kind,
+          name: name.trim(),
+          config,
+          credentials: kind === "github" && ghToken.trim() ? ghToken.trim() : undefined,
+          extraction_mode: extractionMode,
+          llm_endpoint: extractionMode === "llm" && llmEndpoint.trim() ? llmEndpoint.trim() : null,
+          llm_model: extractionMode === "llm" && llmModel.trim() ? llmModel.trim() : null,
+          llm_api_key: extractionMode === "llm" && llmApiKey.trim() ? llmApiKey.trim() : undefined,
+          sync_interval_secs: scheduleSecs,
+          delete_policy: deletePolicy,
+          enabled: sourceEnabled,
+        });
+      }
       setCreateOpen(false);
-      setName("");
-      setWebUrl("");
-      setGhRepo("");
-      setGhPath("");
-      setGhToken("");
-      setLlmApiKey("");
+      resetSourceForm();
       await loadAll();
     } catch (err) {
       const code = err instanceof ApiError ? err.code : "network_error";
@@ -383,7 +478,7 @@ export function KnowledgeSourcesPanel({
             {canWrite && (
               <button
                 type="button"
-                onClick={() => setCreateOpen((v) => !v)}
+                onClick={openCreateSource}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -395,7 +490,7 @@ export function KnowledgeSourcesPanel({
 
         {createOpen && canWrite && (
           <form
-            onSubmit={(e) => void handleCreateSource(e)}
+            onSubmit={(e) => void handleSubmitSource(e)}
             className="mt-4 grid gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 md:grid-cols-2"
           >
             <label className="space-y-1 text-xs">
@@ -427,8 +522,9 @@ export function KnowledgeSourcesPanel({
               <span className="font-medium text-slate-700">{t("kb.sourcesKind")}</span>
               <select
                 value={kind}
+                disabled={Boolean(editingSourceId)}
                 onChange={(e) => setKind(e.target.value as IngestSourceKind)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs disabled:bg-slate-100"
               >
                 <option value="web_url">{t("kb.sourcesKindWeb")}</option>
                 <option value="github">{t("kb.sourcesKindGithub")}</option>
@@ -473,6 +569,31 @@ export function KnowledgeSourcesPanel({
                     className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
                   />
                 </label>
+                {webMode === "sitemap" && (
+                  <>
+                    <label className="space-y-1 text-xs">
+                      <span className="font-medium text-slate-700">{t("kb.sourcesWebUrlPrefix")}</span>
+                      <input
+                        type="url"
+                        value={webUrlPrefix}
+                        onChange={(e) => setWebUrlPrefix(e.target.value)}
+                        placeholder="https://docs.example.com/guide/"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                      />
+                    </label>
+                    <label className="space-y-1 text-xs">
+                      <span className="font-medium text-slate-700">{t("kb.sourcesWebMaxPages")}</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={200}
+                        value={webMaxPages}
+                        onChange={(e) => setWebMaxPages(Number(e.target.value))}
+                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                      />
+                    </label>
+                  </>
+                )}
               </>
             ) : (
               <>
@@ -512,6 +633,16 @@ export function KnowledgeSourcesPanel({
                     type="password"
                     value={ghToken}
                     onChange={(e) => setGhToken(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                  />
+                </label>
+                <label className="space-y-1 text-xs md:col-span-2">
+                  <span className="font-medium text-slate-700">{t("kb.sourcesGithubExtensions")}</span>
+                  <input
+                    type="text"
+                    value={ghExtensions}
+                    onChange={(e) => setGhExtensions(e.target.value)}
+                    placeholder=".md, .txt, .rst"
                     className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
                   />
                 </label>
@@ -576,12 +707,31 @@ export function KnowledgeSourcesPanel({
             )}
 
             <div className="flex justify-end gap-2 md:col-span-2">
+              <label className="mr-auto inline-flex items-center gap-2 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={sourceEnabled}
+                  onChange={(e) => setSourceEnabled(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
+                />
+                <span>{t("kb.sourcesEnabled")}</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateOpen(false);
+                  resetSourceForm();
+                }}
+                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {t("kb.sourcesJobCancel")}
+              </button>
               <button
                 type="submit"
                 disabled={creating || !name.trim() || !targetSpaceId}
                 className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
               >
-                {t("kb.sourcesCreateSubmit")}
+                {editingSourceId ? t("kb.sourcesSaveEdit") : t("kb.sourcesCreateSubmit")}
               </button>
             </div>
           </form>
@@ -622,6 +772,14 @@ export function KnowledgeSourcesPanel({
                     </div>
                     {canWrite && (
                       <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEditSource(src)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>{t("kb.sourcesEdit")}</span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => void handleProbe(src.source_id)}

@@ -653,4 +653,83 @@ describe("Search Workspace Phase 1 Contracts", () => {
     expect(screen.getAllByText("↑1").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("↓1").length).toBeGreaterThanOrEqual(1);
   });
+
+  it("loads space folders and forwards space_id and folder_path_prefix in search requests", async () => {
+    let capturedBody: Record<string, unknown> | null = null;
+    server.use(
+      http.get("/api/kb/spaces", () =>
+        HttpResponse.json({
+          items: [
+            {
+              space_id: "sp_backend",
+              tenant_id: "tenant-alpha",
+              data_scope: "docs",
+              name: "Backend",
+              description: "",
+              is_default: false,
+              default_sensitivity: "internal",
+              revision: 1,
+              document_count: 2,
+              folder_count: 1,
+              created_at: "2027-01-02T00:00:00Z",
+              updated_at: "2027-01-02T00:00:00Z",
+            },
+          ],
+        }),
+      ),
+      http.get("/api/kb/spaces/sp_backend/folders", () =>
+        HttpResponse.json({
+          items: [
+            {
+              folder_id: "fld_pg",
+              tenant_id: "tenant-alpha",
+              space_id: "sp_backend",
+              parent_id: null,
+              name: "postgres",
+              path: "/postgres",
+              depth: 1,
+              document_count: 2,
+              created_at: "2027-01-02T00:00:00Z",
+              updated_at: "2027-01-02T00:00:00Z",
+            },
+          ],
+        }),
+      ),
+      http.post("/api/search", async ({ request }) => {
+        capturedBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({
+          request_id: "req-folder-prefix-1",
+          trace_id: "0123456789abcdef0123456789abcdef",
+          hits: [],
+          answer: null,
+          citations: [],
+          grounding: "grounded",
+          status: "completed",
+          stop_reason: "target_reached",
+          error: null,
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderConsole("/search", "zh-CN");
+
+    const input = await screen.findByLabelText("查询内容");
+    await user.click(screen.getByRole("button", { name: /高级预算参数/ }));
+
+    const spaceSelect = await screen.findByLabelText("业务域与目录");
+    await user.selectOptions(spaceSelect, "sp_backend");
+
+    const folderSelect = await screen.findByLabelText("目录路径前缀（可选）");
+    await user.selectOptions(folderSelect, "/postgres");
+
+    await user.type(input, "pgvector index");
+    await user.click(screen.getByRole("button", { name: "开始检索" }));
+
+    await waitFor(() => expect(capturedBody).not.toBeNull());
+    expect(capturedBody).toMatchObject({
+      space_id: "sp_backend",
+      folder_path_prefix: "/postgres",
+    });
+  });
 });

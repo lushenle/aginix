@@ -96,4 +96,56 @@ describe("KnowledgeSpacesSidebar", () => {
       expect(onCreateSpace).toHaveBeenCalledWith({ data_scope: "docs", name: "SRE" });
     });
   });
+
+  it("edits a confidential space while preserving default_sensitivity and chunk settings", async () => {
+    const onUpdateSpace = vi.fn().mockResolvedValue(undefined);
+    const confidentialSpace: KnowledgeSpaceRecord = {
+      ...sampleSpaces[1],
+      default_sensitivity: "confidential",
+      default_chunk_max_chars: 1200,
+      default_chunk_overlap_chars: 150,
+    };
+
+    render(
+      <I18nProvider>
+        <KnowledgeSpacesSidebar
+          scopes={["docs"]}
+          spaces={[sampleSpaces[0], confidentialSpace]}
+          folders={sampleFolders}
+          selectedSpaceId="sp_backend"
+          selectedFolderId=""
+          canWrite={true}
+          onSelectSpace={vi.fn()}
+          onSelectFolder={vi.fn()}
+          onCreateSpace={vi.fn().mockResolvedValue(undefined)}
+          onUpdateSpace={onUpdateSpace}
+          onDeleteSpace={vi.fn().mockResolvedValue(undefined)}
+          onCreateFolder={vi.fn().mockResolvedValue(undefined)}
+          onRenameFolder={vi.fn().mockResolvedValue(undefined)}
+          onDeleteFolder={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nProvider>,
+    );
+
+    const editButtons = screen.getAllByRole("button", { name: /编辑业务域|Edit Space/ });
+    fireEvent.click(editButtons[1]);
+
+    fireEvent.change(screen.getByPlaceholderText(/业务域名称|Space name/), {
+      target: { value: "Backend Core" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/业务域描述|Space description/), {
+      target: { value: "Sensitive backend docs" },
+    });
+    fireEvent.click(screen.getByText(/保存|Save/));
+
+    await waitFor(() => {
+      expect(onUpdateSpace).toHaveBeenCalledWith("sp_backend", {
+        name: "Backend Core",
+        description: "Sensitive backend docs",
+        default_sensitivity: "confidential",
+        default_chunk_max_chars: 1200,
+        default_chunk_overlap_chars: 150,
+      });
+    });
+  });
 });

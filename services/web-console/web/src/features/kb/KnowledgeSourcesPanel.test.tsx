@@ -217,4 +217,125 @@ describe("KnowledgeSourcesPanel", () => {
       }),
     );
   });
+
+  it("edits an existing source with sitemap options via updateKBSource", async () => {
+    vi.spyOn(api, "fetchKBSources").mockResolvedValue([sampleSource]);
+    vi.spyOn(api, "fetchKBSyncJobs").mockResolvedValue([]);
+    const updateSpy = vi.spyOn(api, "updateKBSource").mockResolvedValue({
+      ...sampleSource,
+      name: "Official Sitemap",
+      config: {
+        mode: "sitemap",
+        url: "https://docs.example.com/sitemap.xml",
+        url_prefix: "https://docs.example.com/guide/",
+        max_pages: 80,
+      },
+      enabled: false,
+    });
+
+    render(
+      <I18nProvider>
+        <KnowledgeSourcesPanel
+          spaces={sampleSpaces}
+          scopes={["docs"]}
+          selectedSpaceId="sp_docs"
+          selectedFolderId=""
+          canWrite
+        />
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText("Official Site")).toBeTruthy();
+    fireEvent.click(screen.getByText(/编辑|Edit/));
+
+    const kindSelect = screen.getByLabelText(/来源类型|Source Kind/) as HTMLSelectElement;
+    expect(kindSelect.disabled).toBe(true);
+
+    fireEvent.change(screen.getByPlaceholderText(/官方文档站点|Official Docs/), {
+      target: { value: "Official Sitemap" },
+    });
+    fireEvent.change(screen.getByLabelText(/抓取模式|Fetch Mode/), {
+      target: { value: "sitemap" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("https://docs.example.com/sitemap.xml"), {
+      target: { value: "https://docs.example.com/sitemap.xml" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("https://docs.example.com/guide/"), {
+      target: { value: "https://docs.example.com/guide/" },
+    });
+    fireEvent.change(screen.getByLabelText(/最大页数|Max Pages/), {
+      target: { value: "80" },
+    });
+    fireEvent.click(screen.getByLabelText(/启用定时同步|Enable scheduled sync/));
+
+    fireEvent.click(screen.getByText(/保存修改|Save Changes/));
+
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    expect(updateSpy).toHaveBeenCalledWith(
+      "src_1",
+      expect.objectContaining({
+        name: "Official Sitemap",
+        config: {
+          mode: "sitemap",
+          url: "https://docs.example.com/sitemap.xml",
+          url_prefix: "https://docs.example.com/guide/",
+          max_pages: 80,
+        },
+        enabled: false,
+      }),
+    );
+  });
+
+  it("parses comma-separated GitHub extensions when creating a GitHub source", async () => {
+    vi.spyOn(api, "fetchKBSources").mockResolvedValue([]);
+    vi.spyOn(api, "fetchKBSyncJobs").mockResolvedValue([]);
+    const createSpy = vi.spyOn(api, "createKBSource").mockResolvedValue({
+      ...sampleSource,
+      kind: "github",
+      name: "Docs Repo",
+      config: { owner: "acme", repo: "docs", branch: "main", path_prefix: "", extensions: [".md", ".txt"] },
+    });
+
+    render(
+      <I18nProvider>
+        <KnowledgeSourcesPanel
+          spaces={sampleSpaces}
+          scopes={["docs"]}
+          selectedSpaceId="sp_docs"
+          selectedFolderId=""
+          canWrite
+        />
+      </I18nProvider>,
+    );
+
+    await screen.findByText(/暂无已配置的数据源|No ingest sources/);
+    fireEvent.click(screen.getByText(/新建数据源|New Source/));
+    fireEvent.change(screen.getByPlaceholderText(/官方文档站点|Official Docs/), {
+      target: { value: "Docs Repo" },
+    });
+    fireEvent.change(screen.getByLabelText(/来源类型|Source Kind/), {
+      target: { value: "github" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("owner/repo"), {
+      target: { value: "acme/docs" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(".md, .txt, .rst"), {
+      target: { value: ".md, .txt , " },
+    });
+    fireEvent.click(screen.getByText(/创建数据源|Create Source/));
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "github",
+        config: {
+          owner: "acme",
+          repo: "docs",
+          branch: "main",
+          path_prefix: "",
+          extensions: [".md", ".txt"],
+        },
+      }),
+    );
+  });
 });
