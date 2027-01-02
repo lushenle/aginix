@@ -146,8 +146,8 @@ export function SearchPage() {
 
   useEffect(() => {
     setSelectedFolderPrefix("");
+    setSpaceFolders([]);
     if (!selectedSpaceId) {
-      setSpaceFolders([]);
       return;
     }
     let cancelled = false;

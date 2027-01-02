@@ -52,6 +52,7 @@ export function KnowledgeSpacesSidebar({
   const [editingSpaceId, setEditingSpaceId] = useState<string | null>(null);
   const [editSpaceName, setEditSpaceName] = useState("");
   const [editSpaceDesc, setEditSpaceDesc] = useState("");
+  const [savingSpaceId, setSavingSpaceId] = useState<string | null>(null);
 
   const [creatingFolderParent, setCreatingFolderParent] = useState<string | null | undefined>(
     undefined,
@@ -72,15 +73,19 @@ export function KnowledgeSpacesSidebar({
 
   const submitEditSpace = async (space: KnowledgeSpaceRecord) => {
     const clean = editSpaceName.trim();
-    if (!clean || !onUpdateSpace) return;
-    await onUpdateSpace(space.space_id, {
-      name: clean,
-      description: editSpaceDesc.trim(),
-      default_sensitivity: space.default_sensitivity,
-      default_chunk_max_chars: space.default_chunk_max_chars ?? undefined,
-      default_chunk_overlap_chars: space.default_chunk_overlap_chars ?? undefined,
-    });
-    setEditingSpaceId(null);
+    if (!clean || !onUpdateSpace || savingSpaceId !== null) return;
+    setSavingSpaceId(space.space_id);
+    try {
+      await onUpdateSpace(space.space_id, {
+        name: clean,
+        description: editSpaceDesc.trim(),
+      });
+      setEditingSpaceId((current) => (current === space.space_id ? null : current));
+    } catch {
+      // Keep edit form open with user's draft so they can retry.
+    } finally {
+      setSavingSpaceId(null);
+    }
   };
 
   const submitCreateFolder = async () => {
@@ -190,15 +195,17 @@ export function KnowledgeSpacesSidebar({
                 <div className="flex justify-end gap-1">
                   <button
                     type="button"
+                    disabled={savingSpaceId !== null}
                     onClick={() => void submitEditSpace(sp)}
-                    className="rounded bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-indigo-500"
+                    className="rounded bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
                   >
                     {t("kb.saveSpace")}
                   </button>
                   <button
                     type="button"
+                    disabled={savingSpaceId !== null}
                     onClick={() => setEditingSpaceId(null)}
-                    className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600"
+                    className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 disabled:opacity-50"
                   >
                     ×
                   </button>
@@ -223,13 +230,14 @@ export function KnowledgeSpacesSidebar({
                 {canWrite && onUpdateSpace && (
                   <button
                     type="button"
+                    disabled={savingSpaceId !== null}
                     aria-label={t("kb.editSpace")}
                     onClick={() => {
                       setEditingSpaceId(sp.space_id);
                       setEditSpaceName(sp.name);
                       setEditSpaceDesc(sp.description ?? "");
                     }}
-                    className="rounded p-0.5 text-slate-400 hover:text-indigo-600"
+                    className="rounded p-0.5 text-slate-400 hover:text-indigo-600 disabled:opacity-40"
                   >
                     <Pencil className="h-3 w-3" />
                   </button>

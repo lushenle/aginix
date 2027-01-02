@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -111,13 +112,32 @@ func (h *Handler) handleCreateKnowledgeSpace(c *gin.Context) {
 	c.JSON(http.StatusCreated, created)
 }
 
+type optionalInt struct {
+	Set   bool
+	Value *int
+}
+
+func (o *optionalInt) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		o.Value = nil
+		return nil
+	}
+	var v int
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	o.Value = &v
+	return nil
+}
+
 type updateSpaceRequest struct {
-	TenantID                 string `json:"tenant_id"`
-	Name                     string `json:"name"`
-	Description              string `json:"description"`
-	DefaultSensitivity       string `json:"default_sensitivity"`
-	DefaultChunkMaxChars     *int   `json:"default_chunk_max_chars"`
-	DefaultChunkOverlapChars *int   `json:"default_chunk_overlap_chars"`
+	TenantID                 string      `json:"tenant_id"`
+	Name                     string      `json:"name"`
+	Description              string      `json:"description"`
+	DefaultSensitivity       string      `json:"default_sensitivity"`
+	DefaultChunkMaxChars     optionalInt `json:"default_chunk_max_chars"`
+	DefaultChunkOverlapChars optionalInt `json:"default_chunk_overlap_chars"`
 }
 
 func (h *Handler) handleUpdateKnowledgeSpace(c *gin.Context) {
@@ -149,8 +169,10 @@ func (h *Handler) handleUpdateKnowledgeSpace(c *gin.Context) {
 		Name:                     req.Name,
 		Description:              req.Description,
 		DefaultSensitivity:       req.DefaultSensitivity,
-		DefaultChunkMaxChars:     req.DefaultChunkMaxChars,
-		DefaultChunkOverlapChars: req.DefaultChunkOverlapChars,
+		DefaultChunkMaxChars:     req.DefaultChunkMaxChars.Value,
+		DefaultChunkOverlapChars: req.DefaultChunkOverlapChars.Value,
+		ClearDefaultChunkMax:     req.DefaultChunkMaxChars.Set && req.DefaultChunkMaxChars.Value == nil,
+		ClearDefaultChunkOverlap: req.DefaultChunkOverlapChars.Set && req.DefaultChunkOverlapChars.Value == nil,
 	}, allowedScopes)
 	if err != nil {
 		writeKnowledgeSpaceError(c, err)

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -66,6 +66,9 @@ export function KnowledgeSourcesPanel({
 
   const [createOpen, setCreateOpen] = useState(false);
   const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
+  const [editingOriginalSpaceId, setEditingOriginalSpaceId] = useState<string | null>(null);
+  const [editingOriginalDataScope, setEditingOriginalDataScope] = useState<string | null>(null);
+  const formSessionRef = useRef(0);
   const [kind, setKind] = useState<IngestSourceKind>("web_url");
   const [name, setName] = useState("");
   const [targetSpaceId, setTargetSpaceId] = useState(selectedSpaceId || spaces[0]?.space_id || "");
@@ -129,6 +132,8 @@ export function KnowledgeSourcesPanel({
 
   const resetSourceForm = () => {
     setEditingSourceId(null);
+    setEditingOriginalSpaceId(null);
+    setEditingOriginalDataScope(null);
     setKind("web_url");
     setName("");
     setTargetSpaceId(selectedSpaceId || spaces[0]?.space_id || "");
@@ -151,6 +156,8 @@ export function KnowledgeSourcesPanel({
   };
 
   const openCreateSource = () => {
+    if (creating) return;
+    formSessionRef.current += 1;
     if (createOpen && !editingSourceId) {
       setCreateOpen(false);
       return;
@@ -160,8 +167,12 @@ export function KnowledgeSourcesPanel({
   };
 
   const openEditSource = (src: IngestSourceRecord) => {
+    if (creating) return;
+    formSessionRef.current += 1;
     const cfg = src.config ?? {};
     setEditingSourceId(src.source_id);
+    setEditingOriginalSpaceId(src.space_id);
+    setEditingOriginalDataScope(src.data_scope);
     setKind(src.kind);
     setName(src.name);
     setTargetSpaceId(src.space_id);
@@ -190,6 +201,7 @@ export function KnowledgeSourcesPanel({
   const handleSubmitSource = async (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !targetSpaceId) return;
+    const sessionAtSubmit = formSessionRef.current;
     setCreating(true);
     setErrorMsg(null);
     setNoticeMsg(null);
@@ -233,9 +245,22 @@ export function KnowledgeSourcesPanel({
         config = ghCfg;
       }
       if (editingSourceId) {
+        const spaceChanged = targetSpaceId !== editingOriginalSpaceId;
+        let resolvedScope: string | undefined;
+        if (spaceChanged) {
+          const matchedSpace = spaces.find((s) => s.space_id === targetSpaceId);
+          if (!matchedSpace) {
+            setErrorMsg(t("kb.errorGeneric", { code: "space_not_found" }));
+            return;
+          }
+          resolvedScope = matchedSpace.data_scope;
+        } else {
+          resolvedScope = editingOriginalDataScope ?? undefined;
+        }
         await updateKBSource(editingSourceId, {
           space_id: targetSpaceId,
-          data_scope: resolveScopeForSpace(targetSpaceId),
+          data_scope: resolvedScope,
+          target_folder_id: spaceChanged ? "" : undefined,
           name: name.trim(),
           config,
           credentials: kind === "github" && ghToken.trim() ? ghToken.trim() : undefined,
@@ -266,8 +291,10 @@ export function KnowledgeSourcesPanel({
           enabled: sourceEnabled,
         });
       }
-      setCreateOpen(false);
-      resetSourceForm();
+      if (formSessionRef.current === sessionAtSubmit) {
+        setCreateOpen(false);
+        resetSourceForm();
+      }
       await loadAll();
     } catch (err) {
       const code = err instanceof ApiError ? err.code : "network_error";
@@ -478,8 +505,9 @@ export function KnowledgeSourcesPanel({
             {canWrite && (
               <button
                 type="button"
+                disabled={creating}
                 onClick={openCreateSource}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>{t("kb.sourcesNew")}</span>
@@ -511,6 +539,12 @@ export function KnowledgeSourcesPanel({
                 onChange={(e) => setTargetSpaceId(e.target.value)}
                 className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
               >
+                {editingOriginalSpaceId &&
+                  !spaces.some((s) => s.space_id === editingOriginalSpaceId) && (
+                    <option value={editingOriginalSpaceId}>
+                      {editingOriginalSpaceId} ({editingOriginalDataScope ?? ""})
+                    </option>
+                  )}
                 {spaces.map((s) => (
                   <option key={s.space_id} value={s.space_id}>
                     {s.name} ({s.data_scope})
@@ -718,11 +752,13 @@ export function KnowledgeSourcesPanel({
               </label>
               <button
                 type="button"
+                disabled={creating}
                 onClick={() => {
+                  formSessionRef.current += 1;
                   setCreateOpen(false);
                   resetSourceForm();
                 }}
-                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
                 {t("kb.sourcesJobCancel")}
               </button>
@@ -774,8 +810,9 @@ export function KnowledgeSourcesPanel({
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
+                          disabled={creating}
                           onClick={() => openEditSource(src)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                         >
                           <Pencil className="h-3 w-3" />
                           <span>{t("kb.sourcesEdit")}</span>

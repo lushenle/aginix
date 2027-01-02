@@ -338,4 +338,66 @@ describe("KnowledgeSourcesPanel", () => {
       }),
     );
   });
+
+  it("preserves original data_scope for sources outside filtered spaces and clears target_folder_id when moving spaces", async () => {
+    const opsSource: IngestSourceRecord = {
+      ...sampleSource,
+      source_id: "src_ops",
+      space_id: "sp_ops",
+      data_scope: "ops",
+      target_folder_id: "fld_ops_1",
+      name: "Ops Runbook",
+    };
+    vi.spyOn(api, "fetchKBSources").mockResolvedValue([opsSource]);
+    vi.spyOn(api, "fetchKBSyncJobs").mockResolvedValue([]);
+    const updateSpy = vi.spyOn(api, "updateKBSource").mockResolvedValue(opsSource);
+
+    render(
+      <I18nProvider>
+        <KnowledgeSourcesPanel
+          spaces={sampleSpaces}
+          scopes={["docs", "ops"]}
+          selectedSpaceId="sp_docs"
+          selectedFolderId=""
+          canWrite
+        />
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText("Ops Runbook")).toBeTruthy();
+    fireEvent.click(screen.getByText(/编辑|Edit/));
+
+    // 1. Renaming without changing space preserves original data_scope ("ops") and does not clear folder.
+    fireEvent.change(screen.getByPlaceholderText(/官方文档站点|Official Docs/), {
+      target: { value: "Ops Runbook v2" },
+    });
+    fireEvent.click(screen.getByText(/保存修改|Save Changes/));
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      "src_ops",
+      expect.objectContaining({
+        space_id: "sp_ops",
+        data_scope: "ops",
+        target_folder_id: undefined,
+        name: "Ops Runbook v2",
+      }),
+    );
+
+    // 2. Moving to sp_docs updates data_scope to "docs" and explicitly clears target_folder_id with "".
+    fireEvent.click(screen.getByText(/编辑|Edit/));
+    const spaceSelects = screen.getAllByLabelText(/目标业务域|Target Space/);
+    fireEvent.change(spaceSelects[0], {
+      target: { value: "sp_docs" },
+    });
+    fireEvent.click(screen.getByText(/保存修改|Save Changes/));
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(2));
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      "src_ops",
+      expect.objectContaining({
+        space_id: "sp_docs",
+        data_scope: "docs",
+        target_folder_id: "",
+      }),
+    );
+  });
 });

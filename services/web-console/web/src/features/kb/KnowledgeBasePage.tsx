@@ -960,6 +960,7 @@ export function KnowledgeBasePage() {
               } catch (err) {
                 const code = err instanceof ApiError ? err.code : "network_error";
                 setErrorBanner(t("kb.errorGeneric", { code }));
+                throw err;
               }
             }}
             onDeleteSpace={async (spaceId) => {

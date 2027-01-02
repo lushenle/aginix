@@ -97,7 +97,7 @@ describe("KnowledgeSpacesSidebar", () => {
     });
   });
 
-  it("edits a confidential space while preserving default_sensitivity and chunk settings", async () => {
+  it("edits a space by sending only name and description and keeps draft on save error", async () => {
     const onUpdateSpace = vi.fn().mockResolvedValue(undefined);
     const confidentialSpace: KnowledgeSpaceRecord = {
       ...sampleSpaces[1],
@@ -142,10 +142,20 @@ describe("KnowledgeSpacesSidebar", () => {
       expect(onUpdateSpace).toHaveBeenCalledWith("sp_backend", {
         name: "Backend Core",
         description: "Sensitive backend docs",
-        default_sensitivity: "confidential",
-        default_chunk_max_chars: 1200,
-        default_chunk_overlap_chars: 150,
       });
     });
+
+    // When save rejects, draft remains open for retry.
+    onUpdateSpace.mockRejectedValueOnce(new Error("save_failed"));
+    const editButtonsRetry = screen.getAllByRole("button", { name: /编辑业务域|Edit Space/ });
+    fireEvent.click(editButtonsRetry[1]);
+    fireEvent.change(screen.getByPlaceholderText(/业务域名称|Space name/), {
+      target: { value: "Draft Name" },
+    });
+    fireEvent.click(screen.getByText(/保存|Save/));
+    await waitFor(() => expect(onUpdateSpace).toHaveBeenCalledTimes(2));
+    expect((screen.getByPlaceholderText(/业务域名称|Space name/) as HTMLInputElement).value).toBe(
+      "Draft Name",
+    );
   });
 });

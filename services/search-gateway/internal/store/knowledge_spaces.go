@@ -49,6 +49,8 @@ type KnowledgeSpaceRecord struct {
 	DefaultSensitivity       string    `json:"default_sensitivity"`
 	DefaultChunkMaxChars     *int      `json:"default_chunk_max_chars,omitempty"`
 	DefaultChunkOverlapChars *int      `json:"default_chunk_overlap_chars,omitempty"`
+	ClearDefaultChunkMax     bool      `json:"-"`
+	ClearDefaultChunkOverlap bool      `json:"-"`
 	Revision                 int64     `json:"revision"`
 	DocumentCount            int64     `json:"document_count"`
 	FolderCount              int64     `json:"folder_count"`
@@ -415,11 +417,11 @@ func (s *PostgresStore) UpdateKnowledgeSpace(ctx context.Context, rec KnowledgeS
 		if strings.TrimSpace(rec.DefaultSensitivity) == "" {
 			rec.DefaultSensitivity = existing.DefaultSensitivity
 		}
-		if rec.DefaultChunkMaxChars == nil && existing.DefaultChunkMaxChars.Valid {
+		if !rec.ClearDefaultChunkMax && rec.DefaultChunkMaxChars == nil && existing.DefaultChunkMaxChars.Valid {
 			v := int(existing.DefaultChunkMaxChars.Int32)
 			rec.DefaultChunkMaxChars = &v
 		}
-		if rec.DefaultChunkOverlapChars == nil && existing.DefaultChunkOverlapChars.Valid {
+		if !rec.ClearDefaultChunkOverlap && rec.DefaultChunkOverlapChars == nil && existing.DefaultChunkOverlapChars.Valid {
 			v := int(existing.DefaultChunkOverlapChars.Int32)
 			rec.DefaultChunkOverlapChars = &v
 		}

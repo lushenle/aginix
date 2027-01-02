@@ -732,4 +732,103 @@ describe("Search Workspace Phase 1 Contracts", () => {
       folder_path_prefix: "/postgres",
     });
   });
+
+  it("clears previous space folders immediately on space switch and omits stale folder_path_prefix when folder fetch fails", async () => {
+    let capturedBody: Record<string, unknown> | null = null;
+    server.use(
+      http.get("/api/kb/spaces", () =>
+        HttpResponse.json({
+          items: [
+            {
+              space_id: "sp_a",
+              tenant_id: "tenant-alpha",
+              data_scope: "docs",
+              name: "Space A",
+              description: "",
+              is_default: false,
+              default_sensitivity: "internal",
+              revision: 1,
+              document_count: 1,
+              folder_count: 1,
+              created_at: "2027-01-02T00:00:00Z",
+              updated_at: "2027-01-02T00:00:00Z",
+            },
+            {
+              space_id: "sp_b",
+              tenant_id: "tenant-alpha",
+              data_scope: "docs",
+              name: "Space B",
+              description: "",
+              is_default: false,
+              default_sensitivity: "internal",
+              revision: 1,
+              document_count: 1,
+              folder_count: 0,
+              created_at: "2027-01-02T00:00:00Z",
+              updated_at: "2027-01-02T00:00:00Z",
+            },
+          ],
+        }),
+      ),
+      http.get("/api/kb/spaces/sp_a/folders", () =>
+        HttpResponse.json({
+          items: [
+            {
+              folder_id: "fld_a",
+              tenant_id: "tenant-alpha",
+              space_id: "sp_a",
+              parent_id: null,
+              name: "postgres",
+              path: "/postgres",
+              depth: 1,
+              document_count: 1,
+              created_at: "2027-01-02T00:00:00Z",
+              updated_at: "2027-01-02T00:00:00Z",
+            },
+          ],
+        }),
+      ),
+      http.get("/api/kb/spaces/sp_b/folders", () =>
+        HttpResponse.json({ error: "unavailable" }, { status: 503 }),
+      ),
+      http.post("/api/search", async ({ request }) => {
+        capturedBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({
+          request_id: "req-space-switch-1",
+          trace_id: "0123456789abcdef0123456789abcdef",
+          hits: [],
+          answer: null,
+          citations: [],
+          grounding: "grounded",
+          status: "completed",
+          stop_reason: "target_reached",
+          error: null,
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderConsole("/search", "zh-CN");
+
+    const input = await screen.findByLabelText("查询内容");
+    await user.click(screen.getByRole("button", { name: /高级预算参数/ }));
+
+    const spaceSelect = await screen.findByLabelText("业务域与目录");
+    await user.selectOptions(spaceSelect, "sp_a");
+    const folderSelect = await screen.findByLabelText("目录路径前缀（可选）");
+    await user.selectOptions(folderSelect, "/postgres");
+
+    // Switch to Space B (folders fail -> folder selector disappears and no stale prefix is sent).
+    await user.selectOptions(spaceSelect, "sp_b");
+    await waitFor(() => {
+      expect(screen.queryByLabelText("目录路径前缀（可选）")).toBeNull();
+    });
+
+    await user.type(input, "space b query");
+    await user.click(screen.getByRole("button", { name: "开始检索" }));
+
+    await waitFor(() => expect(capturedBody).not.toBeNull());
+    expect(capturedBody).toMatchObject({ space_id: "sp_b" });
+    expect(capturedBody!.folder_path_prefix).toBeUndefined();
+  });
 });

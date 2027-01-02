@@ -103,6 +103,7 @@ export function TenantsPage() {
   const canReadApiKeys = hasPermission("policy:read") || hasPermission("tenant:read");
   const canReadOidc = hasPermission("policy:read") || hasPermission("ops:read");
   const canWriteOidc = hasPermission("policy:write");
+  const canReadAudit = hasPermission("audit:read");
 
   const [activeTab, setActiveTab] = useState<"overview" | "api-keys" | "oidc">("overview");
 
@@ -937,12 +938,14 @@ export function TenantsPage() {
                   </td>
                   <td className="px-3 py-2.5 text-right">
                     <div className="inline-flex items-center gap-1.5">
-                      <Link
-                        to="/audit?kind=mutation"
-                        className="rounded-lg border border-slate-200 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        {t("tenants.viewAudit")}
-                      </Link>
+                      {canReadAudit && (
+                        <Link
+                          to="/audit?kind=mutation"
+                          className="rounded-lg border border-slate-200 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                        >
+                          {t("tenants.viewAudit")}
+                        </Link>
+                      )}
                       {canWritePlatform && !cpUnavailable && (
                       rec.status === "active" ? (
                         <button
@@ -1441,12 +1444,14 @@ export function TenantsPage() {
                         </td>
                         <td className="px-3 py-2.5 text-right">
                           <div className="inline-flex items-center gap-1.5">
-                            <Link
-                              to="/audit?kind=mutation"
-                              className="rounded-lg border border-slate-200 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                            >
-                              {t("tenants.viewAudit")}
-                            </Link>
+                            {canReadAudit && (
+                              <Link
+                                to="/audit?kind=mutation"
+                                className="rounded-lg border border-slate-200 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                              >
+                                {t("tenants.viewAudit")}
+                              </Link>
+                            )}
                           {canWrite && !cpUnavailable && k.status === "active" && (
                             <div className="inline-flex items-center gap-1.5">
                               <button
