@@ -26,6 +26,8 @@
      up -d
    ```
 
+   > **可选 `ingest` profile 说明**：`docker-compose.observability.yml` 默认挂载空的 `ingest-agent` 抓取目标列表，避免未启用 `--profile ingest` 时触发 `IngestAgentDown` 误报。本地同时启用 `--profile ingest` 时，请在环境变量中设置 `PROMETHEUS_INGEST_TARGETS_FILE=./deploy/observability/targets/ingest-agent.enabled.yml`（生产 `docker-compose.prod.yml` 已默认挂载启用文件）。
+
 3. 本地访问端点：
    - Grafana：`http://127.0.0.1:3000/d/aginix-overview`
    - Prometheus：`http://127.0.0.1:9090`

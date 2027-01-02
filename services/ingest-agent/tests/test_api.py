@@ -24,6 +24,12 @@ class TestIngestAgentAPI(unittest.TestCase):
     def test_auth_and_health(self) -> None:
         self.assertEqual(self.client.get("/healthz").status_code, 200)
         self.assertEqual(self.client.get("/readyz").status_code, 200)
+        m = self.client.get("/metrics")
+        self.assertEqual(m.status_code, 200)
+        self.assertIn("python_gc_collections_total", m.text)
+        self.assertIn("python_info", m.text)
+        self.assertIn("python_threads_active", m.text)
+        self.assertIn("ingest_agent_sync_jobs_total", m.text)
         self.assertEqual(self.client.get("/v1/sources?tenant_id=t1").status_code, 401)
         self.assertEqual(
             self.client.get("/v1/sources?tenant_id=t1", headers={"Authorization": "Bearer wrong"}).status_code,
@@ -182,6 +188,53 @@ class TestIngestAgentAPI(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertNotEqual(status, "queued")
+
+    def test_cancel_records_cancelled_metric_once_and_finish_job_rejects_stale_transition(self) -> None:
+        hdrs = {"Authorization": "Bearer ingest-secret-key"}
+        r_src = self.client.post(
+            "/v1/sources?data_scopes=docs",
+            headers=hdrs,
+            json={
+                "tenant_id": "t1",
+                "space_id": "sp_1",
+                "data_scope": "docs",
+                "kind": "web_url",
+                "name": "CancelMetricTest",
+                "config": {"mode": "single", "url": "https://docs.example.com/a"},
+            },
+        )
+        self.assertEqual(r_src.status_code, 201)
+        sid = r_src.json()["source_id"]
+
+        r_sync = self.client.post(f"/v1/sources/{sid}/sync?tenant_id=t1&data_scopes=docs", headers=hdrs)
+        self.assertIn(r_sync.status_code, (200, 202))
+        jid = r_sync.json()["job_id"]
+
+        # Cancel succeeds -> cancelled counter increments by 1.
+        r_cancel = self.client.post(f"/v1/sync-jobs/{jid}/cancel?tenant_id=t1&data_scopes=docs", headers=hdrs)
+        self.assertEqual(r_cancel.status_code, 200)
+        # Duplicate cancel fails with 404 -> must not increment again.
+        r_dup = self.client.post(f"/v1/sync-jobs/{jid}/cancel?tenant_id=t1&data_scopes=docs", headers=hdrs)
+        self.assertEqual(r_dup.status_code, 404)
+
+        m_text = self.client.get("/metrics").text
+        self.assertIn('ingest_agent_sync_jobs_total{status="cancelled"} 1.0', m_text)
+
+        # Direct store.finish_job on an already cancelled or wrong-lease job must return False.
+        self.assertFalse(
+            self.store.finish_job(
+                jid,
+                "completed",
+                added=0,
+                updated=0,
+                skipped=0,
+                deleted=0,
+                failed=0,
+                llm_degraded=0,
+                error_code=None,
+                lease_owner="worker-1",
+            )
+        )
 
 if __name__ == "__main__":
     unittest.main()

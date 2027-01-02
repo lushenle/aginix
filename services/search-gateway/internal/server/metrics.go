@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/common/expfmt"
 
 	"aginix/search-gateway/internal/store"
@@ -135,6 +136,10 @@ type Metrics struct {
 // NewMetrics allocates an isolated Prometheus registry and registers all gateway metrics.
 func NewMetrics() *Metrics {
 	reg := prometheus.NewRegistry()
+	reg.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
 
 	httpRequests := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "search_gateway_http_requests_total",

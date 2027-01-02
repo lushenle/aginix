@@ -10,6 +10,7 @@ from app.crypto import SecretBox, build_credential_aad
 from app.extractors.base import DocumentExtractor
 from app.extractors.deterministic import DeterministicExtractor
 from app.extractors.llm import OpenAILLMExtractor
+from app.metrics import IngestMetrics
 from app.models import IngestSourceRecord, SyncJobRecord, SyncStatus
 from app.safe_http import SafeHTTPClient
 from app.sink import SearchGatewaySink
@@ -30,11 +31,13 @@ class SyncWorker:
         lease_ttl_secs: int = 60,
         poll_secs: float = 2.0,
         scheduler_poll_secs: float = 30.0,
+        metrics: IngestMetrics | None = None,
     ) -> None:
         self._store = store
         self._sink = sink
         self._http = http
         self._secret_box = secret_box
+        self._metrics = metrics
         self._worker_id = worker_id or f"ingest-{socket.gethostname()}"
         self._lease_ttl_secs = lease_ttl_secs
         self._poll_secs = poll_secs
@@ -67,13 +70,22 @@ class SyncWorker:
     def _worker_loop(self, wid: str) -> None:
         while not self._stop.is_set():
             try:
-                job = self._store.claim_next_job(wid, self._lease_ttl_secs)
+                job = self._store.claim_next_job(
+                    wid,
+                    self._lease_ttl_secs,
+                    on_exhausted=self._record_exhausted_failures,
+                )
                 if job is not None:
                     self.execute_job(job)
                     continue
             except Exception:
                 pass
             self._stop.wait(self._poll_secs)
+
+    def _record_exhausted_failures(self, count: int) -> None:
+        if self._metrics is not None:
+            for _ in range(count):
+                self._metrics.record_job_finished("failed")
 
     def _decrypt(self, ciphertext: str, source: IngestSourceRecord, field: str) -> str:
         if not ciphertext or self._secret_box is None:
@@ -100,29 +112,35 @@ class SyncWorker:
         return False, f"unsupported kind: {source.kind}"
 
     def execute_job(self, job: SyncJobRecord) -> None:
+        if self._metrics is not None:
+            self._metrics.inc_active_jobs()
         stop_hb = threading.Event()
         lease_lost = threading.Event()
         hb_thread: threading.Thread | None = None
-        if job.lease_owner:
-            interval = max(1.0, self._lease_ttl_secs / 3.0)
-
-            def _heartbeat() -> None:
-                while not stop_hb.wait(interval):
-                    try:
-                        if not self._store.renew_job_lease(job.job_id, job.lease_owner or "", self._lease_ttl_secs):
-                            lease_lost.set()
-                            break
-                    except Exception:
-                        pass
-
-            hb_thread = threading.Thread(target=_heartbeat, daemon=True)
-            hb_thread.start()
-
+        hb_started = False
         added = updated = skipped = deleted = failed = llm_degraded = 0
         try:
+            if job.lease_owner:
+                interval = max(1.0, self._lease_ttl_secs / 3.0)
+
+                def _heartbeat() -> None:
+                    while not stop_hb.wait(interval):
+                        try:
+                            if not self._store.renew_job_lease(
+                                job.job_id, job.lease_owner or "", self._lease_ttl_secs
+                            ):
+                                lease_lost.set()
+                                break
+                        except Exception:
+                            pass
+
+                hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+                hb_thread.start()
+                hb_started = True
+
             source = self._store.get_source(job.tenant_id, job.source_id, None)
             if source is None:
-                self._store.finish_job(
+                accepted = self._store.finish_job(
                     job.job_id,
                     "failed",
                     added=0,
@@ -134,6 +152,8 @@ class SyncWorker:
                     error_code="source_not_found",
                     lease_owner=job.lease_owner,
                 )
+                if accepted and self._metrics is not None:
+                    self._metrics.record_job_finished("failed")
                 return
 
             existing_docs = self._sink.list_source_documents(
@@ -225,7 +245,7 @@ class SyncWorker:
                 err_code = "partial_sync_errors"
             if lease_lost.is_set():
                 return
-            self._store.finish_job(
+            accepted = self._store.finish_job(
                 job.job_id,
                 status,
                 added=added,
@@ -237,10 +257,19 @@ class SyncWorker:
                 error_code=err_code,
                 lease_owner=job.lease_owner,
             )
+            if accepted and self._metrics is not None:
+                self._metrics.record_job_finished(
+                    status,
+                    added=added,
+                    updated=updated,
+                    skipped=skipped,
+                    deleted=deleted,
+                    failed=failed,
+                )
         except Exception:
             if lease_lost.is_set():
                 return
-            self._store.finish_job(
+            accepted = self._store.finish_job(
                 job.job_id,
                 "failed",
                 added=added,
@@ -252,7 +281,20 @@ class SyncWorker:
                 error_code="sync_execution_failed",
                 lease_owner=job.lease_owner,
             )
+            if accepted and self._metrics is not None:
+                self._metrics.record_job_finished(
+                    "failed",
+                    added=added,
+                    updated=updated,
+                    skipped=skipped,
+                    deleted=deleted,
+                    failed=failed + 1,
+                )
         finally:
-            stop_hb.set()
-            if hb_thread is not None:
-                hb_thread.join(timeout=1.0)
+            try:
+                stop_hb.set()
+                if hb_started and hb_thread is not None:
+                    hb_thread.join(timeout=1.0)
+            finally:
+                if self._metrics is not None:
+                    self._metrics.dec_active_jobs()

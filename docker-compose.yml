@@ -5,6 +5,10 @@ services:
       - redis-server
       - --appendonly
       - "yes"
+      - --maxmemory
+      - ${AGINIX_REDIS_MAXMEMORY:-96mb}
+      - --maxmemory-policy
+      - noeviction
       - --requirepass
       - ${AGINIX_REDIS_PASSWORD:-local-dev-redis-password}
     healthcheck:

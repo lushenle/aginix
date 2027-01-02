@@ -54,3 +54,50 @@ groups:
         annotations:
           summary: "Aginix telemetry exporter is dropping spans due to backpressure"
           description: "Check OTLP collector or PostgreSQL trace_spans ingestion throughput."
+
+  - name: aginix-infrastructure-alerts
+    rules:
+      - alert: RedisDown
+        expr: redis_up == 0 or up{job="redis"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis or redis-exporter is down"
+          description: "Verify redis and redis-exporter container health, memory usage, and password auth."
+
+      - alert: RedisHighMemoryUsage
+        expr: redis_memory_max_bytes > 0 and (redis_memory_used_bytes / redis_memory_max_bytes) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis memory utilization exceeded 85%"
+          description: "Inspect key eviction, session TTLs, and quota key cardinality."
+
+      - alert: PostgresDown
+        expr: pg_up == 0 or up{job="postgres"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL or postgres-exporter is down"
+          description: "Verify postgres and postgres-exporter container health, disk space, and connections."
+
+      - alert: PostgresHighConnections
+        expr: sum(pg_stat_database_numbackends) > 80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL active connections exceeded 80"
+          description: "Inspect search-gateway, ingest-agent, and idle-in-transaction sessions."
+
+      - alert: IngestAgentDown
+        expr: up{job="ingest-agent"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Python ingest-agent scrape target is down"
+          description: "Check ingest-agent container logs and /readyz healthcheck."

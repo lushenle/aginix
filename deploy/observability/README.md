@@ -26,6 +26,8 @@ This directory contains the local observability stack (OpenTelemetry Collector, 
      up -d
    ```
 
+   > **Optional `ingest` profile**: `docker-compose.observability.yml` mounts an empty `ingest-agent` scrape target list by default so deployments without `--profile ingest` do not trigger false `IngestAgentDown` alerts. When starting locally with `--profile ingest`, also set `PROMETHEUS_INGEST_TARGETS_FILE=./deploy/observability/targets/ingest-agent.enabled.yml` (production `docker-compose.prod.yml` mounts the enabled file automatically).
+
 3. Local endpoints:
    - Grafana: `http://127.0.0.1:3000/d/aginix-overview`
    - Prometheus: `http://127.0.0.1:9090`

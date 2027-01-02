@@ -32,6 +32,7 @@ services:
     volumes:
       - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./deploy/observability/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
+      - ${PROMETHEUS_INGEST_TARGETS_FILE:-./deploy/observability/targets/ingest-agent.disabled.yml}:/etc/prometheus/targets/ingest-agent.yml:ro
       - ./deploy/docker/certs:/certs:ro
     ports:
       - "9090:9090"
@@ -51,6 +52,33 @@ services:
     depends_on:
       - prometheus
       - tempo
+    restart: unless-stopped
+
+  redis-exporter:
+    profiles: ["observability"]
+    image: oliver006/redis_exporter:v1.67.0-alpine
+    environment:
+      REDIS_ADDR: "redis://redis:6379"
+      REDIS_PASSWORD: ${AGINIX_REDIS_PASSWORD:-local-dev-redis-password}
+    depends_on:
+      redis:
+        condition: service_healthy
+    mem_limit: 48m
+    cpus: "0.2"
+    restart: unless-stopped
+
+  postgres-exporter:
+    profiles: ["observability"]
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    environment:
+      DATA_SOURCE_URI: "postgres:5432/${POSTGRES_DB:-aginix}?sslmode=disable"
+      DATA_SOURCE_USER: ${POSTGRES_USER:-aginix}
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:-local-dev-pg-password}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 48m
+    cpus: "0.2"
     restart: unless-stopped
 
 volumes:

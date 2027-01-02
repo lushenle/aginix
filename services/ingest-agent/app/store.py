@@ -6,7 +6,7 @@ import secrets
 import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any, Iterator, Protocol
+from typing import Any, Callable, Iterator, Protocol
 
 from app.models import IngestSourceRecord, SyncJobRecord, SyncStatus, SyncTrigger
 
@@ -104,7 +104,13 @@ class IngestStore(Protocol):
         allowed_scopes: list[str] | None = None,
     ) -> bool: ...
     def enqueue_due_scheduled_sources(self, now: datetime | None = None) -> int: ...
-    def claim_next_job(self, worker_id: str, lease_ttl_secs: int) -> SyncJobRecord | None: ...
+    def claim_next_job(
+        self,
+        worker_id: str,
+        lease_ttl_secs: int,
+        *,
+        on_exhausted: Callable[[int], None] | None = None,
+    ) -> SyncJobRecord | None: ...
     def renew_job_lease(self, job_id: str, worker_id: str, lease_ttl_secs: int) -> bool: ...
     def finish_job(
         self,
@@ -119,7 +125,7 @@ class IngestStore(Protocol):
         llm_degraded: int,
         error_code: str | None,
         lease_owner: str | None = None,
-    ) -> None: ...
+    ) -> bool: ...
 
 
 class InMemoryIngestStore:
@@ -262,8 +268,16 @@ class InMemoryIngestStore:
                 enqueued += 1
         return enqueued
 
-    def claim_next_job(self, worker_id: str, lease_ttl_secs: int) -> SyncJobRecord | None:
+    def claim_next_job(
+        self,
+        worker_id: str,
+        lease_ttl_secs: int,
+        *,
+        on_exhausted: Callable[[int], None] | None = None,
+    ) -> SyncJobRecord | None:
         now = _now()
+        exhausted = 0
+        claimed_job: SyncJobRecord | None = None
         with self._lock:
             for j in self._jobs.values():
                 if (
@@ -277,6 +291,7 @@ class InMemoryIngestStore:
                     j.lease_expires_at = None
                     j.updated_at = now
                     j.finished_at = now
+                    exhausted += 1
             candidates = [
                 j
                 for j in self._jobs.values()
@@ -286,16 +301,18 @@ class InMemoryIngestStore:
                 )
                 and j.attempt < j.max_attempts
             ]
-            if not candidates:
-                return None
-            candidates.sort(key=lambda j: j.created_at or now)
-            j = candidates[0]
-            j.status = "running"
-            j.lease_owner = worker_id
-            j.lease_expires_at = now + timedelta(seconds=lease_ttl_secs)
-            j.attempt += 1
-            j.updated_at = now
-            return j
+            if candidates:
+                candidates.sort(key=lambda j: j.created_at or now)
+                j = candidates[0]
+                j.status = "running"
+                j.lease_owner = worker_id
+                j.lease_expires_at = now + timedelta(seconds=lease_ttl_secs)
+                j.attempt += 1
+                j.updated_at = now
+                claimed_job = j
+        if exhausted > 0 and on_exhausted is not None:
+            on_exhausted(exhausted)
+        return claimed_job
 
     def renew_job_lease(self, job_id: str, worker_id: str, lease_ttl_secs: int) -> bool:
         now = _now()
@@ -320,14 +337,15 @@ class InMemoryIngestStore:
         llm_degraded: int,
         error_code: str | None,
         lease_owner: str | None = None,
-    ) -> None:
+    ) -> bool:
         now = _now()
         with self._lock:
             j = self._jobs.get(job_id)
             if j is None:
-                return
+                return False
             if lease_owner is not None and (j.status != "running" or j.lease_owner != lease_owner):
-                return
+                return False
+            accepted = j.status != "cancelled"
             if j.status != "cancelled":
                 j.status = status
             j.added_docs = added
@@ -347,6 +365,7 @@ class InMemoryIngestStore:
                 s.last_sync_status = j.status
                 s.last_sync_error = error_code
                 s.updated_at = now
+            return accepted
 
 
 class PostgresIngestStore:
@@ -729,9 +748,17 @@ class PostgresIngestStore:
             conn.commit()
         return enqueued
 
-    def claim_next_job(self, worker_id: str, lease_ttl_secs: int) -> SyncJobRecord | None:
+    def claim_next_job(
+        self,
+        worker_id: str,
+        lease_ttl_secs: int,
+        *,
+        on_exhausted: Callable[[int], None] | None = None,
+    ) -> SyncJobRecord | None:
+        exhausted = 0
+        result: SyncJobRecord | None = None
         with self._connect() as conn:
-            conn.execute(
+            ex_cur = conn.execute(
                 """
                 UPDATE ingest_sync_jobs
                 SET status='failed', last_error_code='lease_exhausted',
@@ -740,6 +767,7 @@ class PostgresIngestStore:
                   AND attempt >= max_attempts
                 """
             )
+            exhausted = max(0, ex_cur.rowcount or 0)
             row = conn.execute(
                 """
                 SELECT job_id FROM ingest_sync_jobs
@@ -750,24 +778,25 @@ class PostgresIngestStore:
                 LIMIT 1
                 """
             ).fetchone()
-            if not row:
-                conn.commit()
-                return None
-            job_id = row[0]
-            claimed = conn.execute(
-                """
-                UPDATE ingest_sync_jobs
-                SET status='running', lease_owner=%s, lease_expires_at=NOW() + (%s * INTERVAL '1 second'),
-                    attempt=attempt+1, updated_at=NOW()
-                WHERE job_id=%s
-                RETURNING job_id, source_id, tenant_id, trigger, status, added_docs, updated_docs,
-                          skipped_docs, deleted_docs, failed_docs, llm_degraded_docs, last_error_code,
-                          lease_owner, lease_expires_at, attempt, max_attempts, created_at, updated_at, finished_at
-                """,
-                (worker_id, lease_ttl_secs, job_id),
-            ).fetchone()
+            if row:
+                job_id = row[0]
+                claimed = conn.execute(
+                    """
+                    UPDATE ingest_sync_jobs
+                    SET status='running', lease_owner=%s, lease_expires_at=NOW() + (%s * INTERVAL '1 second'),
+                        attempt=attempt+1, updated_at=NOW()
+                    WHERE job_id=%s
+                    RETURNING job_id, source_id, tenant_id, trigger, status, added_docs, updated_docs,
+                              skipped_docs, deleted_docs, failed_docs, llm_degraded_docs, last_error_code,
+                              lease_owner, lease_expires_at, attempt, max_attempts, created_at, updated_at, finished_at
+                    """,
+                    (worker_id, lease_ttl_secs, job_id),
+                ).fetchone()
+                result = self._row_to_job(claimed) if claimed else None
             conn.commit()
-            return self._row_to_job(claimed) if claimed else None
+        if exhausted > 0 and on_exhausted is not None:
+            on_exhausted(exhausted)
+        return result
 
     def renew_job_lease(self, job_id: str, worker_id: str, lease_ttl_secs: int) -> bool:
         with self._connect() as conn:
@@ -795,7 +824,7 @@ class PostgresIngestStore:
         llm_degraded: int,
         error_code: str | None,
         lease_owner: str | None = None,
-    ) -> None:
+    ) -> bool:
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -831,3 +860,4 @@ class PostgresIngestStore:
                     (row[1], error_code, row[0]),
                 )
             conn.commit()
+            return bool(row) and str(row[1]) == status
