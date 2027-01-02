@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -152,6 +153,9 @@ func ValidateTraceSpan(in TraceSpanRecord) (TraceSpanRecord, error) {
 	}
 	if len(in.RequestID) > 128 || len(in.TenantFP) > 128 {
 		return TraceSpanRecord{}, fmt.Errorf("%w: request_id/tenant_fp exceeds 128 chars", ErrInvalidControlPlaneInput)
+	}
+	if in.HTTPStatus != nil && (*in.HTTPStatus < math.MinInt32 || *in.HTTPStatus > math.MaxInt32) {
+		return TraceSpanRecord{}, fmt.Errorf("%w: http_status out of int32 range", ErrInvalidControlPlaneInput)
 	}
 	switch in.SpanKind {
 	case "", "internal", "server", "client", "producer", "consumer":

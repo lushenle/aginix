@@ -18,6 +18,7 @@ GitHub Actions 工作流（`.github/workflows/ci.yml`）是本仓库的权威自
 | 静态分析 | Clippy 零告警 | `CARGO_NET_OFFLINE=true cargo clippy --all-targets --all-features -- -D warnings` |
 | Release 编译 | 优化产物在锁定依赖图下编译通过 | `CARGO_NET_OFFLINE=true cargo build --release` |
 | Diff 卫生检查 | 无尾随空白或补丁损坏 | `git diff --check` |
+| Go Search Gateway `sqlc` 漂移检查 | 使用 `sqlc@v1.32.0` 重新生成后，`internal/store/db` 下无修改、删除或新增未跟踪文件 | `cd services/search-gateway && sqlc generate && test -z "$(git status --porcelain internal/store/db)"` |
 | Go Search Gateway 与部署脚本检查 | `gofmt`、`go vet`、竞态测试、构建、`--check-config` 与 `bash -n deploy/docker/*.sh` 全部通过 | `cd services/search-gateway && gofmt -l . && go vet ./... && go test -race ./... && go build ./cmd/search-gateway` |
 | Web Console BFF 与 SPA 检查 | BFF 格式/静态/竞态测试/构建与 SPA Lint/类型/单测/构建全部通过 | `cd services/web-console/bff && go vet ./... && go test -race ./...` 与 `cd services/web-console/web && npm run lint && npm run typecheck && npm test && npm run build` |
 | Kubernetes 清单渲染 | `base`、`overlays`、独立 `db-migrate` Job 与 `addons` 全部渲染清洁 | `kubectl kustomize deploy/k8s/{base,overlays/staging,overlays/prod,jobs/db-migrate,addons/*}` |

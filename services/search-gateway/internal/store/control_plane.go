@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -690,8 +691,8 @@ func ValidateAndNormalizeTenantPolicy(rec TenantPolicyRecord) (TenantPolicyRecor
 		{"max_candidates", rec.MaxCandidates},
 		{"max_limit", rec.MaxLimit},
 	} {
-		if opt.val != nil && *opt.val < 1 {
-			return TenantPolicyRecord{}, fmt.Errorf("%w: %s must be >= 1", ErrInvalidControlPlaneInput, opt.name)
+		if opt.val != nil && (*opt.val < 1 || *opt.val > math.MaxInt32) {
+			return TenantPolicyRecord{}, fmt.Errorf("%w: %s must be in 1..=%d", ErrInvalidControlPlaneInput, opt.name, math.MaxInt32)
 		}
 	}
 	if rec.MaxSensitivity == "" {
