@@ -88,6 +88,29 @@ class TestGitHubConnector(unittest.TestCase):
                 conn.fetch(bad_cfg)
         self.assertFalse(called)
 
+    def test_rejects_malformed_blob_sha_without_requesting_escaped_path(self) -> None:
+        blob_called = False
+        tree_payload = {
+            "truncated": False,
+            "tree": [{"type": "blob", "path": "docs/a.md", "sha": "../../user/emails?x=1"}],
+        }
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            nonlocal blob_called
+            if "/git/trees/" in str(req.url):
+                return httpx.Response(200, text=json.dumps(tree_payload))
+            blob_called = True
+            return httpx.Response(200, text="{}")
+
+        http = SafeHTTPClient(
+            resolver=lambda h, p: ["140.82.121.6"],
+            transport=httpx.MockTransport(handler),
+        )
+        res = GitHubConnector(http).fetch({"owner": "lushenle", "repo": "aginix", "branch": "main"})
+        self.assertFalse(blob_called)
+        self.assertEqual(len(res.items), 0)
+        self.assertEqual(len(res.errors), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

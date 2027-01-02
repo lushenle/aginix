@@ -352,57 +352,72 @@ class InMemoryIngestStore:
 class PostgresIngestStore:
     """PostgreSQL store using independent tables and FOR UPDATE SKIP LOCKED job claims."""
 
-    def __init__(self, database_url: str, *, max_pool_size: int = 6) -> None:
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        max_pool_size: int = 6,
+        acquire_timeout_secs: float = 10.0,
+    ) -> None:
         import psycopg
 
         self._dsn = database_url
         self._psycopg = psycopg
-        self._pool: queue.LifoQueue[Any] = queue.LifoQueue(maxsize=max(1, max_pool_size))
+        pool_limit = max(1, max_pool_size)
+        self._acquire_timeout_secs = max(0.1, acquire_timeout_secs)
+        self._pool: queue.LifoQueue[Any] = queue.LifoQueue(maxsize=pool_limit)
+        self._sem = threading.BoundedSemaphore(pool_limit)
         with self._connect() as conn:
             conn.execute(INGEST_SCHEMA_DDL)
             conn.commit()
 
     @contextmanager
     def _connect(self) -> Iterator[Any]:
+        if not self._sem.acquire(timeout=self._acquire_timeout_secs):
+            raise TimeoutError("postgres connection pool exhausted")
         conn = None
-        try:
-            conn = self._pool.get_nowait()
-            if getattr(conn, "closed", False):
-                conn = None
-        except queue.Empty:
-            conn = None
-        if conn is None:
-            conn = self._psycopg.connect(self._dsn)
         broken = False
         try:
-            yield conn
-        except Exception:
-            broken = True
             try:
-                conn.rollback()
+                conn = self._pool.get_nowait()
+                if getattr(conn, "closed", False):
+                    conn = None
+            except queue.Empty:
+                conn = None
+            try:
+                if conn is None:
+                    conn = self._psycopg.connect(self._dsn)
+                yield conn
             except Exception:
-                pass
-            raise
+                broken = True
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                raise
         finally:
-            if not broken and not getattr(conn, "closed", False):
-                try:
-                    # Ensure read-only SELECTs never return a connection in `idle in transaction` state.
-                    conn.rollback()
-                except Exception:
-                    broken = True
-            if broken or getattr(conn, "closed", False):
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            else:
-                try:
-                    self._pool.put_nowait(conn)
-                except queue.Full:
+            if conn is not None:
+                if not broken and not getattr(conn, "closed", False):
+                    try:
+                        # Ensure read-only SELECTs never return a connection in `idle in transaction` state.
+                        conn.rollback()
+                    except Exception:
+                        broken = True
+                if broken or getattr(conn, "closed", False):
                     try:
                         conn.close()
                     except Exception:
                         pass
+                else:
+                    try:
+                        self._pool.put_nowait(conn)
+                    except queue.Full:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            self._sem.release()
 
     def close(self) -> None:
         while True:

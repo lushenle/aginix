@@ -416,6 +416,7 @@ fn hmac_sha256_key32(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
 }
 
 /// Produces a deterministic keyed `HMAC-SHA256` trace fingerprint (`h:<32-hex>`) using `key`.
+#[cfg(test)]
 pub(crate) fn redact_identifier_with_key(value: &str, key: &[u8; 32]) -> String {
     let digest = hmac_sha256_key32(key, value.as_bytes());
     format!("h:{}", audit_hex_encode(&digest[..16]))
@@ -461,10 +462,15 @@ pub(crate) fn redact_query_identifier(value: &str) -> String {
     redact_identifier_in_domain("query", value)
 }
 
+pub(crate) fn redact_tool_identifier(value: &str) -> String {
+    redact_identifier_in_domain("tool", value)
+}
+
 /// Produces a cluster-consistent, non-content trace identifier for sensitive strings.
 ///
 /// This is for correlation and redaction, not authentication or authorization. The original
 /// value must never be emitted alongside the identifier.
+#[cfg(test)]
 pub(crate) fn redact_identifier(value: &str) -> String {
     let key = *REDACTION_KEY
         .read()
@@ -2300,12 +2306,17 @@ mod tests {
         let subj_fp = super::redact_subject_identifier(plain);
         let tenant_fp = super::redact_tenant_identifier(plain);
         let query_fp = super::redact_query_identifier(plain);
+        let tool_fp = super::redact_tool_identifier(plain);
         assert_ne!(doc_fp, subj_fp);
         assert_ne!(doc_fp, tenant_fp);
         assert_ne!(doc_fp, query_fp);
+        assert_ne!(doc_fp, tool_fp);
         assert_ne!(subj_fp, tenant_fp);
         assert_ne!(subj_fp, query_fp);
+        assert_ne!(subj_fp, tool_fp);
         assert_ne!(tenant_fp, query_fp);
+        assert_ne!(tenant_fp, tool_fp);
+        assert_ne!(query_fp, tool_fp);
     }
 
     #[test]

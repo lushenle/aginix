@@ -484,10 +484,9 @@ impl ServerRuntimeAssembly {
                                     || handler_for_hook.is_static_provider(&rec.provider_id)
                                     || rec.provider_id.eq_ignore_ascii_case("github")
                                     || rec.allowed_hosts.is_empty()
-                                    || !rec
-                                        .allowed_hosts
-                                        .iter()
-                                        .all(|h| is_public_dynamic_provider_host(h))
+                                    || !rec.allowed_hosts.iter().all(|h| {
+                                        crate::http_clients::is_public_dynamic_provider_host(h)
+                                    })
                                 {
                                     continue;
                                 }
@@ -521,7 +520,8 @@ impl ServerRuntimeAssembly {
                                     max_parameter_bytes: 512,
                                     clock_skew: Duration::from_secs(60),
                                 };
-                                let Ok(transport) = ReqwestOidcTransport::new(&cfg) else {
+                                let Ok(transport) = ReqwestOidcTransport::new_public_only(&cfg)
+                                else {
                                     continue;
                                 };
                                 let Ok(flow) = OidcAuthFlow::new(
@@ -936,7 +936,7 @@ fn assemble_core(config: &ServerConfig, secrets: EnvFileSecretProvider) -> Resul
                         || !rec
                             .allowed_hosts
                             .iter()
-                            .all(|h| is_public_dynamic_provider_host(h))
+                            .all(|h| crate::http_clients::is_public_dynamic_provider_host(h))
                     {
                         continue;
                     }
@@ -948,9 +948,9 @@ fn assemble_core(config: &ServerConfig, secrets: EnvFileSecretProvider) -> Resul
                     ) else {
                         continue;
                     };
-                    let Ok(sender) =
-                        ReqwestOpenAiHttpSender::new_production(rec.allowed_hosts.clone())
-                    else {
+                    let Ok(sender) = ReqwestOpenAiHttpSender::new_production_public_only(
+                        rec.allowed_hosts.clone(),
+                    ) else {
                         continue;
                     };
                     let sender = assembly_for_hook.openai(sender);
@@ -1423,63 +1423,6 @@ fn sidecar_lock_path(path: &Path) -> PathBuf {
     PathBuf::from(lock)
 }
 
-fn is_public_dynamic_provider_host(raw: &str) -> bool {
-    let h = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    if h.is_empty() {
-        return false;
-    }
-    let unwrapped = h.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = unwrapped.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                let octets = v4.octets();
-                let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
-                let is_reserved = octets[0] >= 240 || octets[0] == 0;
-                !(v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_multicast()
-                    || v4.is_broadcast()
-                    || v4.is_unspecified()
-                    || is_cgnat
-                    || is_reserved)
-            }
-            std::net::IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped() {
-                    return is_public_dynamic_provider_host(&mapped.to_string());
-                }
-                let seg0 = v6.segments()[0];
-                let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                !(v6.is_loopback()
-                    || v6.is_multicast()
-                    || v6.is_unspecified()
-                    || is_unique_local
-                    || is_link_local)
-            }
-        };
-    }
-    if matches!(
-        h.as_str(),
-        "localhost" | "localhost.localdomain" | "metadata.google.internal" | "metadata.goog"
-    ) {
-        return false;
-    }
-    if [
-        ".local",
-        ".internal",
-        ".localhost",
-        ".svc",
-        ".cluster.local",
-    ]
-    .iter()
-    .any(|suffix| h.ends_with(suffix))
-    {
-        return false;
-    }
-    h.contains('.')
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1498,12 +1441,16 @@ mod tests {
             "api.aginix.svc.cluster.local",
         ] {
             assert!(
-                !super::is_public_dynamic_provider_host(blocked),
+                !crate::http_clients::is_public_dynamic_provider_host(blocked),
                 "expected {blocked} to be blocked"
             );
         }
-        assert!(super::is_public_dynamic_provider_host("api.deepseek.com"));
-        assert!(super::is_public_dynamic_provider_host("api.openai.com"));
+        assert!(crate::http_clients::is_public_dynamic_provider_host(
+            "api.deepseek.com"
+        ));
+        assert!(crate::http_clients::is_public_dynamic_provider_host(
+            "api.openai.com"
+        ));
     }
 
     use super::*;

@@ -67,8 +67,8 @@ data:
 
 全部敏感凭据均通过只读 Secret 卷挂载至 `/run/secrets/`，严禁写入 ConfigMap 或 Git 仓库。注意：
 
-- `aginix_search_api_key`、`aginix_audit_api_key` 与 `aginix_control_plane_api_key` **三者必须互不相同**（`search-gateway` 启动强制校验）。
-- 7 组 32 字节对称密钥（`oauth_state_hmac.key`、`oauth_state_aes.key`、`oauth_session_hmac.key`、`oauth_session_aes.key`、`audit_redaction_hmac.key`、`aginix_api_key_hmac.key`、`web_console_cookie_aes.key`）必须为 **互不相同的 64 位十六进制编码（32 字节）**；其中 `aginix_api_key_hmac.key` 由 `aginix-server` 与 `search-gateway` 共同挂载用于 `agx_` 租户 API Key HMAC-SHA256 校验。
+- `aginix_search_api_key`、`aginix_audit_api_key`、`aginix_control_plane_api_key` 与 `ingest_agent_api_key` **四者必须互不相同**（`search-gateway` 启动强制校验前三个密钥隔离）。
+- 8 组 32 字节对称密钥（`oauth_state_hmac.key`、`oauth_state_aes.key`、`oauth_session_hmac.key`、`oauth_session_aes.key`、`audit_redaction_hmac.key`、`aginix_api_key_hmac.key`、`web_console_cookie_aes.key`、`ingest_agent_secret_aes.key`）必须为 **互不相同的 64 位十六进制编码（32 字节）**；其中 `aginix_api_key_hmac.key` 由 `aginix-server` 与 `search-gateway` 共同挂载用于 `agx_` 租户 API Key HMAC-SHA256 校验。
 - 可选能力凭据：若在 `deploy/k8s/base/configmap-server.yaml` 中启用 `[reranker]` 或 `[[oidc.providers]]`（例如 `provider_id = "okta"`），需在 `aginix-secrets` 中补充对应的 `aginix_rerank_api_key`、`oidc_okta_client_secret` 键，并取消注释 `deploy/k8s/base/deployment-aginix-server.yaml` 中 `volumes[name=secrets].secret.items` 对应的挂载项，使其分别挂载至 `/run/secrets/aginix_rerank_api_key` 与 `/run/secrets/oidc_okta_client_secret`。
 
 ```bash
@@ -88,6 +88,8 @@ kubectl -n aginix create secret generic aginix-secrets \
   --from-literal=audit_redaction_hmac.key="$(openssl rand -hex 32)" \
   --from-literal=aginix_api_key_hmac.key="$(openssl rand -hex 32)" \
   --from-literal=web_console_cookie_aes.key="$(openssl rand -hex 32)" \
+  --from-literal=ingest_agent_api_key="$(openssl rand -hex 24)" \
+  --from-literal=ingest_agent_secret_aes.key="$(openssl rand -hex 32)" \
   --from-literal=database_url="postgresql://aginix@postgres.database.svc.cluster.local:5432/aginix?sslmode=require" \
   --from-literal=postgres_password="REPLACE_WITH_POSTGRES_PASSWORD"
 

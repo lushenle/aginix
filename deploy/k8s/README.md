@@ -61,8 +61,8 @@ On **Envoy Gateway**, apply the equivalent single-hop `X-Forwarded-*` rewrite po
 
 All credentials mount read-only under `/run/secrets/`. Enforce strict key isolation:
 
-- `aginix_search_api_key`, `aginix_audit_api_key`, and `aginix_control_plane_api_key` **must be distinct**.
-- All seven 32-byte symmetric keys (`oauth_state_hmac.key`, `oauth_state_aes.key`, `oauth_session_hmac.key`, `oauth_session_aes.key`, `audit_redaction_hmac.key`, `aginix_api_key_hmac.key`, `web_console_cookie_aes.key`) **must be distinct 64-hex values**. `aginix_api_key_hmac.key` is shared between `aginix-server` and `search-gateway` for `agx_` API key verification.
+- `aginix_search_api_key`, `aginix_audit_api_key`, `aginix_control_plane_api_key`, and `ingest_agent_api_key` **must be distinct**.
+- All eight 32-byte symmetric keys (`oauth_state_hmac.key`, `oauth_state_aes.key`, `oauth_session_hmac.key`, `oauth_session_aes.key`, `audit_redaction_hmac.key`, `aginix_api_key_hmac.key`, `web_console_cookie_aes.key`, `ingest_agent_secret_aes.key`) **must be distinct 64-hex values**. `aginix_api_key_hmac.key` is shared between `aginix-server` and `search-gateway` for `agx_` API key verification.
 - Optional `[reranker]` / `[[oidc.providers]]`: add `aginix_rerank_api_key` / `oidc_okta_client_secret` to `aginix-secrets` and uncomment the matching `secret.items` entries in `deploy/k8s/base/deployment-aginix-server.yaml`.
 
 ```bash
@@ -81,6 +81,8 @@ kubectl -n aginix create secret generic aginix-secrets \
   --from-literal=audit_redaction_hmac.key="$(openssl rand -hex 32)" \
   --from-literal=aginix_api_key_hmac.key="$(openssl rand -hex 32)" \
   --from-literal=web_console_cookie_aes.key="$(openssl rand -hex 32)" \
+  --from-literal=ingest_agent_api_key="$(openssl rand -hex 24)" \
+  --from-literal=ingest_agent_secret_aes.key="$(openssl rand -hex 32)" \
   --from-literal=database_url="postgresql://aginix@postgres.database.svc.cluster.local:5432/aginix?sslmode=require" \
   --from-literal=postgres_password="REPLACE_WITH_POSTGRES_PASSWORD"
 

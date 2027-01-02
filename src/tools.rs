@@ -7,7 +7,7 @@ use std::{
 
 use rand::RngCore;
 
-use crate::observability::{redact_identifier, AuditDecision};
+use crate::observability::{redact_tool_identifier, AuditDecision};
 use crate::{
     AginixError, AuditDurability, AuditEvent, AuditEventKind, AuditFailurePolicy, AuditOutcome,
     AuditSink, Budget, NoopAuditSink, NoopTraceSink, OperationalMetrics, PolicyContext, Result,
@@ -817,7 +817,7 @@ fn safe_tool_name(name: &str) -> String {
     {
         name.to_owned()
     } else {
-        redact_identifier(name)
+        redact_tool_identifier(name)
     }
 }
 

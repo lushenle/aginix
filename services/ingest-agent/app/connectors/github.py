@@ -14,6 +14,7 @@ from app.safe_http import SafeHTTPClient
 MAX_GITHUB_FILES = 500
 _OWNER_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
+_BLOB_SHA_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
 class GitHubConnector:
@@ -153,7 +154,13 @@ class GitHubConnector:
                 )
                 continue
 
-            blob_url = f"{self._api_base}/repos/{owner}/{repo}/git/blobs/{sha}"
+            if not _BLOB_SHA_RE.match(sha) or sha in {".", ".."} or ".." in sha:
+                errors.append(f"{rel_path}: invalid blob sha")
+                continue
+            blob_url = (
+                f"{self._api_base}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+                f"/git/blobs/{quote(sha, safe='')}"
+            )
             try:
                 blob_resp = self._http.get(blob_url, headers=hdrs)
                 if blob_resp.status_code < 200 or blob_resp.status_code >= 300:

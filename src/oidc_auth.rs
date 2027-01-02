@@ -1219,6 +1219,7 @@ pub trait OidcTransport: Send + Sync {
 pub struct ReqwestOidcTransport {
     client: reqwest::Client,
     allowed_hosts: Vec<String>,
+    public_dns_only: bool,
 }
 
 impl fmt::Debug for ReqwestOidcTransport {
@@ -1233,6 +1234,25 @@ impl fmt::Debug for ReqwestOidcTransport {
 impl ReqwestOidcTransport {
     /// Builds a hardened HTTPS OIDC transport for `config`.
     pub fn new(config: &OidcProviderConfig) -> Result<Self> {
+        Self::new_internal(config, false)
+    }
+
+    /// Builds a hardened HTTPS OIDC transport for dynamically configured providers, enforcing
+    /// public external hosts and blocking DNS rebinding to private, loopback, or metadata IPs.
+    pub(crate) fn new_public_only(config: &OidcProviderConfig) -> Result<Self> {
+        if !config
+            .allowed_hosts
+            .iter()
+            .all(|h| crate::http_clients::is_public_dynamic_provider_host(h))
+        {
+            return Err(AginixError::InvalidRequest(
+                "dynamic OIDC provider requires public external allowed_hosts".into(),
+            ));
+        }
+        Self::new_internal(config, true)
+    }
+
+    fn new_internal(config: &OidcProviderConfig, public_dns_only: bool) -> Result<Self> {
         config.validate()?;
         let mut builder = reqwest::Client::builder()
             .no_proxy()
@@ -1252,7 +1272,16 @@ impl ReqwestOidcTransport {
         Ok(Self {
             client,
             allowed_hosts: config.allowed_hosts.clone(),
+            public_dns_only,
         })
+    }
+
+    async fn client_for_url(&self, url: &str, timeout: Duration) -> Result<reqwest::Client> {
+        if self.public_dns_only {
+            crate::http_clients::build_public_pinned_https_client(url, None, timeout).await
+        } else {
+            Ok(self.client.clone())
+        }
     }
 
     async fn read_bounded(
@@ -1300,8 +1329,8 @@ impl OidcTransport for ReqwestOidcTransport {
         Box::pin(async move {
             let parsed =
                 validate_https_allowed_url(discovery_url, &self.allowed_hosts, "OIDC discovery")?;
-            let response = self
-                .client
+            let client = self.client_for_url(parsed.as_str(), timeout).await?;
+            let response = client
                 .get(parsed)
                 .header(reqwest::header::ACCEPT, "application/json")
                 .timeout(timeout)
@@ -1325,8 +1354,8 @@ impl OidcTransport for ReqwestOidcTransport {
     ) -> BoxFuture<'a, Result<JwksDocument>> {
         Box::pin(async move {
             let parsed = validate_https_allowed_url(jwks_uri, &self.allowed_hosts, "OIDC JWKS")?;
-            let response = self
-                .client
+            let client = self.client_for_url(parsed.as_str(), timeout).await?;
+            let response = client
                 .get(parsed)
                 .header(reqwest::header::ACCEPT, "application/json")
                 .timeout(timeout)
@@ -1361,8 +1390,8 @@ impl OidcTransport for ReqwestOidcTransport {
                 form_encode(&request.redirect_uri),
                 form_encode(&request.code_verifier),
             );
-            let response = self
-                .client
+            let client = self.client_for_url(parsed.as_str(), timeout).await?;
+            let response = client
                 .post(parsed)
                 .header(
                     reqwest::header::CONTENT_TYPE,

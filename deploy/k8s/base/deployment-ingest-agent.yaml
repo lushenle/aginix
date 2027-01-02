@@ -45,23 +45,28 @@ spec:
             - name: INGEST_AGENT_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: aginix-ingest-agent-secrets
-                  key: api_key
+                  name: aginix-secrets
+                  key: ingest_agent_api_key
             - name: INGEST_AGENT_SECRET_AES_KEY
               valueFrom:
                 secretKeyRef:
-                  name: aginix-ingest-agent-secrets
-                  key: secret_aes_key
+                  name: aginix-secrets
+                  key: ingest_agent_secret_aes.key
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: aginix-ingest-agent-secrets
+                  name: aginix-secrets
                   key: database_url
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: aginix-secrets
+                  key: postgres_password
             - name: AGINIX_SEARCH_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: aginix-gateway-secrets
-                  key: search_api_key
+                  name: aginix-secrets
+                  key: aginix_search_api_key
           volumeMounts:
             - name: internal-ca
               mountPath: /etc/ingest-agent/certs
