@@ -87,6 +87,7 @@ class DeterministicExtractor:
         if item.content_type == "html":
             parser = _CleanHTMLParser()
             parser.feed(item.content)
+            parser.close()
             title = (
                 " ".join(parser.h1_parts).strip()
                 or " ".join(parser.title_parts).strip()

@@ -804,7 +804,7 @@ export const zhCN = {
   "kb.sourcesGithubRepo": "仓库 (owner/repo)",
   "kb.sourcesGithubBranch": "分支",
   "kb.sourcesGithubPath": "子目录过滤（可选）",
-  "kb.sourcesGithubToken": "GitHub Token（私有仓库可选，加密存储）",
+  "kb.sourcesGithubToken": "GitHub Token（公共仓库可选，私有仓库必填，加密存储）",
   "kb.sourcesSchedule": "同步频率",
   "kb.sourcesScheduleManual": "仅手动触发",
   "kb.sourcesSchedule1h": "每 1 小时",

@@ -35,7 +35,11 @@ pub(crate) fn sanitize_https_source_url(raw: Option<String>) -> Option<String> {
     if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
-    let rest = trimmed.strip_prefix("https://")?;
+    let prefix = trimmed.get(..8)?;
+    if !prefix.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &trimmed[8..];
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     if host.is_empty() {
         return None;

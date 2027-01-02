@@ -32,6 +32,10 @@ class OpenAILLMExtractor:
         if not self._endpoint or not self._model or not self._api_key:
             base.llm_degraded = True
             return base
+        if len(base.content) > _MAX_LLM_INPUT_CHARS:
+            # Preserve full deterministic content rather than silently truncating via LLM.
+            base.llm_degraded = True
+            return base
 
         prompt = (
             "Clean noise from the document below and return strict JSON with keys: "
@@ -69,13 +73,16 @@ class OpenAILLMExtractor:
             if not isinstance(parsed, dict):
                 base.llm_degraded = True
                 return base
-            clean_title = str(parsed.get("title") or base.title).strip()[:200]
-            clean_body = str(parsed.get("content") or "").strip()
+            raw_title = parsed.get("title")
+            clean_title = (raw_title.strip()[:200] if isinstance(raw_title, str) and raw_title.strip() else base.title)
+            raw_body = parsed.get("content")
+            clean_body = raw_body.strip() if isinstance(raw_body, str) else ""
             if not clean_body:
                 base.llm_degraded = True
                 return base
             meta = dict(base.metadata)
-            summary = str(parsed.get("summary") or "").strip()
+            raw_summary = parsed.get("summary")
+            summary = raw_summary.strip() if isinstance(raw_summary, str) else ""
             if summary:
                 meta["summary"] = summary[:400]
             tags = parsed.get("tags")

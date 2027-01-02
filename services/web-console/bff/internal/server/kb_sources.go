@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -157,6 +158,8 @@ func (h *Handler) handleKBUploadBatch(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "data_scope_forbidden"})
 		return
 	}
+	// Allow batch/ZIP uploads up to 65s instead of being cut off by the default 15s HTTP write timeout.
+	_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(65 * time.Second))
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBatchUploadBodyBytes)
 	mr, err := c.Request.MultipartReader()
 	if err != nil {

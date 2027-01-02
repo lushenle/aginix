@@ -136,11 +136,12 @@ class SafeHTTPClient:
             client_kwargs["transport"] = self._transport
 
         with httpx.Client(**client_kwargs) as client:
+            cur_headers = dict(headers) if headers else None
             for hop in range(self.max_redirects + 1):
                 with client.stream(
                     method,
                     current_url,
-                    headers=headers,
+                    headers=cur_headers,
                     json=json_body if hop == 0 else None,
                 ) as resp:
                     if resp.status_code in {301, 302, 303, 307, 308}:
@@ -149,8 +150,20 @@ class SafeHTTPClient:
                             raise UnsafeURLError("redirect missing Location header")
                         if hop >= self.max_redirects:
                             raise UnsafeURLError("too many redirects")
+                        prev_parts = urlsplit(current_url)
                         next_url = urljoin(current_url, loc)
                         current_url, _ = validate_public_https_url(next_url, resolver=self._resolver)
+                        next_parts = urlsplit(current_url)
+                        if cur_headers and (
+                            prev_parts.scheme.lower() != next_parts.scheme.lower()
+                            or (prev_parts.hostname or "").lower() != (next_parts.hostname or "").lower()
+                            or (prev_parts.port or 443) != (next_parts.port or 443)
+                        ):
+                            cur_headers = {
+                                k: v
+                                for k, v in cur_headers.items()
+                                if k.lower() not in {"authorization", "cookie", "proxy-authorization"}
+                            }
                         if resp.status_code == 303:
                             method = "GET"
                         continue

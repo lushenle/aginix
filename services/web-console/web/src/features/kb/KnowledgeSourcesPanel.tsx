@@ -152,7 +152,8 @@ export function KnowledgeSourcesPanel({
       await createKBSource({
         space_id: targetSpaceId,
         data_scope: resolveScopeForSpace(targetSpaceId),
-        target_folder_id: selectedFolderId || null,
+        target_folder_id:
+          targetSpaceId === selectedSpaceId && selectedFolderId ? selectedFolderId : null,
         kind,
         name: name.trim(),
         config,
@@ -245,7 +246,8 @@ export function KnowledgeSourcesPanel({
         files: batchFiles,
         dataScope: resolveScopeForSpace(batchSpaceId),
         spaceId: batchSpaceId,
-        folderId: selectedFolderId || undefined,
+        folderId:
+          batchSpaceId === selectedSpaceId && selectedFolderId ? selectedFolderId : undefined,
       });
       setBatchResult(res);
       setBatchFiles([]);

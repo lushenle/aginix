@@ -52,7 +52,9 @@ def decode_aes_key(raw: str) -> bytes:
     cleaned = raw.strip()
     if len(cleaned) == 64:
         try:
-            return bytes.fromhex(cleaned)
+            decoded_hex = bytes.fromhex(cleaned)
+            if len(decoded_hex) == 32:
+                return decoded_hex
         except ValueError:
             pass
     decoded = base64.b64decode(cleaned, validate=True)

@@ -821,7 +821,8 @@ pub(crate) fn parse_search_request(
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 None
-            } else if trimmed.len() > 512 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+            } else if trimmed.chars().count() > 512 || trimmed.bytes().any(|b| b.is_ascii_control())
+            {
                 return Err(AginixError::InvalidRequest(
                     "folder_path_prefix must be <= 512 chars without control characters".into(),
                 ));

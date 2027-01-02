@@ -116,27 +116,24 @@ class SyncWorker:
             hb_thread = threading.Thread(target=_heartbeat, daemon=True)
             hb_thread.start()
 
-        source = self._store.get_source(job.tenant_id, job.source_id, None)
-        if source is None:
-            stop_hb.set()
-            if hb_thread is not None:
-                hb_thread.join(timeout=1.0)
-            self._store.finish_job(
-                job.job_id,
-                "failed",
-                added=0,
-                updated=0,
-                skipped=0,
-                deleted=0,
-                failed=0,
-                llm_degraded=0,
-                error_code="source_not_found",
-                lease_owner=job.lease_owner,
-            )
-            return
-
         added = updated = skipped = deleted = failed = llm_degraded = 0
         try:
+            source = self._store.get_source(job.tenant_id, job.source_id, None)
+            if source is None:
+                self._store.finish_job(
+                    job.job_id,
+                    "failed",
+                    added=0,
+                    updated=0,
+                    skipped=0,
+                    deleted=0,
+                    failed=0,
+                    llm_degraded=0,
+                    error_code="source_not_found",
+                    lease_owner=job.lease_owner,
+                )
+                return
+
             existing_docs = self._sink.list_source_documents(
                 tenant_id=source.tenant_id,
                 source_id=source.source_id,

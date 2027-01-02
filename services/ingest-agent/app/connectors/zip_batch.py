@@ -65,9 +65,14 @@ def unpack_zip_safely(zip_bytes: bytes) -> list[BatchUploadItem]:
             total_uncompressed += info.file_size
             if total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED:
                 raise UnsafeArchiveError(f"zip total uncompressed bytes exceeds {MAX_ZIP_TOTAL_UNCOMPRESSED}")
+            if info.flag_bits & 0x1:
+                raise UnsafeArchiveError(f"encrypted zip entry not permitted: {raw_name!r}")
 
-            with zf.open(info, "r") as member:
-                data = member.read(MAX_SINGLE_FILE_BYTES + 1)
+            try:
+                with zf.open(info, "r") as member:
+                    data = member.read(MAX_SINGLE_FILE_BYTES + 1)
+            except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+                raise UnsafeArchiveError(f"corrupted or unreadable zip entry: {raw_name!r}") from exc
             if len(data) > MAX_SINGLE_FILE_BYTES:
                 raise UnsafeArchiveError(f"zip entry {raw_name!r} actual size exceeds limit")
             items.append(

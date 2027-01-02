@@ -55,6 +55,8 @@ class WebURLConnector:
             raise ValueError(f"sitemap fetch failed: HTTP {resp.status_code}")
         root = ET.fromstring(resp.content)
         tag_name = root.tag.rsplit("}", 1)[-1].lower()
+        if tag_name not in {"urlset", "sitemapindex"}:
+            raise ValueError(f"invalid sitemap root element: {tag_name}")
         discovered: list[str] = []
         truncated = False
 
@@ -82,12 +84,19 @@ class WebURLConnector:
                 truncated = True
             child_locs = all_child_locs[:MAX_SITEMAP_INDEX_CHILDREN]
             for child_url in child_locs:
-                if not child_url or len(discovered) >= max_pages:
+                if not child_url:
+                    continue
+                if len(discovered) >= max_pages:
+                    truncated = True
                     break
                 try:
                     child_resp = self._http.get(child_url)
                     if 200 <= child_resp.status_code < 300:
                         child_root = ET.fromstring(child_resp.content)
+                        child_tag = child_root.tag.rsplit("}", 1)[-1].lower()
+                        if child_tag != "urlset":
+                            truncated = True
+                            continue
                         for el in child_root.iter():
                             if el.tag.rsplit("}", 1)[-1].lower() == "loc":
                                 add_loc(el.text or "")

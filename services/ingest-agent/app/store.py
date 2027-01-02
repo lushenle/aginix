@@ -263,6 +263,18 @@ class InMemoryIngestStore:
     def claim_next_job(self, worker_id: str, lease_ttl_secs: int) -> SyncJobRecord | None:
         now = _now()
         with self._lock:
+            for j in self._jobs.values():
+                if (
+                    j.status == "running"
+                    and (j.lease_expires_at is None or j.lease_expires_at < now)
+                    and j.attempt >= j.max_attempts
+                ):
+                    j.status = "failed"
+                    j.last_error_code = "lease_exhausted"
+                    j.lease_owner = None
+                    j.lease_expires_at = None
+                    j.updated_at = now
+                    j.finished_at = now
             candidates = [
                 j
                 for j in self._jobs.values()
@@ -640,6 +652,15 @@ class PostgresIngestStore:
 
     def claim_next_job(self, worker_id: str, lease_ttl_secs: int) -> SyncJobRecord | None:
         with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE ingest_sync_jobs
+                SET status='failed', last_error_code='lease_exhausted',
+                    lease_owner=NULL, lease_expires_at=NULL, updated_at=NOW(), finished_at=NOW()
+                WHERE status='running' AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
+                  AND attempt >= max_attempts
+                """
+            )
             row = conn.execute(
                 """
                 SELECT job_id FROM ingest_sync_jobs

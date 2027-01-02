@@ -157,6 +157,8 @@ export function KnowledgeBasePage() {
   const [editingExisting, setEditingExisting] = useState(false);
   const [docId, setDocId] = useState("");
   const [docScope, setDocScope] = useState(scopes[0] ?? "docs");
+  const [docSpaceId, setDocSpaceId] = useState<string | undefined>(undefined);
+  const [docFolderId, setDocFolderId] = useState<string | undefined>(undefined);
   const [docSensitivity, setDocSensitivity] = useState<DataSensitivity>("internal");
   const [docTitle, setDocTitle] = useState("");
   const [docContent, setDocContent] = useState("");
@@ -366,6 +368,8 @@ export function KnowledgeBasePage() {
     setEditingExisting(false);
     setDocId("");
     setDocScope(scopes[0] ?? "docs");
+    setDocSpaceId(selectedSpaceId || undefined);
+    setDocFolderId(selectedFolderId || undefined);
     setDocSensitivity("internal");
     setDocTitle("");
     setDocContent("");
@@ -400,6 +404,8 @@ export function KnowledgeBasePage() {
       setEditingExisting(true);
       setDocId(detail.id);
       setDocScope(detail.data_scope);
+      setDocSpaceId(detail.space_id || summary.space_id || undefined);
+      setDocFolderId(detail.folder_id ?? summary.folder_id ?? undefined);
       setDocSensitivity(detail.sensitivity);
       setDocTitle(detail.title);
       setDocContent(detail.content);
@@ -432,8 +438,8 @@ export function KnowledgeBasePage() {
         {
           id: docId.trim(),
           data_scope: docScope,
-          space_id: selectedSpaceId || undefined,
-          folder_id: selectedFolderId || undefined,
+          space_id: editingExisting ? docSpaceId : selectedSpaceId || undefined,
+          folder_id: editingExisting ? docFolderId : selectedFolderId || undefined,
           sensitivity: docSensitivity,
           title: docTitle.trim(),
           content: docContent,

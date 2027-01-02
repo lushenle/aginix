@@ -806,7 +806,7 @@ export const enUS: Record<MessageKey, string> = {
   "kb.sourcesGithubRepo": "Repository (owner/repo)",
   "kb.sourcesGithubBranch": "Branch",
   "kb.sourcesGithubPath": "Path Prefix (optional)",
-  "kb.sourcesGithubToken": "GitHub Token (optional for private repos, encrypted)",
+  "kb.sourcesGithubToken": "GitHub Token (optional for public repos, required for private repos, encrypted)",
   "kb.sourcesSchedule": "Sync Schedule",
   "kb.sourcesScheduleManual": "Manual only",
   "kb.sourcesSchedule1h": "Every 1 hour",

@@ -65,7 +65,7 @@ INSERT INTO knowledge_spaces (
     default_sensitivity
 )
 SELECT DISTINCT
-    'sp_def_' || md5(d.tenant_id || E'\x00' || d.data_scope),
+    'sp_def_' || md5(convert_to(d.tenant_id, 'UTF8') || '\x00'::bytea || convert_to(d.data_scope, 'UTF8')),
     d.tenant_id,
     d.data_scope,
     'Default',
