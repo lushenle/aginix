@@ -225,12 +225,13 @@ def create_app(
         existing = store.get_source(payload.tenant_id.strip(), source_id, allowed)
         if existing is None:
             raise HTTPException(status_code=404, detail="source_not_found")
+        validated_space_id = _validate_space_id(payload.space_id) if payload.space_id is not None else None
         if payload.data_scope is not None:
             if allowed is not None and payload.data_scope not in allowed:
                 raise HTTPException(status_code=403, detail="data_scope_forbidden")
             existing.data_scope = payload.data_scope.strip()
-        if payload.space_id is not None:
-            existing.space_id = _validate_space_id(payload.space_id)
+        if validated_space_id is not None:
+            existing.space_id = validated_space_id
         if payload.target_folder_id is not None:
             existing.target_folder_id = payload.target_folder_id or None
         if payload.name is not None and payload.name.strip():

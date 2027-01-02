@@ -378,12 +378,23 @@ class PostgresIngestStore:
         conn = None
         broken = False
         try:
-            try:
-                conn = self._pool.get_nowait()
-                if getattr(conn, "closed", False):
-                    conn = None
-            except queue.Empty:
-                conn = None
+            while True:
+                try:
+                    candidate = self._pool.get_nowait()
+                except queue.Empty:
+                    break
+                if getattr(candidate, "closed", False):
+                    continue
+                try:
+                    candidate.execute("SELECT 1")
+                    candidate.rollback()
+                    conn = candidate
+                    break
+                except Exception:
+                    try:
+                        candidate.close()
+                    except Exception:
+                        pass
             try:
                 if conn is None:
                     conn = self._psycopg.connect(self._dsn)

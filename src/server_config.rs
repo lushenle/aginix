@@ -1671,7 +1671,12 @@ impl ServerConfig {
             ..AdmissionPolicy::default()
         };
         let synthesis = SynthesisConfig {
-            enabled: self.synthesis.is_some(),
+            enabled: self.synthesis.is_some()
+                || self
+                    .control_plane
+                    .as_ref()
+                    .and_then(|cp| cp.provider_secrets_aes_key_ref.as_ref())
+                    .is_some(),
             require_grounding: self.policy.require_grounding,
             ..SynthesisConfig::default()
         };
