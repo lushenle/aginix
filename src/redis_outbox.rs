@@ -75,6 +75,7 @@ local data_key = KEYS[3]
 local dlq_key = KEYS[4]
 local leases_key = KEYS[5]
 local seq_key = KEYS[6]
+local dlq_data_key = KEYS[7]
 local now_ms = tonumber(ARGV[1])
 local lease_expires_ms = tonumber(ARGV[2])
 local batch_size = tonumber(ARGV[3])
@@ -86,16 +87,25 @@ if not now_ms or not lease_expires_ms or not batch_size or batch_size < 1 or not
 end
 
 local function move_to_dlq(id)
+  local existing = redis.call('HGET', data_key, id)
   redis.call('ZREM', due_key, id)
   redis.call('ZREM', inflight_key, id)
   redis.call('HDEL', data_key, id)
   redis.call('HDEL', leases_key, id)
   redis.call('ZADD', dlq_key, now_ms, id)
+  if existing then
+    redis.call('HSET', dlq_data_key, id, existing)
+  end
   local card = redis.call('ZCARD', dlq_key)
   if card > dlq_max_items then
+    local evicted = redis.call('ZRANGE', dlq_key, 0, card - dlq_max_items - 1)
+    for _, old_id in ipairs(evicted) do
+      redis.call('HDEL', dlq_data_key, old_id)
+    end
     redis.call('ZREMRANGEBYRANK', dlq_key, 0, card - dlq_max_items - 1)
   end
   redis.call('PEXPIRE', dlq_key, dlq_ttl_ms)
+  redis.call('PEXPIRE', dlq_data_key, dlq_ttl_ms)
 end
 
 local claimed = {}
@@ -173,6 +183,7 @@ local inflight_key = KEYS[2]
 local data_key = KEYS[3]
 local dlq_key = KEYS[4]
 local leases_key = KEYS[5]
+local dlq_data_key = KEYS[6]
 local record_id = ARGV[1]
 local lease_token = ARGV[2]
 local updated_payload = ARGV[3]
@@ -196,19 +207,115 @@ if redis.call('HEXISTS', data_key, record_id) == 0 then
   return 'missing'
 end
 if next_attempt >= max_attempts then
+  local existing = redis.call('HGET', data_key, record_id)
   redis.call('HDEL', data_key, record_id)
   redis.call('ZADD', dlq_key, now_ms, record_id)
+  if existing then
+    local ver, _, rest = string.match(existing, '^([^|]+)|(%d+)|(.*)$')
+    if ver == 'v2' and rest then
+      redis.call('HSET', dlq_data_key, record_id, 'v2|' .. tostring(next_attempt) .. '|' .. rest)
+    else
+      redis.call('HSET', dlq_data_key, record_id, existing)
+    end
+  end
   local card = redis.call('ZCARD', dlq_key)
   if card > dlq_max_items then
+    local evicted = redis.call('ZRANGE', dlq_key, 0, card - dlq_max_items - 1)
+    for _, old_id in ipairs(evicted) do
+      redis.call('HDEL', dlq_data_key, old_id)
+    end
     redis.call('ZREMRANGEBYRANK', dlq_key, 0, card - dlq_max_items - 1)
   end
   redis.call('PEXPIRE', dlq_key, dlq_ttl_ms)
+  redis.call('PEXPIRE', dlq_data_key, dlq_ttl_ms)
   return 'dead_letter'
 else
   redis.call('HSET', data_key, record_id, updated_payload)
   redis.call('ZADD', due_key, next_due_ms, record_id)
   return 'rescheduled'
 end
+"#;
+
+const LIST_DLQ_SCRIPT: &str = r#"
+redis.replicate_commands();
+local dlq_key = KEYS[1]
+local dlq_data_key = KEYS[2]
+local limit = tonumber(ARGV[1])
+if not limit or limit < 1 then
+  return redis.error_reply('ERR invalid dlq list limit')
+end
+local raw = redis.call('ZREVRANGE', dlq_key, 0, limit - 1, 'WITHSCORES')
+local out = {}
+for i = 1, #raw, 2 do
+  local id = raw[i]
+  local score = raw[i + 1]
+  local payload = redis.call('HGET', dlq_data_key, id)
+  local attempt = ''
+  local enqueued = ''
+  local replayable = '0'
+  if payload then
+    local version, attempt_str, enq_str = string.match(payload, '^([^|]+)|(%d+)|(%d+)|')
+    if version == 'v2' and attempt_str and enq_str then
+      attempt = attempt_str
+      enqueued = enq_str
+      replayable = '1'
+    end
+  end
+  out[#out + 1] = id
+  out[#out + 1] = score
+  out[#out + 1] = attempt
+  out[#out + 1] = enqueued
+  out[#out + 1] = replayable
+end
+return out
+"#;
+
+const REPLAY_DLQ_SCRIPT: &str = r#"
+redis.replicate_commands();
+local due_key = KEYS[1]
+local data_key = KEYS[2]
+local dlq_key = KEYS[3]
+local dlq_data_key = KEYS[4]
+local record_id = ARGV[1]
+local now_ms = tonumber(ARGV[2])
+local max_pending = tonumber(ARGV[3])
+if not record_id or record_id == '' or not now_ms or not max_pending or max_pending < 1 then
+  return redis.error_reply('ERR invalid replay arguments')
+end
+local score = redis.call('ZSCORE', dlq_key, record_id)
+if not score then
+  return 'not_found'
+end
+local payload = redis.call('HGET', dlq_data_key, record_id)
+if not payload then
+  return 'no_payload'
+end
+local version, _, rest = string.match(payload, '^([^|]+)|(%d+)|(.*)$')
+if version ~= 'v2' or not rest then
+  return 'no_payload'
+end
+if redis.call('HLEN', data_key) >= max_pending then
+  return 'full'
+end
+local reset_payload = 'v2|0|' .. rest
+redis.call('HSET', data_key, record_id, reset_payload)
+redis.call('ZADD', due_key, now_ms, record_id)
+redis.call('ZREM', dlq_key, record_id)
+redis.call('HDEL', dlq_data_key, record_id)
+return 'replayed'
+"#;
+
+const PURGE_DLQ_SCRIPT: &str = r#"
+redis.replicate_commands();
+local dlq_key = KEYS[1]
+local dlq_data_key = KEYS[2]
+local record_id = ARGV[1]
+if not record_id or record_id == '' then
+  return redis.error_reply('ERR invalid purge arguments')
+end
+local removed = redis.call('ZREM', dlq_key, record_id)
+redis.call('HDEL', dlq_data_key, record_id)
+return removed
 "#;
 
 /// Bounded policy controlling [`RedisGitHubRevokeOutbox`] storage, leases, retries, and dead-letter
@@ -482,6 +589,7 @@ pub struct RedisGitHubRevokeOutbox<C> {
     inflight_key: String,
     data_key: String,
     dlq_key: String,
+    dlq_data_key: String,
     leases_key: String,
     seq_key: String,
 }
@@ -495,6 +603,7 @@ impl<C> fmt::Debug for RedisGitHubRevokeOutbox<C> {
             .field("inflight_key", &self.inflight_key)
             .field("data_key", &self.data_key)
             .field("dlq_key", &self.dlq_key)
+            .field("dlq_data_key", &self.dlq_data_key)
             .field("leases_key", &self.leases_key)
             .field("seq_key", &self.seq_key)
             .field("protector", &"<redacted>")
@@ -525,6 +634,7 @@ where
             inflight_key: format!("{tag}:inflight"),
             data_key: format!("{tag}:data"),
             dlq_key: format!("{tag}:dlq"),
+            dlq_data_key: format!("{tag}:dlq_data"),
             leases_key: format!("{tag}:leases"),
             seq_key: format!("{tag}:seq"),
             policy,
@@ -554,6 +664,11 @@ where
     /// Returns the Redis sorted-set key holding bounded dead-letter record IDs.
     pub fn dlq_key(&self) -> &str {
         &self.dlq_key
+    }
+
+    /// Returns the Redis hash key holding bounded encrypted payloads for dead-lettered records.
+    pub fn dlq_data_key(&self) -> &str {
+        &self.dlq_data_key
     }
 
     /// Returns the Redis hash key holding active monotonic lease fencing tokens.
@@ -612,13 +727,14 @@ where
             command: "EVAL".into(),
             args: vec![
                 CLAIM_SCRIPT.into(),
-                "6".into(),
+                "7".into(),
                 self.due_key.clone(),
                 self.inflight_key.clone(),
                 self.data_key.clone(),
                 self.dlq_key.clone(),
                 self.leases_key.clone(),
                 self.seq_key.clone(),
+                self.dlq_data_key.clone(),
                 now_ms.to_string(),
                 lease_expires_ms.to_string(),
                 batch_size.to_string(),
@@ -775,12 +891,13 @@ where
             command: "EVAL".into(),
             args: vec![
                 RESCHEDULE_SCRIPT.into(),
-                "5".into(),
+                "6".into(),
                 self.due_key.clone(),
                 self.inflight_key.clone(),
                 self.data_key.clone(),
                 self.dlq_key.clone(),
                 self.leases_key.clone(),
+                self.dlq_data_key.clone(),
                 params.record_id.to_owned(),
                 params.lease_token.to_owned(),
                 params.updated_payload.to_owned(),
@@ -811,6 +928,123 @@ where
             }
             _ => Err(protocol_error(
                 "revoke outbox reschedule script returned invalid response",
+            )),
+        }
+    }
+
+    /// Returns up to `limit` (clamped to `1..=100`) most recently dead-lettered revocation records
+    /// with redacted metadata only (never decrypts or returns token material).
+    pub async fn list_dead_letters(&self, limit: usize) -> Result<Vec<RevokeDeadLetterSummary>> {
+        let bounded = limit.clamp(1, 100);
+        let request = RedisCommandRequest {
+            command: "EVAL".into(),
+            args: vec![
+                LIST_DLQ_SCRIPT.into(),
+                "2".into(),
+                self.dlq_key.clone(),
+                self.dlq_data_key.clone(),
+                bounded.to_string(),
+            ],
+            timeout: self.connection.timeout,
+        };
+        let RedisValue::Array(items) = self.client.execute(&request).await? else {
+            return Err(protocol_error(
+                "revoke outbox list dead letters returned invalid response",
+            ));
+        };
+        if items.len() % 5 != 0 {
+            return Err(protocol_error(
+                "revoke outbox list dead letters returned misaligned tuple",
+            ));
+        }
+        let mut out = Vec::with_capacity(items.len() / 5);
+        for chunk in items.chunks_exact(5) {
+            let (
+                RedisValue::String(record_id),
+                RedisValue::String(score_str),
+                RedisValue::String(attempt_str),
+                RedisValue::String(enqueued_str),
+                RedisValue::String(replayable_str),
+            ) = (&chunk[0], &chunk[1], &chunk[2], &chunk[3], &chunk[4])
+            else {
+                return Err(protocol_error(
+                    "revoke outbox list dead letters returned non-string entry",
+                ));
+            };
+            let dead_lettered_at_unix_ms = score_str
+                .parse::<u64>()
+                .or_else(|_| score_str.parse::<f64>().map(|v| v.max(0.0) as u64))
+                .unwrap_or(0);
+            out.push(RevokeDeadLetterSummary {
+                record_id: record_id.clone(),
+                attempt: attempt_str.parse::<u32>().ok(),
+                enqueued_at_unix_ms: enqueued_str.parse::<u64>().ok(),
+                dead_lettered_at_unix_ms,
+                replayable: replayable_str == "1",
+            });
+        }
+        Ok(out)
+    }
+
+    /// Atomically moves a dead-lettered record back to the due queue with attempt reset to `0`.
+    pub async fn replay_dead_letter(
+        &self,
+        record_id: &str,
+        now_ms: u64,
+    ) -> Result<DeadLetterReplayOutcome> {
+        validate_record_id(record_id)?;
+        let now_ms = validate_lua_ms(now_ms, "revoke outbox replay timestamp")?;
+        let request = RedisCommandRequest {
+            command: "EVAL".into(),
+            args: vec![
+                REPLAY_DLQ_SCRIPT.into(),
+                "4".into(),
+                self.due_key.clone(),
+                self.data_key.clone(),
+                self.dlq_key.clone(),
+                self.dlq_data_key.clone(),
+                record_id.to_owned(),
+                now_ms.to_string(),
+                self.policy.max_pending.to_string(),
+            ],
+            timeout: self.connection.timeout,
+        };
+        match self.client.execute(&request).await? {
+            RedisValue::String(status) if status == "replayed" => {
+                Ok(DeadLetterReplayOutcome::Replayed)
+            }
+            RedisValue::String(status) if status == "not_found" => {
+                Ok(DeadLetterReplayOutcome::NotFound)
+            }
+            RedisValue::String(status) if status == "no_payload" => {
+                Ok(DeadLetterReplayOutcome::PayloadNotRetained)
+            }
+            RedisValue::String(status) if status == "full" => Err(AginixError::BudgetExceeded),
+            _ => Err(protocol_error(
+                "revoke outbox replay dead letter script returned invalid response",
+            )),
+        }
+    }
+
+    /// Atomically removes a record from the dead-letter queue and its retained payload hash.
+    /// Returns `Ok(true)` if the record existed and was removed, or `Ok(false)` if not found.
+    pub async fn purge_dead_letter(&self, record_id: &str) -> Result<bool> {
+        validate_record_id(record_id)?;
+        let request = RedisCommandRequest {
+            command: "EVAL".into(),
+            args: vec![
+                PURGE_DLQ_SCRIPT.into(),
+                "2".into(),
+                self.dlq_key.clone(),
+                self.dlq_data_key.clone(),
+                record_id.to_owned(),
+            ],
+            timeout: self.connection.timeout,
+        };
+        match self.client.execute(&request).await? {
+            RedisValue::Integer(removed) => Ok(removed > 0),
+            _ => Err(protocol_error(
+                "revoke outbox purge dead letter script returned invalid response",
             )),
         }
     }
@@ -1554,6 +1788,7 @@ mod tests {
                     let dlq_key = &keys[3];
                     let leases_key = &keys[4];
                     let seq_key = &keys[5];
+                    let dlq_data_key = &keys[6];
                     let now_ms: u64 = argv[0].parse().expect("now_ms");
                     let lease_expires_ms: u64 = argv[1].parse().expect("lease_expires_ms");
                     let batch_size: usize = argv[2].parse().expect("batch_size");
@@ -1562,6 +1797,11 @@ mod tests {
                     let dlq_max_items: usize = argv[5].parse().expect("dlq_max_items");
 
                     let move_to_dlq = |state: &mut FakeRedisState, id: &str| {
+                        let existing = state
+                            .hashes
+                            .get(data_key)
+                            .and_then(|hash| hash.get(id))
+                            .cloned();
                         if let Some(due) = state.zsets.get_mut(due_key) {
                             due.remove(id);
                         }
@@ -1576,16 +1816,31 @@ mod tests {
                         }
                         let dlq = state.zsets.entry(dlq_key.clone()).or_default();
                         dlq.insert(id.to_owned(), now_ms);
+                        if let Some(raw) = existing {
+                            state
+                                .hashes
+                                .entry(dlq_data_key.clone())
+                                .or_default()
+                                .insert(id.to_owned(), raw);
+                        }
                         if dlq.len() > dlq_max_items {
                             let mut ordered: Vec<(String, u64)> =
                                 dlq.iter().map(|(m, s)| (m.clone(), *s)).collect();
                             ordered.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
                             let remove_count = ordered.len() - dlq_max_items;
+                            let mut evicted = Vec::new();
                             for (old_id, _) in ordered.into_iter().take(remove_count) {
                                 dlq.remove(&old_id);
+                                evicted.push(old_id);
+                            }
+                            if let Some(dlq_data) = state.hashes.get_mut(dlq_data_key) {
+                                for old_id in evicted {
+                                    dlq_data.remove(&old_id);
+                                }
                             }
                         }
                         state.ttls_ms.insert(dlq_key.clone(), dlq_ttl_ms);
+                        state.ttls_ms.insert(dlq_data_key.clone(), dlq_ttl_ms);
                     };
 
                     let mut claimed = Vec::new();
@@ -1750,6 +2005,7 @@ mod tests {
                     let data_key = &keys[2];
                     let dlq_key = &keys[3];
                     let leases_key = &keys[4];
+                    let dlq_data_key = &keys[5];
                     let record_id = &argv[0];
                     let lease_token = &argv[1];
                     let updated_payload = &argv[2];
@@ -1786,8 +2042,25 @@ mod tests {
                         return Ok(RedisValue::String("missing".into()));
                     }
                     if next_attempt >= max_attempts {
-                        if let Some(data) = state.hashes.get_mut(data_key) {
-                            data.remove(record_id);
+                        let existing = state
+                            .hashes
+                            .get_mut(data_key)
+                            .and_then(|data| data.remove(record_id));
+                        if let Some(raw) = existing {
+                            let stored = {
+                                let mut parts = raw.splitn(3, '|');
+                                match (parts.next(), parts.next(), parts.next()) {
+                                    (Some("v2"), Some(_), Some(rest)) => {
+                                        format!("v2|{next_attempt}|{rest}")
+                                    }
+                                    _ => raw,
+                                }
+                            };
+                            state
+                                .hashes
+                                .entry(dlq_data_key.clone())
+                                .or_default()
+                                .insert(record_id.clone(), stored);
                         }
                         let dlq = state.zsets.entry(dlq_key.clone()).or_default();
                         dlq.insert(record_id.clone(), now_ms);
@@ -1796,11 +2069,19 @@ mod tests {
                                 dlq.iter().map(|(m, s)| (m.clone(), *s)).collect();
                             ordered.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
                             let remove_count = ordered.len() - dlq_max_items;
+                            let mut evicted = Vec::new();
                             for (old_id, _) in ordered.into_iter().take(remove_count) {
                                 dlq.remove(&old_id);
+                                evicted.push(old_id);
+                            }
+                            if let Some(dlq_data) = state.hashes.get_mut(dlq_data_key) {
+                                for old_id in evicted {
+                                    dlq_data.remove(&old_id);
+                                }
                             }
                         }
                         state.ttls_ms.insert(dlq_key.clone(), dlq_ttl_ms);
+                        state.ttls_ms.insert(dlq_data_key.clone(), dlq_ttl_ms);
                         return Ok(RedisValue::String("dead_letter".into()));
                     } else {
                         state
@@ -1815,6 +2096,116 @@ mod tests {
                             .insert(record_id.clone(), next_due_ms);
                         return Ok(RedisValue::String("rescheduled".into()));
                     }
+                }
+
+                if script == LIST_DLQ_SCRIPT {
+                    let dlq_key = &keys[0];
+                    let dlq_data_key = &keys[1];
+                    let limit: usize = argv[0].parse().expect("limit");
+                    let mut ordered: Vec<(String, u64)> = state
+                        .zsets
+                        .get(dlq_key)
+                        .map(|z| z.iter().map(|(m, s)| (m.clone(), *s)).collect())
+                        .unwrap_or_default();
+                    ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+                    ordered.truncate(limit);
+                    let mut out = Vec::with_capacity(ordered.len() * 5);
+                    for (id, score) in ordered {
+                        let payload = state
+                            .hashes
+                            .get(dlq_data_key)
+                            .and_then(|h| h.get(&id))
+                            .cloned();
+                        let (attempt, enqueued, replayable) = payload
+                            .as_deref()
+                            .and_then(|raw| {
+                                let mut parts = raw.splitn(4, '|');
+                                let ver = parts.next()?;
+                                let att = parts.next()?;
+                                let enq = parts.next()?;
+                                if ver == "v2" {
+                                    Some((att.to_owned(), enq.to_owned(), "1".to_owned()))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_else(|| (String::new(), String::new(), "0".to_owned()));
+                        out.push(RedisValue::String(id));
+                        out.push(RedisValue::String(score.to_string()));
+                        out.push(RedisValue::String(attempt));
+                        out.push(RedisValue::String(enqueued));
+                        out.push(RedisValue::String(replayable));
+                    }
+                    return Ok(RedisValue::Array(out));
+                }
+
+                if script == REPLAY_DLQ_SCRIPT {
+                    let due_key = &keys[0];
+                    let data_key = &keys[1];
+                    let dlq_key = &keys[2];
+                    let dlq_data_key = &keys[3];
+                    let record_id = &argv[0];
+                    let now_ms: u64 = argv[1].parse().expect("now_ms");
+                    let max_pending: usize = argv[2].parse().expect("max_pending");
+                    let in_dlq = state
+                        .zsets
+                        .get(dlq_key)
+                        .is_some_and(|z| z.contains_key(record_id));
+                    if !in_dlq {
+                        return Ok(RedisValue::String("not_found".into()));
+                    }
+                    let Some(payload) = state
+                        .hashes
+                        .get(dlq_data_key)
+                        .and_then(|h| h.get(record_id))
+                        .cloned()
+                    else {
+                        return Ok(RedisValue::String("no_payload".into()));
+                    };
+                    let mut parts = payload.splitn(3, '|');
+                    let ver = parts.next().unwrap_or("");
+                    let _old_attempt = parts.next();
+                    let Some(rest) = parts.next() else {
+                        return Ok(RedisValue::String("no_payload".into()));
+                    };
+                    if ver != "v2" {
+                        return Ok(RedisValue::String("no_payload".into()));
+                    }
+                    if state.hashes.get(data_key).map_or(0, BTreeMap::len) >= max_pending {
+                        return Ok(RedisValue::String("full".into()));
+                    }
+                    state
+                        .hashes
+                        .entry(data_key.clone())
+                        .or_default()
+                        .insert(record_id.clone(), format!("v2|0|{rest}"));
+                    state
+                        .zsets
+                        .entry(due_key.clone())
+                        .or_default()
+                        .insert(record_id.clone(), now_ms);
+                    if let Some(z) = state.zsets.get_mut(dlq_key) {
+                        z.remove(record_id);
+                    }
+                    if let Some(h) = state.hashes.get_mut(dlq_data_key) {
+                        h.remove(record_id);
+                    }
+                    return Ok(RedisValue::String("replayed".into()));
+                }
+
+                if script == PURGE_DLQ_SCRIPT {
+                    let dlq_key = &keys[0];
+                    let dlq_data_key = &keys[1];
+                    let record_id = &argv[0];
+                    let removed = state
+                        .zsets
+                        .get_mut(dlq_key)
+                        .and_then(|z| z.remove(record_id))
+                        .is_some();
+                    if let Some(h) = state.hashes.get_mut(dlq_data_key) {
+                        h.remove(record_id);
+                    }
+                    return Ok(RedisValue::Integer(if removed { 1 } else { 0 }));
                 }
 
                 Err(protocol_error("unknown lua script in fake redis"))
@@ -3097,4 +3488,131 @@ mod tests {
         assert!(redis.hash_value(outbox.leases_key(), due_orphan).is_none());
         assert!(redis.hash_value(outbox.leases_key(), &healthy_id).is_some());
     }
+
+    #[tokio::test]
+    async fn dead_letter_list_replay_and_purge() {
+        let redis = Arc::new(FakeOutboxRedis::default());
+        let policy = RedisRevokeOutboxPolicy::new("aginix:test")
+            .with_initial_grace(Duration::ZERO)
+            .with_retry_max_attempts(1);
+        let outbox = RedisGitHubRevokeOutbox::new(
+            Arc::clone(&redis),
+            test_connection(),
+            EncryptedSecretProtector::new([0x45; 32]),
+            policy,
+        )
+        .expect("outbox");
+
+        let token = GitHubAccessToken::from_verified_transport("gho_secret_dlq_token").unwrap();
+        let id = outbox.enqueue(&token).await.expect("enqueue");
+        let now_ms = current_unix_ms_for_test() + 1_000;
+        let claimed = outbox.claim_due(now_ms, 10).await.expect("claim");
+        assert_eq!(claimed.len(), 1);
+        let outcome = outbox
+            .reschedule_or_dead_letter(&claimed[0], now_ms + 10)
+            .await
+            .expect("dead letter");
+        assert_eq!(outcome, RevokeRetryOutcome::DeadLettered);
+
+        // Inject a legacy DLQ entry without retained payload.
+        let legacy_id = "deadbeef00000001";
+        let missing_id = "deadbeef00000002";
+        {
+            let mut st = redis.state.lock().expect("lock");
+            st.zsets
+                .entry(outbox.dlq_key().to_owned())
+                .or_default()
+                .insert(legacy_id.into(), 1_699_999_999_000);
+        }
+
+        let listed = outbox.list_dead_letters(20).await.expect("list dlq");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].record_id, id);
+        assert_eq!(listed[0].attempt, Some(1));
+        assert!(listed[0].replayable);
+        assert_eq!(listed[1].record_id, legacy_id);
+        assert!(!listed[1].replayable);
+        assert!(!format!("{:?}", listed[0]).contains("gho_secret_dlq_token"));
+
+        // Non-hex record IDs are rejected with InvalidRequest.
+        assert!(outbox
+            .replay_dead_letter("bad-non-hex!", now_ms + 5_000)
+            .await
+            .is_err());
+
+        // Replaying legacy entry returns PayloadNotRetained; missing returns NotFound.
+        assert_eq!(
+            outbox
+                .replay_dead_letter(legacy_id, now_ms + 5_000)
+                .await
+                .expect("replay legacy"),
+            DeadLetterReplayOutcome::PayloadNotRetained
+        );
+        assert_eq!(
+            outbox
+                .replay_dead_letter(missing_id, now_ms + 5_000)
+                .await
+                .expect("replay missing"),
+            DeadLetterReplayOutcome::NotFound
+        );
+
+        // Replaying valid entry moves it back to due queue and removes from DLQ.
+        assert_eq!(
+            outbox
+                .replay_dead_letter(&id, now_ms + 5_000)
+                .await
+                .expect("replay valid"),
+            DeadLetterReplayOutcome::Replayed
+        );
+        let reclaimed = outbox.claim_due(now_ms + 5_001, 10).await.expect("reclaim");
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].record_id(), id);
+        assert_eq!(reclaimed[0].attempt(), 0);
+
+        // Purging legacy entry removes it cleanly; second purge returns false.
+        assert!(outbox.purge_dead_letter(legacy_id).await.expect("purge"));
+        assert!(!outbox
+            .purge_dead_letter(legacy_id)
+            .await
+            .expect("purge again"));
+    }
+}
+/// Redacted metadata for a dead-lettered GitHub OAuth revocation intent.
+/// Never carries ciphertext or plaintext OAuth tokens.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RevokeDeadLetterSummary {
+    /// Opaque outbox record identifier.
+    pub record_id: String,
+    /// Recorded retry attempt count when dead-lettered (`None` for legacy records without retained payload).
+    pub attempt: Option<u32>,
+    /// Original enqueue timestamp in Unix milliseconds (`None` for legacy records without retained payload).
+    pub enqueued_at_unix_ms: Option<u64>,
+    /// Timestamp in Unix milliseconds when the record entered the dead-letter queue.
+    pub dead_lettered_at_unix_ms: u64,
+    /// Whether an encrypted payload is retained and eligible for atomic replay.
+    pub replayable: bool,
+}
+
+impl fmt::Debug for RevokeDeadLetterSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RevokeDeadLetterSummary")
+            .field("record_id", &self.record_id)
+            .field("attempt", &self.attempt)
+            .field("enqueued_at_unix_ms", &self.enqueued_at_unix_ms)
+            .field("dead_lettered_at_unix_ms", &self.dead_lettered_at_unix_ms)
+            .field("replayable", &self.replayable)
+            .finish()
+    }
+}
+
+/// Outcome of attempting to atomically replay one dead-lettered revocation record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadLetterReplayOutcome {
+    /// Record was moved back to the due queue with attempt counter reset to `0`.
+    Replayed,
+    /// Record ID was not present in the dead-letter queue.
+    NotFound,
+    /// Record exists in the dead-letter ZSet but has no retained encrypted payload (legacy entry).
+    PayloadNotRetained,
 }

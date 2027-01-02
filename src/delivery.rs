@@ -315,6 +315,32 @@ pub async fn authenticate<P: IdentityProvider>(
         .into_verified_context())
 }
 
+async fn authenticate_with_scope_filter<P: IdentityProvider>(
+    provider: &P,
+    request: &AuthenticationRequest<'_>,
+    requested_scopes: Option<&[String]>,
+) -> Result<VerifiedPolicyContext> {
+    let mut identity = provider.authenticate(request).await?;
+    if let Some(req_scopes) = requested_scopes {
+        if req_scopes.is_empty() {
+            return Err(AginixError::InvalidRequest(
+                "data_scopes must not be empty".into(),
+            ));
+        }
+        let mut narrowed = Vec::with_capacity(req_scopes.len());
+        for scope in req_scopes {
+            if !identity.data_scopes.iter().any(|allowed| allowed == scope) {
+                return Err(AginixError::Unauthorized);
+            }
+            if !narrowed.iter().any(|existing| existing == scope) {
+                narrowed.push(scope.clone());
+            }
+        }
+        identity.data_scopes = narrowed;
+    }
+    Ok(identity.into_verified_context())
+}
+
 /// Parsed and bounded input handed to the framework-independent Delivery service.
 #[derive(Clone)]
 pub struct DeliverySearchRequest {
@@ -330,6 +356,8 @@ pub struct DeliverySearchRequest {
     pub limit: usize,
     /// Optional per-request answer synthesis switch (`Some(false)` disables synthesis).
     pub answer_mode: Option<bool>,
+    /// Optional per-request data scope subset filter (must be a subset of authenticated scopes).
+    pub data_scopes: Option<Box<[String]>>,
     /// Request-local budget override.
     pub budget: Budget,
     /// Absolute deadline issued by the Delivery adapter.
@@ -350,6 +378,7 @@ impl PartialEq for DeliverySearchRequest {
             && self.query == other.query
             && self.limit == other.limit
             && self.answer_mode == other.answer_mode
+            && self.data_scopes == other.data_scopes
             && self.budget == other.budget
             && self.deadline == other.deadline
             && self.body_bytes == other.body_bytes
@@ -369,6 +398,7 @@ impl fmt::Debug for DeliverySearchRequest {
             .field("query", &"<redacted>")
             .field("limit", &self.limit)
             .field("answer_mode", &self.answer_mode)
+            .field("data_scopes", &self.data_scopes)
             .field("budget", &self.budget)
             .field("deadline", &self.deadline)
             .field("body_bytes", &self.body_bytes)
@@ -771,7 +801,12 @@ where
 
         let auth_start = Instant::now();
         let auth_start_us = now_unix_us();
-        let auth_result = authenticate(&self.identity, &authentication).await;
+        let auth_result = authenticate_with_scope_filter(
+            &self.identity,
+            &authentication,
+            input.data_scopes.as_deref(),
+        )
+        .await;
         let auth_elapsed = auth_start.elapsed();
         self.metrics.observe_stage("auth", auth_elapsed);
         let verified = match auth_result {
@@ -975,7 +1010,12 @@ where
 
         let auth_start = Instant::now();
         let auth_start_us = now_unix_us();
-        let auth_result = authenticate(&self.identity, &authentication).await;
+        let auth_result = authenticate_with_scope_filter(
+            &self.identity,
+            &authentication,
+            input.data_scopes.as_deref(),
+        )
+        .await;
         let auth_elapsed = auth_start.elapsed();
         self.metrics.observe_stage("auth", auth_elapsed);
         let verified = match auth_result {
@@ -3641,6 +3681,7 @@ mod tests {
                 query: "rust".into(),
                 limit: 10,
                 answer_mode: None,
+                data_scopes: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(5),
                 body_bytes: 64,
@@ -3680,6 +3721,7 @@ mod tests {
                 query: "rust".into(),
                 limit: 1,
                 answer_mode: None,
+                data_scopes: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(5),
                 body_bytes: 64,
@@ -3771,6 +3813,7 @@ mod tests {
                 query: "restricted".into(),
                 limit: 10,
                 answer_mode: None,
+                data_scopes: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(5),
                 body_bytes: 64,
@@ -3988,6 +4031,7 @@ mod tests {
                 query: "rust".into(),
                 limit: 1,
                 answer_mode: None,
+                data_scopes: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(5),
                 body_bytes: 32,
@@ -4004,6 +4048,7 @@ mod tests {
                     query: "rust".into(),
                     limit: 1,
                     answer_mode: None,
+                    data_scopes: None,
                     budget: Budget::default(),
                     deadline: Instant::now() + Duration::from_secs(5),
                     body_bytes: 32,
@@ -4461,6 +4506,7 @@ mod tests {
                 query: "rust".into(),
                 limit: 1,
                 answer_mode: Some(true),
+                data_scopes: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(10),
                 body_bytes: 32,
@@ -4489,6 +4535,7 @@ mod tests {
                 query: "rust".into(),
                 limit: 1,
                 answer_mode: Some(true),
+                data_scopes: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(10),
                 body_bytes: 32,
@@ -4809,6 +4856,7 @@ mod tests {
                 query: "rust".into(),
                 limit: 1,
                 answer_mode: Some(true),
+                data_scopes: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(10),
                 body_bytes: 32,
@@ -5122,6 +5170,7 @@ mod tests {
                 query: "rust".into(),
                 limit: 1,
                 answer_mode: Some(true),
+                data_scopes: None,
                 budget: Budget::default(),
                 deadline: Instant::now() + Duration::from_secs(10),
                 body_bytes: 32,
@@ -5360,6 +5409,7 @@ mod tests {
             limit: 5,
             budget: Budget::default(),
             answer_mode: Some(true),
+            data_scopes: None,
             body_bytes: 64,
             quota_cost: 1,
             deadline: Instant::now() + Duration::from_secs(5),
@@ -5721,6 +5771,7 @@ mod tests {
             limit: 5,
             budget: Budget::default(),
             answer_mode,
+            data_scopes: None,
             body_bytes: 64,
             quota_cost: 1,
             deadline: Instant::now() + Duration::from_secs(5),

@@ -4,15 +4,27 @@ import type {
   AuthConfig,
   ChatModelProbeResult,
   ControlPlaneRevision,
+  ControlPlaneSyncResult,
   DeleteDocumentResult,
+  DocumentChunksResponse,
   DocumentDetail,
   DocumentPage,
   DocumentStats,
   DocumentUploadResult,
   DocumentUpsertInput,
+  DynamicModelProviderRecord,
+  DynamicModelProvidersResponse,
+  DynamicOidcProviderRecord,
+  DynamicOidcProvidersResponse,
   EffectiveConfigProjection,
   EmbeddingJobRecord,
   EmbeddingProbeResult,
+  EvalCompareOverrides,
+  EvalDatasetRecord,
+  EvalRunCaseOutcome,
+  EvalRunRecord,
+  EvalRunSummary,
+  EvaluationCaseInput,
   IdentityProjection,
   ModelPricingRecord,
   ModelsOverviewResponse,
@@ -22,6 +34,10 @@ import type {
   PublicError,
   PublicSearchResponse,
   QuotaSnapshot,
+  RerankerProbeResult,
+  RevokeDeadLettersResponse,
+  RevisionDetailRecord,
+  RuntimeObservabilitySettings,
   SearchExecutionResult,
   SearchRequestPayload,
   SearchStreamDeltaEvent,
@@ -521,6 +537,8 @@ export async function uploadKBDocument(params: {
   sensitivity?: string;
   id?: string;
   title?: string;
+  chunkMaxChars?: number;
+  chunkOverlapChars?: number;
 }): Promise<DocumentUploadResult> {
   const form = new FormData();
   form.append("file", params.file);
@@ -528,6 +546,12 @@ export async function uploadKBDocument(params: {
   if (params.sensitivity) form.append("sensitivity", params.sensitivity);
   if (params.id?.trim()) form.append("id", params.id.trim());
   if (params.title?.trim()) form.append("title", params.title.trim());
+  if (params.chunkMaxChars != null) {
+    form.append("chunk_max_chars", String(params.chunkMaxChars));
+  }
+  if (params.chunkOverlapChars != null) {
+    form.append("chunk_overlap_chars", String(params.chunkOverlapChars));
+  }
   const resp = await fetch("/api/kb/upload", {
     method: "POST",
     credentials: "same-origin",
@@ -1028,4 +1052,340 @@ export async function revokeAdminAPIKey(
   });
   if (!resp.ok) throw await parseError(resp);
   return (await resp.json()) as { api_key: TenantAPIKeyRecord; global_revision: number };
+}
+
+export async function fetchKBDocumentChunks(
+  docId: string,
+  params: { limit?: number; offset?: number } = {},
+): Promise<DocumentChunksResponse> {
+  const qs = new URLSearchParams();
+  if (params.limit != null) qs.set("limit", String(params.limit));
+  if (params.offset != null) qs.set("offset", String(params.offset));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const resp = await fetch(`/api/kb/documents/${encodeURIComponent(docId)}/chunks${suffix}`, {
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as DocumentChunksResponse;
+}
+
+export async function fetchAdminRevisionDetail(revision: number): Promise<RevisionDetailRecord> {
+  const resp = await fetch(`/api/admin/revisions/${encodeURIComponent(String(revision))}`, {
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  const data = (await resp.json()) as { revision?: RevisionDetailRecord };
+  if (!data.revision || typeof data.revision !== "object") {
+    throw new ApiError({ status: resp.status, code: "invalid_revision_response", retryable: false });
+  }
+  return data.revision;
+}
+
+export async function triggerControlPlaneSync(): Promise<ControlPlaneSyncResult> {
+  const resp = await fetch("/api/admin/control-plane/sync", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as ControlPlaneSyncResult;
+}
+
+export async function probeReranker(): Promise<RerankerProbeResult> {
+  const resp = await fetch("/api/admin/reranker/probe", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as RerankerProbeResult;
+}
+
+export async function fetchAdminObservability(): Promise<RuntimeObservabilitySettings> {
+  const resp = await fetch("/api/admin/observability", {
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  const data = (await resp.json()) as { observability: RuntimeObservabilitySettings };
+  return data.observability;
+}
+
+export async function updateAdminObservability(payload: {
+  trace_sample_ratio: number;
+  slow_query_threshold_ms: number;
+  expected_revision?: number;
+  change_summary?: string;
+}): Promise<{ observability: RuntimeObservabilitySettings; global_revision: number }> {
+  const resp = await fetch("/api/admin/observability", {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as {
+    observability: RuntimeObservabilitySettings;
+    global_revision: number;
+  };
+}
+
+export async function fetchRevokeDeadLetters(limit = 50): Promise<RevokeDeadLettersResponse> {
+  const resp = await fetch(
+    `/api/ops/revoke-dead-letters?limit=${encodeURIComponent(String(limit))}`,
+    {
+      credentials: "same-origin",
+    },
+  );
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as RevokeDeadLettersResponse;
+}
+
+export async function replayRevokeDeadLetter(
+  recordId: string,
+): Promise<{ replayed: boolean; record_id: string }> {
+  const resp = await fetch(
+    `/api/ops/revoke-dead-letters/${encodeURIComponent(recordId)}/replay`,
+    {
+      method: "POST",
+      credentials: "same-origin",
+      headers: buildWriteHeaders(),
+    },
+  );
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { replayed: boolean; record_id: string };
+}
+
+export async function purgeRevokeDeadLetter(
+  recordId: string,
+): Promise<{ purged: boolean; record_id: string }> {
+  const resp = await fetch(`/api/ops/revoke-dead-letters/${encodeURIComponent(recordId)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { purged: boolean; record_id: string };
+}
+
+export async function fetchDynamicModelProviders(): Promise<DynamicModelProvidersResponse> {
+  const resp = await fetch("/api/admin/model-providers", {
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as DynamicModelProvidersResponse;
+}
+
+export async function upsertDynamicModelProvider(
+  providerId: string,
+  payload: {
+    display_name: string;
+    endpoint: string;
+    allowed_hosts: string[];
+    default_model: string;
+    allowed_models: string[];
+    timeout_secs: number;
+    api_key?: string;
+    enabled: boolean;
+    expected_revision?: number;
+    change_summary?: string;
+  },
+): Promise<{ provider: DynamicModelProviderRecord; global_revision: number }> {
+  const resp = await fetch(`/api/admin/model-providers/${encodeURIComponent(providerId)}`, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as {
+    provider: DynamicModelProviderRecord;
+    global_revision: number;
+  };
+}
+
+export async function deleteDynamicModelProvider(
+  providerId: string,
+): Promise<{ deleted: boolean; provider_id: string; global_revision: number }> {
+  const resp = await fetch(`/api/admin/model-providers/${encodeURIComponent(providerId)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as {
+    deleted: boolean;
+    provider_id: string;
+    global_revision: number;
+  };
+}
+
+export async function fetchDynamicOidcProviders(): Promise<DynamicOidcProvidersResponse> {
+  const resp = await fetch("/api/admin/oidc-providers", {
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as DynamicOidcProvidersResponse;
+}
+
+export async function upsertDynamicOidcProvider(
+  providerId: string,
+  payload: {
+    display_name: string;
+    issuer: string;
+    client_id: string;
+    client_secret?: string;
+    redirect_uri: string;
+    allowed_hosts: string[];
+    scopes: string[];
+    groups_claim: string;
+    enabled: boolean;
+    expected_revision?: number;
+    change_summary?: string;
+  },
+): Promise<{ provider: DynamicOidcProviderRecord; global_revision: number }> {
+  const resp = await fetch(`/api/admin/oidc-providers/${encodeURIComponent(providerId)}`, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as {
+    provider: DynamicOidcProviderRecord;
+    global_revision: number;
+  };
+}
+
+export async function deleteDynamicOidcProvider(
+  providerId: string,
+): Promise<{ deleted: boolean; provider_id: string; global_revision: number }> {
+  const resp = await fetch(`/api/admin/oidc-providers/${encodeURIComponent(providerId)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as {
+    deleted: boolean;
+    provider_id: string;
+    global_revision: number;
+  };
+}
+
+export async function executeEvalCompare(
+  payload: {
+    query: string;
+    limit?: number;
+    answer_mode?: boolean;
+    data_scopes?: string[];
+    budget?: { max_iterations?: number; max_tasks?: number; max_candidates?: number };
+    overrides?: EvalCompareOverrides;
+  },
+  signal?: AbortSignal,
+): Promise<PublicSearchResponse> {
+  const resp = await fetch("/api/eval/compare", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as PublicSearchResponse;
+}
+
+export async function fetchEvalDatasets(
+  limit = 50,
+  offset = 0,
+): Promise<{ items: EvalDatasetRecord[]; total: number }> {
+  const resp = await fetch(
+    `/api/eval/datasets?limit=${encodeURIComponent(String(limit))}&offset=${encodeURIComponent(String(offset))}`,
+    { credentials: "same-origin" },
+  );
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { items: EvalDatasetRecord[]; total: number };
+}
+
+export async function upsertEvalDataset(
+  datasetId: string,
+  payload: {
+    name: string;
+    description: string;
+    cases: EvaluationCaseInput[];
+    expected_revision?: number;
+  },
+): Promise<{ dataset: EvalDatasetRecord }> {
+  const resp = await fetch(`/api/eval/datasets/${encodeURIComponent(datasetId)}`, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { dataset: EvalDatasetRecord };
+}
+
+export async function deleteEvalDataset(
+  datasetId: string,
+): Promise<{ deleted: boolean; dataset_id: string }> {
+  const resp = await fetch(`/api/eval/datasets/${encodeURIComponent(datasetId)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { deleted: boolean; dataset_id: string };
+}
+
+export async function fetchEvalRuns(
+  datasetId?: string,
+  limit = 50,
+  offset = 0,
+): Promise<{ items: EvalRunRecord[]; total: number }> {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (datasetId) params.set("dataset_id", datasetId);
+  const resp = await fetch(`/api/eval/runs?${params.toString()}`, {
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { items: EvalRunRecord[]; total: number };
+}
+
+export async function fetchEvalRunDetail(runId: string): Promise<EvalRunRecord> {
+  const resp = await fetch(`/api/eval/runs/${encodeURIComponent(runId)}`, {
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  const data = (await resp.json()) as { run: EvalRunRecord };
+  return data.run;
+}
+
+export async function createEvalRun(payload: {
+  dataset_id?: string;
+  label: string;
+  experiment_config?: EvalCompareOverrides & { answer_mode?: boolean };
+  summary: EvalRunSummary;
+  case_outcomes: EvalRunCaseOutcome[];
+  status: "completed" | "partial" | "failed";
+}): Promise<{ run: EvalRunRecord }> {
+  const resp = await fetch("/api/eval/runs", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { run: EvalRunRecord };
+}
+
+export async function deleteEvalRun(
+  runId: string,
+): Promise<{ deleted: boolean; run_id: string }> {
+  const resp = await fetch(`/api/eval/runs/${encodeURIComponent(runId)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { deleted: boolean; run_id: string };
 }

@@ -133,5 +133,27 @@ describe("Distributed Trace Explorer (/traces)", () => {
 
     expect(await screen.findByText("aginix.grounding")).toBeInTheDocument();
     expect(screen.getByText("grounded")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Inspect in Grafana Tempo" })).not.toBeInTheDocument();
+  });
+
+  it("renders Grafana Tempo link on /traces when grafana_url is configured", async () => {
+    server.use(
+      http.get("/api/auth/config", () =>
+        HttpResponse.json({
+          github_enabled: true,
+          github_oauth_enabled: true,
+          oidc_providers: [],
+          dev_session_login_enabled: true,
+          env: "local",
+          grafana_url: "/grafana",
+        }),
+      ),
+      http.get("/api/traces", () => HttpResponse.json({ items: [] })),
+    );
+
+    renderAt("/traces");
+    const link = await screen.findByRole("link", { name: "Inspect in Grafana Tempo" });
+    expect(link).toHaveAttribute("href", "/grafana/explore");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
   });
 });

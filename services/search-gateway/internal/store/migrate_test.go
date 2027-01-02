@@ -17,16 +17,25 @@ import (
 )
 
 func TestEmbeddedMigrationsMonotonicAndTargetVersion(t *testing.T) {
-	if TargetSchemaVersion != 4 {
-		t.Fatalf("TargetSchemaVersion = %d, want 4", TargetSchemaVersion)
+	if TargetSchemaVersion != 7 {
+		t.Fatalf("TargetSchemaVersion = %d, want 7", TargetSchemaVersion)
 	}
 
 	migs, err := LoadEmbeddedMigrations(1536)
 	if err != nil {
 		t.Fatalf("LoadEmbeddedMigrations(1536) failed: %v", err)
 	}
-	if len(migs) != 4 {
-		t.Fatalf("expected 4 migrations, got %d", len(migs))
+	if len(migs) != 7 {
+		t.Fatalf("expected 7 migrations, got %d", len(migs))
+	}
+	if !strings.Contains(migs[4].SQL, "runtime_observability_settings") || !strings.Contains(migs[4].SQL, "reranker_enabled") || !strings.Contains(migs[4].SQL, "chunk_max_chars") {
+		t.Fatalf("migration 0005 missing expected governance DDL: %s", migs[4].SQL)
+	}
+	if !strings.Contains(migs[5].SQL, "dynamic_model_providers") || !strings.Contains(migs[5].SQL, "dynamic_oidc_providers") {
+		t.Fatalf("migration 0006 missing expected dynamic provider DDL: %s", migs[5].SQL)
+	}
+	if !strings.Contains(migs[6].SQL, "eval_datasets") || !strings.Contains(migs[6].SQL, "eval_runs") {
+		t.Fatalf("migration 0007 missing expected eval persistence DDL: %s", migs[6].SQL)
 	}
 	for i, m := range migs {
 		want := int64(i + 1)
@@ -146,7 +155,7 @@ func TestCheckSchemaVersionMatch(t *testing.T) {
 	if err := CheckSchemaVersionMatch(3, false, TargetSchemaVersion); err == nil || !strings.Contains(err.Error(), "search-gateway migrate") {
 		t.Fatalf("expected error when db version lags target, got %v", err)
 	}
-	if err := CheckSchemaVersionMatch(5, false, TargetSchemaVersion); err == nil {
+	if err := CheckSchemaVersionMatch(TargetSchemaVersion+1, false, TargetSchemaVersion); err == nil {
 		t.Fatal("expected error when db version is ahead of target")
 	}
 	if err := CheckSchemaVersionMatch(TargetSchemaVersion, true, TargetSchemaVersion); err == nil || !strings.Contains(strings.ToLower(err.Error()), "dirty") {
@@ -166,21 +175,21 @@ func TestPlanPendingMigrations(t *testing.T) {
 		t.Fatalf("LoadEmbeddedMigrations failed: %v", err)
 	}
 
-	// Empty DB -> all 4 pending.
+	// Empty DB -> all 7 pending.
 	pending, err := PlanPendingMigrations(all, 0, false)
 	if err != nil {
 		t.Fatalf("PlanPendingMigrations(0, false) error: %v", err)
 	}
-	if len(pending) != 4 || pending[0].Version != 1 || pending[3].Version != 4 {
+	if len(pending) != 7 || pending[0].Version != 1 || pending[6].Version != 7 {
 		t.Fatalf("unexpected pending for empty DB: %d", len(pending))
 	}
 
-	// Baseline DB at v1 -> 2, 3, 4 pending.
+	// Baseline DB at v1 -> 2..7 pending.
 	pending, err = PlanPendingMigrations(all, 1, false)
 	if err != nil {
 		t.Fatalf("PlanPendingMigrations(1, false) error: %v", err)
 	}
-	if len(pending) != 3 || pending[0].Version != 2 || pending[2].Version != 4 {
+	if len(pending) != 6 || pending[0].Version != 2 || pending[5].Version != 7 {
 		t.Fatalf("unexpected pending for v1 DB: %+v", pending)
 	}
 

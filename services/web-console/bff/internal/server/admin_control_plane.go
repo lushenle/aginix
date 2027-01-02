@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -428,6 +429,48 @@ func (h *Handler) handleAdminListRevisions(c *gin.Context) {
 	writeRawJSON(c, resp)
 }
 
+func (h *Handler) handleAdminGetRevision(c *gin.Context) {
+	_, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"policy:read", "ops:read"})
+	if !ok {
+		return
+	}
+	cp, ok := h.controlPlaneClient(c)
+	if !ok {
+		return
+	}
+	rev := strings.TrimSpace(c.Param("revision"))
+	if rev == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_revision"})
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := cp.DoControlPlane(c.Request.Context(), http.MethodGet, "/internal/v1/control-plane/revisions/"+url.PathEscape(rev), "", nil, actorHeaders(proj, ""), reqID, traceID)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	writeRawJSON(c, resp)
+}
+
+func (h *Handler) handleAdminControlPlaneSync(c *gin.Context) {
+	token, _, ok := h.requireIdentityAndAnyPermission(c, []string{"policy:write"})
+	if !ok {
+		return
+	}
+	client, ok := h.aginix.(proxy.ModelAdminAginixClient)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "control_plane_sync_unavailable"})
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := client.TriggerControlPlaneSync(c.Request.Context(), token, reqID, traceID)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	writeRawJSON(c, resp)
+}
+
 func (h *Handler) handleAdminRollbackRevision(c *gin.Context) {
 	token, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"policy:write"})
 	if !ok {
@@ -542,6 +585,9 @@ func (h *Handler) handleAdminModels(c *gin.Context) {
 					if providers, exists := decoded["providers"]; exists {
 						result["chat_providers"] = providers
 					}
+					if reranker, exists := decoded["reranker"]; exists && reranker != nil {
+						result["reranker"] = reranker
+					}
 				}
 				if active, exists := decoded["active_tenant_model"]; exists {
 					result["active_tenant_model"] = active
@@ -566,6 +612,141 @@ func (h *Handler) handleAdminModels(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, result)
+}
+
+func (h *Handler) handleAdminRerankerProbe(c *gin.Context) {
+	token, _, ok := h.requireIdentityAndAnyPermission(c, []string{"model:read", "ops:read"})
+	if !ok {
+		return
+	}
+	client, ok := h.aginix.(proxy.GovernanceAginixClient)
+	if !ok {
+		c.JSON(http.StatusOK, gin.H{"configured": false, "reachable": false, "status_code": "not_configured"})
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := client.ProbeReranker(c.Request.Context(), token, reqID, traceID)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	writeRawJSON(c, resp)
+}
+
+func (h *Handler) handleAdminGetObservability(c *gin.Context) {
+	_, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"ops:read", "policy:read"})
+	if !ok {
+		return
+	}
+	cp, ok := h.controlPlaneClient(c)
+	if !ok {
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := cp.DoControlPlane(c.Request.Context(), http.MethodGet, "/internal/v1/control-plane/observability", "", nil, actorHeaders(proj, ""), reqID, traceID)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	writeRawJSON(c, resp)
+}
+
+func (h *Handler) handleAdminUpsertObservability(c *gin.Context) {
+	token, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"policy:write"})
+	if !ok {
+		return
+	}
+	cp, ok := h.controlPlaneClient(c)
+	if !ok {
+		return
+	}
+	raw, ok := h.readBoundedBody(c, h.cfg.Server.MaxBodyBytes)
+	if !ok {
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := cp.DoControlPlane(c.Request.Context(), http.MethodPut, "/internal/v1/control-plane/observability", "", raw, actorHeaders(proj, ""), reqID, traceID)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	if resp.Status >= 200 && resp.Status < 300 {
+		h.triggerSyncBestEffort(c.Request.Context(), token, reqID, traceID)
+	}
+	writeRawJSON(c, resp)
+}
+
+func (h *Handler) handleOpsListRevokeDeadLetters(c *gin.Context) {
+	token, _, ok := h.requireIdentityAndAnyPermission(c, []string{"ops:read"})
+	if !ok {
+		return
+	}
+	client, ok := h.aginix.(proxy.GovernanceAginixClient)
+	if !ok {
+		c.JSON(http.StatusOK, gin.H{"configured": false, "items": []any{}})
+		return
+	}
+	limit := 50
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 100 {
+			limit = n
+		}
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := client.ListRevokeDeadLetters(c.Request.Context(), token, limit, reqID, traceID)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	writeRawJSON(c, resp)
+}
+
+func (h *Handler) handleOpsReplayRevokeDeadLetter(c *gin.Context) {
+	token, _, ok := h.requireIdentityAndAnyPermission(c, []string{"policy:write"})
+	if !ok {
+		return
+	}
+	recordID := strings.TrimSpace(c.Param("record_id"))
+	if recordID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_record_id"})
+		return
+	}
+	client, ok := h.aginix.(proxy.GovernanceAginixClient)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "revoke_outbox_not_configured"})
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := client.ReplayRevokeDeadLetter(c.Request.Context(), token, recordID, reqID, traceID)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	writeRawJSON(c, resp)
+}
+
+func (h *Handler) handleOpsPurgeRevokeDeadLetter(c *gin.Context) {
+	token, _, ok := h.requireIdentityAndAnyPermission(c, []string{"policy:write"})
+	if !ok {
+		return
+	}
+	recordID := strings.TrimSpace(c.Param("record_id"))
+	if recordID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_record_id"})
+		return
+	}
+	client, ok := h.aginix.(proxy.GovernanceAginixClient)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "revoke_outbox_not_configured"})
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := client.PurgeRevokeDeadLetter(c.Request.Context(), token, recordID, reqID, traceID)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	writeRawJSON(c, resp)
 }
 
 func (h *Handler) handleAdminListModelPricing(c *gin.Context) {
@@ -1541,6 +1722,233 @@ func (h *Handler) handleAdminRevokeAPIKey(c *gin.Context) {
 	if resp.Status >= 200 && resp.Status < 300 {
 		revokeBody := extractAPIKeyRevokePayload(resp.Body, "api_key")
 		h.revokeAPIKeyInstantSync(c.Request.Context(), token, keyID, revokeBody, reqID, traceID)
+		h.triggerSyncBestEffort(c.Request.Context(), token, reqID, traceID)
+	}
+	c.Header("Cache-Control", "no-store")
+	writeRawJSON(c, resp)
+}
+
+func isValidDynamicProviderIDParam(id string, forbidGitHub bool) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	if forbidGitHub && strings.EqualFold(id, "github") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		ch := id[i]
+		ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func rejectAPIKeyAuth(c *gin.Context, proj proxy.IdentityProjection) bool {
+	if strings.EqualFold(strings.TrimSpace(proj.AuthenticationSource), "api_key") {
+		c.JSON(http.StatusForbidden, gin.H{"error": "api_key_not_allowed"})
+		return true
+	}
+	return false
+}
+
+func (h *Handler) handleAdminListDynamicModelProviders(c *gin.Context) {
+	_, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"model:read", "policy:read", "ops:read"})
+	if !ok {
+		return
+	}
+	cp, ok := h.controlPlaneClient(c)
+	if !ok {
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := cp.DoControlPlane(c.Request.Context(), http.MethodGet, "/internal/v1/control-plane/model-providers", "", nil, actorHeaders(proj, ""), reqID, traceID)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	writeRawJSON(c, resp)
+}
+
+func (h *Handler) handleAdminUpsertDynamicModelProvider(c *gin.Context) {
+	token, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"model:write", "policy:write"})
+	if !ok {
+		return
+	}
+	if rejectAPIKeyAuth(c, proj) {
+		return
+	}
+	providerID := strings.TrimSpace(c.Param("provider_id"))
+	if !isValidDynamicProviderIDParam(providerID, false) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_provider_id"})
+		return
+	}
+	cp, ok := h.controlPlaneClient(c)
+	if !ok {
+		return
+	}
+	raw, ok := h.readBoundedBody(c, h.cfg.Server.MaxBodyBytes)
+	if !ok {
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := cp.DoControlPlane(
+		c.Request.Context(),
+		http.MethodPut,
+		"/internal/v1/control-plane/model-providers/"+url.PathEscape(providerID),
+		"",
+		raw,
+		actorHeaders(proj, c.GetHeader("Idempotency-Key")),
+		reqID,
+		traceID,
+	)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	if resp.Status >= 200 && resp.Status < 300 {
+		h.triggerSyncBestEffort(c.Request.Context(), token, reqID, traceID)
+	}
+	c.Header("Cache-Control", "no-store")
+	writeRawJSON(c, resp)
+}
+
+func (h *Handler) handleAdminDeleteDynamicModelProvider(c *gin.Context) {
+	token, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"model:write", "policy:write"})
+	if !ok {
+		return
+	}
+	if rejectAPIKeyAuth(c, proj) {
+		return
+	}
+	providerID := strings.TrimSpace(c.Param("provider_id"))
+	if !isValidDynamicProviderIDParam(providerID, false) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_provider_id"})
+		return
+	}
+	cp, ok := h.controlPlaneClient(c)
+	if !ok {
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := cp.DoControlPlane(
+		c.Request.Context(),
+		http.MethodDelete,
+		"/internal/v1/control-plane/model-providers/"+url.PathEscape(providerID),
+		"",
+		nil,
+		actorHeaders(proj, c.GetHeader("Idempotency-Key")),
+		reqID,
+		traceID,
+	)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	if resp.Status >= 200 && resp.Status < 300 {
+		h.triggerSyncBestEffort(c.Request.Context(), token, reqID, traceID)
+	}
+	c.Header("Cache-Control", "no-store")
+	writeRawJSON(c, resp)
+}
+
+func (h *Handler) handleAdminListDynamicOidcProviders(c *gin.Context) {
+	_, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"policy:read", "ops:read"})
+	if !ok {
+		return
+	}
+	cp, ok := h.controlPlaneClient(c)
+	if !ok {
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := cp.DoControlPlane(c.Request.Context(), http.MethodGet, "/internal/v1/control-plane/oidc-providers", "", nil, actorHeaders(proj, ""), reqID, traceID)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	writeRawJSON(c, resp)
+}
+
+func (h *Handler) handleAdminUpsertDynamicOidcProvider(c *gin.Context) {
+	token, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"policy:write"})
+	if !ok {
+		return
+	}
+	if rejectAPIKeyAuth(c, proj) {
+		return
+	}
+	providerID := strings.TrimSpace(c.Param("provider_id"))
+	if !isValidDynamicProviderIDParam(providerID, true) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_provider_id"})
+		return
+	}
+	cp, ok := h.controlPlaneClient(c)
+	if !ok {
+		return
+	}
+	raw, ok := h.readBoundedBody(c, h.cfg.Server.MaxBodyBytes)
+	if !ok {
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := cp.DoControlPlane(
+		c.Request.Context(),
+		http.MethodPut,
+		"/internal/v1/control-plane/oidc-providers/"+url.PathEscape(providerID),
+		"",
+		raw,
+		actorHeaders(proj, c.GetHeader("Idempotency-Key")),
+		reqID,
+		traceID,
+	)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	if resp.Status >= 200 && resp.Status < 300 {
+		h.triggerSyncBestEffort(c.Request.Context(), token, reqID, traceID)
+	}
+	c.Header("Cache-Control", "no-store")
+	writeRawJSON(c, resp)
+}
+
+func (h *Handler) handleAdminDeleteDynamicOidcProvider(c *gin.Context) {
+	token, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"policy:write"})
+	if !ok {
+		return
+	}
+	if rejectAPIKeyAuth(c, proj) {
+		return
+	}
+	providerID := strings.TrimSpace(c.Param("provider_id"))
+	if !isValidDynamicProviderIDParam(providerID, true) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_provider_id"})
+		return
+	}
+	cp, ok := h.controlPlaneClient(c)
+	if !ok {
+		return
+	}
+	reqID, traceID := correlationIDs(c)
+	resp, err := cp.DoControlPlane(
+		c.Request.Context(),
+		http.MethodDelete,
+		"/internal/v1/control-plane/oidc-providers/"+url.PathEscape(providerID),
+		"",
+		nil,
+		actorHeaders(proj, c.GetHeader("Idempotency-Key")),
+		reqID,
+		traceID,
+	)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "upstream_unavailable"})
+		return
+	}
+	if resp.Status >= 200 && resp.Status < 300 {
 		h.triggerSyncBestEffort(c.Request.Context(), token, reqID, traceID)
 	}
 	c.Header("Cache-Control", "no-store")

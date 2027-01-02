@@ -1595,7 +1595,8 @@ fn can_attempt_fallback(execution: &ExecutionContext) -> bool {
 /// Pre-registered catalog of validated HTTPS chat synthesis providers with dynamic tenant routing.
 #[derive(Debug, Default)]
 pub struct ModelProviderCatalog {
-    providers: BTreeMap<String, Arc<dyn DynChatProvider>>,
+    static_providers: BTreeMap<String, Arc<dyn DynChatProvider>>,
+    dynamic_providers: std::sync::RwLock<BTreeMap<String, Arc<dyn DynChatProvider>>>,
     default_provider_id: Option<String>,
     dynamic_policy: Option<Arc<crate::DynamicPolicyStore>>,
     metrics: Option<Arc<crate::OperationalMetrics>>,
@@ -1613,11 +1614,56 @@ impl ModelProviderCatalog {
             providers.keys().next().cloned()
         };
         Self {
-            providers,
+            static_providers: providers,
+            dynamic_providers: std::sync::RwLock::new(BTreeMap::new()),
             default_provider_id,
             dynamic_policy,
             metrics: None,
         }
+    }
+
+    /// Reports whether `provider_id` is part of the immutable startup static baseline.
+    pub fn is_static_provider(&self, provider_id: &str) -> bool {
+        self.static_providers.contains_key(provider_id)
+    }
+
+    /// Atomically replaces the hot-reloaded dynamic Chat Model providers.
+    ///
+    /// Any entry whose `provider_id` collides with an immutable static startup provider is ignored
+    /// so control-plane updates can never shadow or override static baseline providers.
+    pub fn replace_dynamic_providers(&self, dynamic: BTreeMap<String, Arc<dyn DynChatProvider>>) {
+        let filtered: BTreeMap<String, Arc<dyn DynChatProvider>> = dynamic
+            .into_iter()
+            .filter(|(id, _)| !self.static_providers.contains_key(id))
+            .collect();
+        match self.dynamic_providers.write() {
+            Ok(mut guard) => *guard = filtered,
+            Err(poisoned) => *poisoned.into_inner() = filtered,
+        }
+    }
+
+    fn get_provider(&self, provider_id: &str) -> Option<Arc<dyn DynChatProvider>> {
+        if let Some(static_p) = self.static_providers.get(provider_id) {
+            return Some(Arc::clone(static_p));
+        }
+        let guard = match self.dynamic_providers.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(provider_id).cloned()
+    }
+
+    fn default_provider(&self) -> Option<(String, Arc<dyn DynChatProvider>)> {
+        if let Some(default_id) = &self.default_provider_id {
+            if let Some(p) = self.static_providers.get(default_id) {
+                return Some((default_id.clone(), Arc::clone(p)));
+            }
+        }
+        let guard = match self.dynamic_providers.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.iter().next().map(|(k, v)| (k.clone(), Arc::clone(v)))
     }
 
     /// Attaches shared process metrics for recording model fallback events.
@@ -1628,15 +1674,57 @@ impl ModelProviderCatalog {
 
     /// Returns secret-redacted metadata for all registered chat providers.
     pub fn list_providers(&self) -> Vec<crate::EffectiveModelProviderProjection> {
-        self.providers.values().map(|p| p.projection()).collect()
+        let mut merged: BTreeMap<String, crate::EffectiveModelProviderProjection> = BTreeMap::new();
+        {
+            let guard = match self.dynamic_providers.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for (id, p) in guard.iter() {
+                merged.insert(id.clone(), p.projection());
+            }
+        }
+        for (id, p) in &self.static_providers {
+            merged.insert(id.clone(), p.projection());
+        }
+        merged.into_values().collect()
     }
 
     /// Resolves the active `(provider_id, model)` for `tenant_id` (falling back to the default provider).
     pub fn resolve_tenant_model(&self, tenant_id: &str) -> Option<(String, String)> {
+        if let Some(eval_ov) = crate::current_eval_compare_overrides() {
+            if let Some(pid) = eval_ov.chat_provider_id.as_deref() {
+                if let Some(provider) = self.get_provider(pid) {
+                    let proj = provider.projection();
+                    let model = eval_ov
+                        .chat_model
+                        .as_deref()
+                        .filter(|m| proj.allowed_models.iter().any(|a| a == m))
+                        .unwrap_or(&proj.default_model)
+                        .to_owned();
+                    return Some((pid.to_owned(), model));
+                }
+            } else if let Some(requested_model) = eval_ov.chat_model.as_deref() {
+                let base_provider_id = self
+                    .dynamic_policy
+                    .as_ref()
+                    .and_then(|s| s.tenant_policy(tenant_id))
+                    .and_then(|tp| tp.chat_provider_id)
+                    .or_else(|| self.default_provider().map(|(id, _)| id));
+                if let Some(pid) = base_provider_id {
+                    if let Some(provider) = self.get_provider(&pid) {
+                        let proj = provider.projection();
+                        if proj.allowed_models.iter().any(|a| a == requested_model) {
+                            return Some((pid, requested_model.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(store) = &self.dynamic_policy {
             if let Some(tp) = store.tenant_policy(tenant_id) {
                 if let Some(pid) = tp.chat_provider_id.as_deref() {
-                    if let Some(provider) = self.providers.get(pid) {
+                    if let Some(provider) = self.get_provider(pid) {
                         let proj = provider.projection();
                         let model = tp
                             .chat_model
@@ -1649,9 +1737,8 @@ impl ModelProviderCatalog {
                 }
             }
         }
-        let default_id = self.default_provider_id.as_ref()?;
-        let provider = self.providers.get(default_id)?;
-        Some((default_id.clone(), provider.projection().default_model))
+        let (default_id, provider) = self.default_provider()?;
+        Some((default_id, provider.projection().default_model))
     }
 
     /// Resolves the ordered, deduplicated `[primary, fallback_1, ...]` model chain for `tenant_id`.
@@ -1675,7 +1762,7 @@ impl ModelProviderCatalog {
                 {
                     let pid = target.provider_id.trim();
                     let model = target.model.trim();
-                    let Some(provider) = self.providers.get(pid) else {
+                    let Some(provider) = self.get_provider(pid) else {
                         continue;
                     };
                     let proj = provider.projection();
@@ -1692,8 +1779,51 @@ impl ModelProviderCatalog {
         chain
     }
 
+    /// Validates a per-request `POST /v1/eval/compare` chat provider/model override against
+    /// registered providers (static + hot-reloaded dynamic) and their model allowlists.
+    pub fn validate_eval_model_override(
+        &self,
+        tenant_id: &str,
+        provider_id: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let target_pid = match provider_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pid) => pid.to_owned(),
+            None => self
+                .dynamic_policy
+                .as_ref()
+                .and_then(|s| s.tenant_policy(tenant_id))
+                .and_then(|tp| tp.chat_provider_id)
+                .or_else(|| self.default_provider().map(|(id, _)| id))
+                .ok_or_else(|| {
+                    AginixError::InvalidRequest("no synthesis provider configured".into())
+                })?,
+        };
+        let Some(provider) = self.get_provider(&target_pid) else {
+            return Err(AginixError::InvalidRequest(
+                "unknown chat_provider_id in eval compare overrides".into(),
+            ));
+        };
+        if let Some(requested_model) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            let proj = provider.projection();
+            if !proj.allowed_models.iter().any(|a| a == requested_model) {
+                return Err(AginixError::InvalidRequest(
+                    "chat_model is not in provider allowlist".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_prompt_profile(&self, tenant_id: &str) -> Option<crate::DynamicPromptProfile> {
         self.dynamic_policy.as_ref().and_then(|store| {
+            if let Some(eval_pid) =
+                crate::current_eval_compare_overrides().and_then(|ov| ov.prompt_profile_id)
+            {
+                if let Some(profile) = store.prompt_profile(&eval_pid) {
+                    return Some(profile);
+                }
+            }
             let tp = store.tenant_policy(tenant_id)?;
             let pid = tp.prompt_profile_id.as_deref()?;
             store.prompt_profile(pid)
@@ -1736,7 +1866,7 @@ impl ModelProviderCatalog {
                     break;
                 }
             }
-            let Some(provider) = self.providers.get(provider_id) else {
+            let Some(provider) = self.get_provider(provider_id) else {
                 continue;
             };
             match provider
@@ -1815,7 +1945,7 @@ impl ModelProviderCatalog {
                     break;
                 }
             }
-            let Some(provider) = self.providers.get(provider_id) else {
+            let Some(provider) = self.get_provider(provider_id) else {
                 continue;
             };
 
@@ -2057,8 +2187,7 @@ impl ModelProviderCatalog {
         model_override: Option<&str>,
     ) -> Result<ModelProbeOutcome> {
         let provider = self
-            .providers
-            .get(provider_id)
+            .get_provider(provider_id)
             .ok_or_else(|| AginixError::InvalidRequest("unknown chat model provider".into()))?;
         let proj = provider.projection();
         if let Some(model) = model_override.map(str::trim).filter(|m| !m.is_empty()) {
@@ -2089,10 +2218,8 @@ impl RoutingChatSynthesizer {
 impl AsyncAnswerSynthesizer for RoutingChatSynthesizer {
     fn readiness(&self) -> BoxFuture<'_, bool> {
         Box::pin(async move {
-            if let Some(default_id) = &self.catalog.default_provider_id {
-                if let Some(provider) = self.catalog.providers.get(default_id) {
-                    return provider.readiness().await;
-                }
+            if let Some((_, provider)) = self.catalog.default_provider() {
+                return provider.readiness().await;
             }
             false
         })
@@ -4284,5 +4411,123 @@ mod tests {
         ));
         assert_eq!(secondary_unused.stream_calls.load(Ordering::SeqCst), 0);
         assert_eq!(metrics_bad.snapshot().model_fallback, 0);
+    }
+
+    #[test]
+    fn catalog_hot_reloads_dynamic_providers_without_overriding_static() {
+        let static_primary = Arc::new(MockChatProvider::new(
+            "primary",
+            "gpt-static",
+            || Ok(SynthesisOutput::without_usage("static")),
+            StreamMockBehavior::Succeed(Vec::new()),
+        ));
+        let dynamic_new = Arc::new(MockChatProvider::new(
+            "deepseek-dyn",
+            "deepseek-chat",
+            || Ok(SynthesisOutput::without_usage("dynamic")),
+            StreamMockBehavior::Succeed(Vec::new()),
+        ));
+        let dynamic_shadow = Arc::new(MockChatProvider::new(
+            "primary",
+            "gpt-evil",
+            || Ok(SynthesisOutput::without_usage("shadow")),
+            StreamMockBehavior::Succeed(Vec::new()),
+        ));
+
+        let mut static_allowed = BTreeMap::new();
+        static_allowed.insert("primary".into(), BTreeSet::from(["gpt-static".into()]));
+        let seed = crate::GitHubClaimMapper::new(Vec::new(), "policy-v1").unwrap();
+        let policy_store = Arc::new(crate::DynamicPolicyStore::new(
+            crate::GlobalHardCeilings {
+                max_iterations: 4,
+                max_tasks: 16,
+                max_candidates: 100,
+                max_limit: 50,
+                quota_window_secs: 60,
+                quota_max_requests: 600,
+                quota_max_active: 32,
+                require_grounding: true,
+            },
+            static_allowed,
+            seed,
+            "policy-v1",
+        ));
+
+        let mut statics: BTreeMap<String, Arc<dyn DynChatProvider>> = BTreeMap::new();
+        statics.insert("primary".into(), static_primary);
+        let catalog = ModelProviderCatalog::new(statics, Some(Arc::clone(&policy_store)));
+        assert!(catalog.is_static_provider("primary"));
+        assert!(!catalog.is_static_provider("deepseek-dyn"));
+
+        // Hot-reload dynamic providers including a shadow attempt on "primary".
+        let mut dyn_map: BTreeMap<String, Arc<dyn DynChatProvider>> = BTreeMap::new();
+        dyn_map.insert("deepseek-dyn".into(), dynamic_new);
+        dyn_map.insert("primary".into(), dynamic_shadow);
+        catalog.replace_dynamic_providers(dyn_map);
+
+        let listed = catalog.list_providers();
+        assert_eq!(listed.len(), 2);
+        let primary_proj = listed
+            .iter()
+            .find(|p| p.provider_id == "primary")
+            .expect("static primary present");
+        assert_eq!(primary_proj.default_model, "gpt-static");
+        let dyn_proj = listed
+            .iter()
+            .find(|p| p.provider_id == "deepseek-dyn")
+            .expect("dynamic provider present");
+        assert_eq!(dyn_proj.default_model, "deepseek-chat");
+
+        // Tenant routing can select dynamic provider and fallback to static.
+        policy_store
+            .apply_snapshot(crate::DynamicPolicySnapshot {
+                revision: 2,
+                dynamic_model_providers: vec![crate::DynamicModelProviderRecord {
+                    provider_id: "deepseek-dyn".into(),
+                    display_name: "DeepSeek Dyn".into(),
+                    endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+                    allowed_hosts: vec!["api.deepseek.com".into()],
+                    default_model: "deepseek-chat".into(),
+                    allowed_models: vec!["deepseek-chat".into()],
+                    timeout_secs: 30,
+                    api_key_ciphertext: String::new(),
+                    secret_configured: true,
+                    enabled: true,
+                    revision: 1,
+                }],
+                tenant_policies: vec![crate::DynamicTenantPolicy {
+                    tenant_id: "tenant-a".into(),
+                    chat_provider_id: Some("deepseek-dyn".into()),
+                    chat_model: Some("deepseek-chat".into()),
+                    chat_fallback_models: vec![crate::ModelRouteTarget {
+                        provider_id: "primary".into(),
+                        model: "gpt-static".into(),
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            catalog.resolve_tenant_model("tenant-a"),
+            Some(("deepseek-dyn".into(), "deepseek-chat".into()))
+        );
+        assert_eq!(
+            catalog.resolve_tenant_model_chain("tenant-a"),
+            vec![
+                ("deepseek-dyn".into(), "deepseek-chat".into()),
+                ("primary".into(), "gpt-static".into()),
+            ]
+        );
+
+        // Clearing dynamic providers removes deepseek-dyn while preserving static primary.
+        catalog.replace_dynamic_providers(BTreeMap::new());
+        let after_clear = catalog.list_providers();
+        assert_eq!(after_clear.len(), 1);
+        assert_eq!(after_clear[0].provider_id, "primary");
+        assert_eq!(
+            catalog.resolve_tenant_model("tenant-a"),
+            Some(("primary".into(), "gpt-static".into()))
+        );
     }
 }

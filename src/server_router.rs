@@ -30,22 +30,25 @@ use crate::{
         revocation_ttl_for_expiry, ApiKeyRevocationStore, API_KEY_REVOCATION_TTL_GRACE_SECS,
         DEFAULT_API_KEY_REVOCATION_TTL_SECS,
     },
+    async_ports::BoxFuture,
     control_plane::MAX_API_KEY_EXPIRES_AT_UNIX_SECS,
     endpoint::{EndpointBody, EndpointMethod, EndpointRequest},
     http_clients::{DocumentProxyClient, DocumentProxyRequest},
     http_server::{
         build_security_context, endpoint_error, endpoint_request_for_search, endpoint_response,
-        extract_bearer_credential, headers_to_map, now_unix_ms, parse_fingerprint_ids_request,
-        parse_search_request, public_error_json, read_bounded_body, resolve_correlation_id,
-        resolve_w3c_trace_context, search_stream_event_sse_frame, serialize_admin_status,
-        serialize_effective_config, serialize_fingerprints, serialize_identity_projection,
-        serialize_quota_snapshot, AccessLogEntry, BodyReadError, HttpRequest, HttpResponse,
-        TrustedProxyPolicy,
+        extract_bearer_credential, headers_to_map, now_unix_ms, parse_eval_compare_request,
+        parse_fingerprint_ids_request, parse_search_request, public_error_json, read_bounded_body,
+        resolve_correlation_id, resolve_w3c_trace_context, search_stream_event_sse_frame,
+        serialize_admin_status, serialize_effective_config, serialize_fingerprints,
+        serialize_identity_projection, serialize_quota_snapshot, AccessLogEntry, BodyReadError,
+        HttpRequest, HttpResponse, TrustedProxyPolicy,
     },
     observability::{
         generate_w3c_span_id, now_unix_us, with_active_trace_context, ActiveTraceContext,
         AuditDecision, SpanAttrValue, SpanSink, TraceSpanRecord,
     },
+    redis_outbox::{DeadLetterReplayOutcome, RedisGitHubRevokeOutbox, RevokeDeadLetterSummary},
+    redis_quota::RedisCommandClient,
     wire::{parse_json, JsonValue},
     AdminReadinessChecks, AdminStatusProjection, AginixError, AsyncAuditSink, AuditEvent,
     AuditEventKind, AuditOutcome, AuditSink, AuthenticatedIdentity, CancellationToken,
@@ -58,6 +61,70 @@ use crate::{
 const DEFAULT_MAX_UPLOAD_BYTES: usize = 12 * 1024 * 1024;
 const MAX_UPLOAD_MULTIPART_PARTS: usize = 32;
 const MAX_UPLOAD_FIELD_BYTES: usize = 64 * 1024;
+
+/// Redacted health probe outcome for the configured external HTTPS reranker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RerankerProbeOutcome {
+    /// Configured reranker model name.
+    pub model: String,
+    /// Whether the reranker endpoint responded successfully.
+    pub reachable: bool,
+    /// Observed probe round-trip latency in milliseconds.
+    pub latency_ms: u64,
+    /// Optional redacted status or error code.
+    pub status_code: Option<String>,
+}
+
+/// Object-safe reranker probe adapter mounted on `POST /v1/admin/reranker/probe`.
+pub trait RerankerProbe: Send + Sync {
+    /// Executes a bounded connectivity probe against the configured reranker.
+    fn probe(&self) -> BoxFuture<'_, RerankerProbeOutcome>;
+}
+
+/// Object-safe OAuth revoke dead-letter management adapter mounted on `/v1/admin/revoke-outbox/dead-letters*`.
+pub trait RevokeOutboxAdmin: Send + Sync {
+    /// Lists up to `limit` redacted dead-letter records (never returns token material).
+    fn list_dead_letters(
+        &self,
+        limit: usize,
+    ) -> BoxFuture<'_, crate::Result<Vec<RevokeDeadLetterSummary>>>;
+    /// Atomically replays one dead-letter record back to the due queue.
+    fn replay_dead_letter(
+        &self,
+        record_id: &str,
+        now_ms: u64,
+    ) -> BoxFuture<'_, crate::Result<DeadLetterReplayOutcome>>;
+    /// Atomically purges one dead-letter record.
+    fn purge_dead_letter(&self, record_id: &str) -> BoxFuture<'_, crate::Result<bool>>;
+}
+
+impl<C> RevokeOutboxAdmin for RedisGitHubRevokeOutbox<C>
+where
+    C: RedisCommandClient + 'static,
+{
+    fn list_dead_letters(
+        &self,
+        limit: usize,
+    ) -> BoxFuture<'_, crate::Result<Vec<RevokeDeadLetterSummary>>> {
+        Box::pin(async move { RedisGitHubRevokeOutbox::list_dead_letters(self, limit).await })
+    }
+
+    fn replay_dead_letter(
+        &self,
+        record_id: &str,
+        now_ms: u64,
+    ) -> BoxFuture<'_, crate::Result<DeadLetterReplayOutcome>> {
+        let id = record_id.to_owned();
+        Box::pin(
+            async move { RedisGitHubRevokeOutbox::replay_dead_letter(self, &id, now_ms).await },
+        )
+    }
+
+    fn purge_dead_letter(&self, record_id: &str) -> BoxFuture<'_, crate::Result<bool>> {
+        let id = record_id.to_owned();
+        Box::pin(async move { RedisGitHubRevokeOutbox::purge_dead_letter(self, &id).await })
+    }
+}
 const MAX_DOCUMENT_BATCH_SIZE: usize = 100;
 const MAX_DOCUMENT_ID_BYTES: usize = 256;
 const MAX_API_KEY_ID_BYTES: usize = 128;
@@ -117,7 +184,9 @@ pub struct CompositeServerRouter<I, Q, OA> {
     effective_config: Option<EffectiveConfigProjection>,
     dynamic_policy: Option<Arc<crate::DynamicPolicyStore>>,
     model_catalog: Option<Arc<crate::ModelProviderCatalog>>,
+    reranker_probe: Option<Arc<dyn RerankerProbe>>,
     control_plane_sync: Option<Arc<dyn crate::ControlPlaneSyncTrigger>>,
+    revoke_outbox_admin: Option<Arc<dyn RevokeOutboxAdmin>>,
     api_key_revocations: Option<Arc<dyn ApiKeyRevocationStore>>,
     document_proxy: Option<Arc<dyn DocumentProxyClient>>,
     span_sink: Option<Arc<dyn SpanSink>>,
@@ -143,7 +212,9 @@ impl<I, Q, OA> Clone for CompositeServerRouter<I, Q, OA> {
             effective_config: self.effective_config.clone(),
             dynamic_policy: self.dynamic_policy.clone(),
             model_catalog: self.model_catalog.clone(),
+            reranker_probe: self.reranker_probe.clone(),
             control_plane_sync: self.control_plane_sync.clone(),
+            revoke_outbox_admin: self.revoke_outbox_admin.clone(),
             api_key_revocations: self.api_key_revocations.clone(),
             document_proxy: self.document_proxy.clone(),
             span_sink: self.span_sink.clone(),
@@ -234,7 +305,9 @@ where
             effective_config: None,
             dynamic_policy: None,
             model_catalog: None,
+            reranker_probe: None,
             control_plane_sync: None,
+            revoke_outbox_admin: None,
             api_key_revocations: None,
             document_proxy: None,
             span_sink: None,
@@ -318,6 +391,18 @@ where
         self
     }
 
+    /// Attaches an optional HTTPS reranker probe invoked by `POST /v1/admin/reranker/probe`.
+    pub fn with_reranker_probe(mut self, probe: Arc<dyn RerankerProbe>) -> Self {
+        self.reranker_probe = Some(probe);
+        self
+    }
+
+    /// Attaches an optional Redis OAuth revoke dead-letter admin handle.
+    pub fn with_revoke_outbox_admin(mut self, admin: Arc<dyn RevokeOutboxAdmin>) -> Self {
+        self.revoke_outbox_admin = Some(admin);
+        self
+    }
+
     /// Attaches a cluster-wide instant API key revocation store served by
     /// `POST /v1/admin/api-keys/:key_id/revoke`.
     pub fn with_api_key_revocation_store(mut self, store: Arc<dyn ApiKeyRevocationStore>) -> Self {
@@ -398,6 +483,7 @@ where
 
         let mut business_router = Router::new()
             .route("/v1/search", post(handle_search::<I, Q, OA>))
+            .route("/v1/eval/compare", post(handle_eval_compare::<I, Q, OA>))
             .route("/v1/auth/me", get(handle_auth_me::<I, Q, OA>))
             .route("/v1/auth/providers", get(handle_auth_providers::<I, Q, OA>))
             .route("/v1/admin/quota", get(handle_admin_quota::<I, Q, OA>))
@@ -409,8 +495,24 @@ where
                 post(handle_admin_model_probe::<I, Q, OA>),
             )
             .route(
+                "/v1/admin/reranker/probe",
+                post(handle_admin_reranker_probe::<I, Q, OA>),
+            )
+            .route(
                 "/v1/admin/control-plane/sync",
                 post(handle_admin_control_plane_sync::<I, Q, OA>),
+            )
+            .route(
+                "/v1/admin/revoke-outbox/dead-letters",
+                get(handle_admin_list_revoke_dlq::<I, Q, OA>),
+            )
+            .route(
+                "/v1/admin/revoke-outbox/dead-letters/:record_id/replay",
+                post(handle_admin_replay_revoke_dlq::<I, Q, OA>),
+            )
+            .route(
+                "/v1/admin/revoke-outbox/dead-letters/:record_id",
+                axum::routing::delete(handle_admin_purge_revoke_dlq::<I, Q, OA>),
             )
             .route(
                 "/v1/admin/api-keys/:key_id/revoke",
@@ -608,11 +710,14 @@ fn classify_aginix_route(path: &str) -> &'static str {
         "/v1/admin/config" => "admin_config",
         "/v1/admin/models" => "admin_models",
         "/v1/admin/control-plane/sync" => "admin_cp_sync",
+        "/v1/admin/reranker/probe" => "admin_reranker_probe",
+        "/v1/admin/revoke-outbox/dead-letters" => "admin_revoke_dlq",
         "/v1/admin/fingerprint-ids" => "admin_fingerprints",
         "/v1/documents" => "documents",
         "/v1/documents/upload" => "documents_upload",
         p if p.starts_with("/v1/documents/") => "documents_item",
         p if p.starts_with("/v1/admin/api-keys/") => "admin_api_key_revoke",
+        p if p.starts_with("/v1/admin/revoke-outbox/dead-letters/") => "admin_revoke_dlq",
         p if p.starts_with("/auth/github/") => "oauth",
         p if p.starts_with("/auth/oidc/") => "oidc",
         p if p.starts_with("/v1/admin/models/") => "admin_model_probe",
@@ -777,6 +882,112 @@ where
         .await;
     guard.mark_completed();
     endpoint_response(resp).into_axum_response()
+}
+
+async fn handle_eval_compare<I, Q, OA>(
+    State(state): State<Arc<CompositeServerRouter<I, Q, OA>>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response
+where
+    I: IdentityProvider + 'static,
+    Q: QuotaLimiter + 'static,
+    OA: OAuthRouteHandler + 'static,
+{
+    let (guard, cancellation) = DisconnectCancelGuard::new();
+    let identity = match authorize_any_admin_permission(&state, peer, &headers, &["eval:run"]).await
+    {
+        Ok(id) => id,
+        Err(response) => {
+            guard.mark_completed();
+            return response;
+        }
+    };
+    if !identity.permissions().iter().any(|p| p == "search:read") {
+        guard.mark_completed();
+        return redacted_oauth_error(
+            403,
+            PublicError {
+                code: PublicErrorCode::Unauthorized,
+                retryable: false,
+            },
+        )
+        .into_axum_response();
+    }
+    let peer_addr = peer.map(|ConnectInfo(addr)| addr);
+    let security = match build_security_context(&headers, peer_addr, state.trusted_proxy.as_ref()) {
+        Ok(security) => security,
+        Err(error) => {
+            guard.mark_completed();
+            return endpoint_response(endpoint_error(error)).into_axum_response();
+        }
+    };
+    let body = match read_bounded_body(body, state.max_body_bytes, state.read_timeout).await {
+        Ok(body) => body,
+        Err(error) => {
+            guard.mark_completed();
+            return body_read_error_response(error).into_axum_response();
+        }
+    };
+    let service = state.endpoint.service();
+    let (search, overrides) = match parse_eval_compare_request(
+        &headers,
+        &body,
+        service.max_timeout(),
+        service.max_limit(),
+        cancellation,
+    ) {
+        Ok(pair) => pair,
+        Err(error) => {
+            guard.mark_completed();
+            return endpoint_response(endpoint_error(error)).into_axum_response();
+        }
+    };
+    if overrides.chat_provider_id.is_some() || overrides.chat_model.is_some() {
+        let Some(catalog) = state.model_catalog.as_ref() else {
+            guard.mark_completed();
+            return endpoint_response(endpoint_error(AginixError::InvalidRequest(
+                "no synthesis provider catalog configured".into(),
+            )))
+            .into_axum_response();
+        };
+        if let Err(error) = catalog.validate_eval_model_override(
+            identity.tenant_id(),
+            overrides.chat_provider_id.as_deref(),
+            overrides.chat_model.as_deref(),
+        ) {
+            guard.mark_completed();
+            return endpoint_response(endpoint_error(error)).into_axum_response();
+        }
+    }
+    if let Some(profile_id) = overrides.prompt_profile_id.as_deref() {
+        let exists = state
+            .dynamic_policy
+            .as_ref()
+            .and_then(|store| store.prompt_profile(profile_id))
+            .is_some();
+        if !exists {
+            guard.mark_completed();
+            return endpoint_response(endpoint_error(AginixError::InvalidRequest(
+                "unknown prompt_profile_id in eval compare overrides".into(),
+            )))
+            .into_axum_response();
+        }
+    }
+    let resp = crate::with_eval_compare_overrides(
+        overrides,
+        state
+            .endpoint
+            .handle(endpoint_request_for_search(security, search)),
+    )
+    .await;
+    guard.mark_completed();
+    let mut http_resp = endpoint_response(resp);
+    http_resp
+        .headers
+        .push(("cache-control".into(), "no-store".into()));
+    http_resp.into_axum_response()
 }
 
 struct SseEventStream {
@@ -1406,10 +1617,22 @@ where
             "model": model,
         })
     });
+    let reranker_json = if can_view_catalog {
+        state.effective_config.as_ref().map(|cfg| {
+            serde_json::json!({
+                "enabled": cfg.reranker_enabled,
+                "model": cfg.reranker_model,
+                "secret_source": cfg.reranker_secret_source,
+            })
+        })
+    } else {
+        None
+    };
     let body = serde_json::json!({
         "providers": providers_json,
         "active_tenant_model": active_json,
         "synthesis_enabled": synthesis_enabled,
+        "reranker": reranker_json,
     })
     .to_string();
     let mut resp = HttpResponse::json(200, body);
@@ -3358,7 +3581,20 @@ where
         )
         .into_axum_response();
     }
-    let body = serde_json::to_string(&state.auth_providers)
+    let mut merged_oidc: BTreeMap<String, crate::PublicOidcProviderInfo> = BTreeMap::new();
+    for info in &state.auth_providers.oidc_providers {
+        merged_oidc.insert(info.provider_id.clone(), info.clone());
+    }
+    if let Some(oidc) = &state.oidc {
+        for info in oidc.public_oidc_providers() {
+            merged_oidc.entry(info.provider_id.clone()).or_insert(info);
+        }
+    }
+    let effective_providers = PublicAuthProviders {
+        github_enabled: state.auth_providers.github_enabled,
+        oidc_providers: merged_oidc.into_values().collect(),
+    };
+    let body = serde_json::to_string(&effective_providers)
         .unwrap_or_else(|_| "{\"github_enabled\":true,\"oidc_providers\":[]}".into());
     let mut resp = HttpResponse::json(200, body);
     resp.headers
@@ -3406,6 +3642,335 @@ fn body_read_error_response(error: BodyReadError) -> HttpResponse {
                 retryable: false,
             }),
         ),
+    }
+}
+
+async fn handle_admin_reranker_probe<I, Q, OA>(
+    State(state): State<Arc<CompositeServerRouter<I, Q, OA>>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Response
+where
+    I: IdentityProvider + 'static,
+    Q: QuotaLimiter + 'static,
+    OA: OAuthRouteHandler + 'static,
+{
+    if let Err(resp) =
+        authorize_any_admin_permission(&state, peer, &headers, &["model:read", "ops:read"]).await
+    {
+        return resp;
+    }
+    let Some(probe) = &state.reranker_probe else {
+        let mut resp = HttpResponse::json(
+            200,
+            serde_json::json!({
+                "configured": false,
+                "reachable": false,
+                "model": null,
+                "latency_ms": 0,
+                "status_code": "not_configured",
+            })
+            .to_string(),
+        );
+        resp.headers
+            .push(("cache-control".into(), "no-store".into()));
+        return resp.into_axum_response();
+    };
+    let outcome = probe.probe().await;
+    let mut resp = HttpResponse::json(
+        200,
+        serde_json::json!({
+            "configured": true,
+            "reachable": outcome.reachable,
+            "model": outcome.model,
+            "latency_ms": outcome.latency_ms,
+            "status_code": outcome.status_code,
+        })
+        .to_string(),
+    );
+    resp.headers
+        .push(("cache-control".into(), "no-store".into()));
+    resp.into_axum_response()
+}
+
+fn is_valid_dlq_record_id(record_id: &str) -> bool {
+    !record_id.is_empty()
+        && record_id.len() <= 128
+        && record_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+async fn handle_admin_list_revoke_dlq<I, Q, OA>(
+    State(state): State<Arc<CompositeServerRouter<I, Q, OA>>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response
+where
+    I: IdentityProvider + 'static,
+    Q: QuotaLimiter + 'static,
+    OA: OAuthRouteHandler + 'static,
+{
+    if let Err(resp) = authorize_any_admin_permission(&state, peer, &headers, &["ops:read"]).await {
+        return resp;
+    }
+    let limit = uri
+        .query()
+        .and_then(|q| {
+            q.split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(k, _)| *k == "limit")
+                .map(|(_, v)| v)
+        })
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 100);
+    let Some(admin) = &state.revoke_outbox_admin else {
+        let mut resp = HttpResponse::json(
+            200,
+            serde_json::json!({"configured": false, "items": []}).to_string(),
+        );
+        resp.headers
+            .push(("cache-control".into(), "no-store".into()));
+        return resp.into_axum_response();
+    };
+    match admin.list_dead_letters(limit).await {
+        Ok(items) => {
+            let json_items: Vec<serde_json::Value> = items
+                .into_iter()
+                .map(|item| {
+                    serde_json::json!({
+                        "record_id": item.record_id,
+                        "attempt": item.attempt,
+                        "enqueued_at_unix_ms": item.enqueued_at_unix_ms,
+                        "dead_lettered_at_unix_ms": item.dead_lettered_at_unix_ms,
+                        "replayable": item.replayable,
+                    })
+                })
+                .collect();
+            let mut resp = HttpResponse::json(
+                200,
+                serde_json::json!({"configured": true, "items": json_items}).to_string(),
+            );
+            resp.headers
+                .push(("cache-control".into(), "no-store".into()));
+            resp.into_axum_response()
+        }
+        Err(_) => redacted_oauth_error(
+            503,
+            PublicError {
+                code: PublicErrorCode::DependencyFailure,
+                retryable: true,
+            },
+        )
+        .into_axum_response(),
+    }
+}
+
+async fn handle_admin_replay_revoke_dlq<I, Q, OA>(
+    State(state): State<Arc<CompositeServerRouter<I, Q, OA>>>,
+    Path(record_id): Path<String>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Response
+where
+    I: IdentityProvider + 'static,
+    Q: QuotaLimiter + 'static,
+    OA: OAuthRouteHandler + 'static,
+{
+    let identity =
+        match authorize_any_admin_permission(&state, peer, &headers, &["policy:write"]).await {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+    if identity.authentication_source() == "api_key" {
+        return redacted_oauth_error(
+            403,
+            PublicError {
+                code: PublicErrorCode::Unauthorized,
+                retryable: false,
+            },
+        )
+        .into_axum_response();
+    }
+    if !is_valid_dlq_record_id(&record_id) {
+        return redacted_oauth_error(
+            400,
+            PublicError {
+                code: PublicErrorCode::InvalidRequest,
+                retryable: false,
+            },
+        )
+        .into_axum_response();
+    }
+    let Some(admin) = &state.revoke_outbox_admin else {
+        return redacted_oauth_error(
+            404,
+            PublicError {
+                code: PublicErrorCode::InvalidRequest,
+                retryable: false,
+            },
+        )
+        .into_axum_response();
+    };
+    let request_id = resolve_correlation_id(&headers, "x-request-id", "req")
+        .unwrap_or_else(|_| crate::http_server::generate_correlation_id("req"));
+    let (trace_id, _, _, _) = resolve_w3c_trace_context(&headers);
+    if let Err(response) = record_router_audit(
+        state.audit_sink.as_deref(),
+        &request_id,
+        &trace_id,
+        AuditEventKind::Mutation,
+        AuditOutcome::Allowed,
+        "revoke_outbox.dead_letter.replay",
+        "admin_replayed",
+        &identity,
+    )
+    .await
+    {
+        return response;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(1))
+        .unwrap_or(1);
+    match admin.replay_dead_letter(&record_id, now_ms).await {
+        Ok(DeadLetterReplayOutcome::Replayed) => {
+            let mut resp = HttpResponse::json(
+                200,
+                serde_json::json!({"replayed": true, "record_id": record_id}).to_string(),
+            );
+            resp.headers
+                .push(("cache-control".into(), "no-store".into()));
+            resp.into_axum_response()
+        }
+        Ok(DeadLetterReplayOutcome::NotFound) => redacted_oauth_error(
+            404,
+            PublicError {
+                code: PublicErrorCode::InvalidRequest,
+                retryable: false,
+            },
+        )
+        .into_axum_response(),
+        Ok(DeadLetterReplayOutcome::PayloadNotRetained) => {
+            let mut resp = HttpResponse::json(
+                409,
+                serde_json::json!({"error": "payload_not_retained", "record_id": record_id})
+                    .to_string(),
+            );
+            resp.headers
+                .push(("cache-control".into(), "no-store".into()));
+            resp.into_axum_response()
+        }
+        Err(AginixError::BudgetExceeded) => redacted_oauth_error(
+            429,
+            PublicError {
+                code: PublicErrorCode::BudgetExceeded,
+                retryable: true,
+            },
+        )
+        .into_axum_response(),
+        Err(_) => redacted_oauth_error(
+            503,
+            PublicError {
+                code: PublicErrorCode::DependencyFailure,
+                retryable: true,
+            },
+        )
+        .into_axum_response(),
+    }
+}
+
+async fn handle_admin_purge_revoke_dlq<I, Q, OA>(
+    State(state): State<Arc<CompositeServerRouter<I, Q, OA>>>,
+    Path(record_id): Path<String>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Response
+where
+    I: IdentityProvider + 'static,
+    Q: QuotaLimiter + 'static,
+    OA: OAuthRouteHandler + 'static,
+{
+    let identity =
+        match authorize_any_admin_permission(&state, peer, &headers, &["policy:write"]).await {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+    if identity.authentication_source() == "api_key" {
+        return redacted_oauth_error(
+            403,
+            PublicError {
+                code: PublicErrorCode::Unauthorized,
+                retryable: false,
+            },
+        )
+        .into_axum_response();
+    }
+    if !is_valid_dlq_record_id(&record_id) {
+        return redacted_oauth_error(
+            400,
+            PublicError {
+                code: PublicErrorCode::InvalidRequest,
+                retryable: false,
+            },
+        )
+        .into_axum_response();
+    }
+    let Some(admin) = &state.revoke_outbox_admin else {
+        return redacted_oauth_error(
+            404,
+            PublicError {
+                code: PublicErrorCode::InvalidRequest,
+                retryable: false,
+            },
+        )
+        .into_axum_response();
+    };
+    let request_id = resolve_correlation_id(&headers, "x-request-id", "req")
+        .unwrap_or_else(|_| crate::http_server::generate_correlation_id("req"));
+    let (trace_id, _, _, _) = resolve_w3c_trace_context(&headers);
+    if let Err(response) = record_router_audit(
+        state.audit_sink.as_deref(),
+        &request_id,
+        &trace_id,
+        AuditEventKind::Mutation,
+        AuditOutcome::Allowed,
+        "revoke_outbox.dead_letter.purge",
+        "admin_purged",
+        &identity,
+    )
+    .await
+    {
+        return response;
+    }
+    match admin.purge_dead_letter(&record_id).await {
+        Ok(true) => {
+            let mut resp = HttpResponse::json(
+                200,
+                serde_json::json!({"purged": true, "record_id": record_id}).to_string(),
+            );
+            resp.headers
+                .push(("cache-control".into(), "no-store".into()));
+            resp.into_axum_response()
+        }
+        Ok(false) => redacted_oauth_error(
+            404,
+            PublicError {
+                code: PublicErrorCode::InvalidRequest,
+                retryable: false,
+            },
+        )
+        .into_axum_response(),
+        Err(_) => redacted_oauth_error(
+            503,
+            PublicError {
+                code: PublicErrorCode::DependencyFailure,
+                retryable: true,
+            },
+        )
+        .into_axum_response(),
     }
 }
 

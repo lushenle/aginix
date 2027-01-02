@@ -1055,10 +1055,10 @@ func TestFuseRRFAndDimensionGuard(t *testing.T) {
 }
 
 func TestSearchSQLHasZeroILIKEAndUsesHNSWLimit(t *testing.T) {
-	queriesPath := filepath.Join("..", "..", "sql", "queries.sql")
+	queriesPath := filepath.Join("..", "..", "sql", "queries", "documents.sql")
 	raw, err := os.ReadFile(queriesPath)
 	if err != nil {
-		t.Fatalf("read queries.sql: %v", err)
+		t.Fatalf("read sql/queries/documents.sql: %v", err)
 	}
 	content := string(raw)
 	if strings.Contains(content, "SearchDocumentsFTS") || strings.Contains(content, "SearchDocumentsHybrid") {

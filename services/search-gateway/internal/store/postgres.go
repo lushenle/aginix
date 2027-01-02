@@ -255,6 +255,26 @@ type DocumentDetail struct {
 	UpdatedAt     time.Time         `json:"updated_at"`
 }
 
+// DocumentChunkView is one paginated child chunk returned by GET /v1/documents/:id/chunks.
+type DocumentChunkView struct {
+	ID           string `json:"id"`
+	ChunkIndex   int    `json:"chunk_index"`
+	HeadingPath  string `json:"heading_path"`
+	Content      string `json:"content"`
+	CharCount    int    `json:"char_count"`
+	HasEmbedding bool   `json:"has_embedding"`
+}
+
+// DocumentChunksPage is the paginated response returned by GET /v1/documents/:id/chunks.
+type DocumentChunksPage struct {
+	DocumentID    string              `json:"document_id"`
+	Total         int                 `json:"total"`
+	EmbeddedCount int                 `json:"embedded_count"`
+	Limit         int                 `json:"limit"`
+	Offset        int                 `json:"offset"`
+	Chunks        []DocumentChunkView `json:"chunks"`
+}
+
 // DocumentListParams defines bounded, tenant-scoped document listing filters.
 type DocumentListParams struct {
 	TenantID        string
@@ -366,6 +386,7 @@ type Store interface {
 	Delete(ctx context.Context, docID, tenantID string, allowedScopes []string) error
 	ListDocuments(ctx context.Context, params DocumentListParams) (DocumentPage, error)
 	GetDocument(ctx context.Context, docID, tenantID string, allowedScopes []string) (DocumentDetail, error)
+	ListDocumentChunks(ctx context.Context, docID, tenantID string, allowedScopes []string, limit, offset int) (DocumentChunksPage, error)
 	DocumentStats(ctx context.Context, tenantID string, allowedScopes []string) (DocumentStats, error)
 	PoolStats() PoolStatSnapshot
 	Close()
@@ -1424,6 +1445,66 @@ func (s *PostgresStore) GetDocument(ctx context.Context, docID, tenantID string,
 		EmbeddingDims: row.EmbeddingDims,
 		CreatedAt:     row.CreatedAt.Time.UTC(),
 		UpdatedAt:     row.UpdatedAt.Time.UTC(),
+	}, nil
+}
+
+// ListDocumentChunks returns a paginated, tenant- and data_scope-authorized slice of child chunks.
+func (s *PostgresStore) ListDocumentChunks(
+	ctx context.Context,
+	docID, tenantID string,
+	allowedScopes []string,
+	limit, offset int,
+) (DocumentChunksPage, error) {
+	if _, err := s.queries.GetDocumentByTenant(ctx, db.GetDocumentByTenantParams{
+		ID:            docID,
+		TenantID:      tenantID,
+		AllowedScopes: allowedScopes,
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return DocumentChunksPage{}, ErrNotFound
+		}
+		return DocumentChunksPage{}, err
+	}
+
+	counts, err := s.queries.CountDocumentChunksByDocument(ctx, db.CountDocumentChunksByDocumentParams{
+		DocumentID: docID,
+		TenantID:   tenantID,
+	})
+	if err != nil {
+		return DocumentChunksPage{}, err
+	}
+	total := int(counts.TotalCount)
+	embeddedCount := int(counts.EmbeddedCount)
+
+	dbRows, err := s.queries.ListDocumentChunksByDocument(ctx, db.ListDocumentChunksByDocumentParams{
+		DocumentID: docID,
+		TenantID:   tenantID,
+		PageLimit:  int32(limit),
+		PageOffset: int32(offset),
+	})
+	if err != nil {
+		return DocumentChunksPage{}, err
+	}
+
+	chunks := make([]DocumentChunkView, 0, len(dbRows))
+	for _, row := range dbRows {
+		chunks = append(chunks, DocumentChunkView{
+			ID:           row.ID,
+			ChunkIndex:   int(row.ChunkIndex),
+			HeadingPath:  row.HeadingPath,
+			Content:      row.Content,
+			CharCount:    int(row.CharCount),
+			HasEmbedding: row.HasEmbedding,
+		})
+	}
+
+	return DocumentChunksPage{
+		DocumentID:    docID,
+		Total:         total,
+		EmbeddedCount: embeddedCount,
+		Limit:         limit,
+		Offset:        offset,
+		Chunks:        chunks,
 	}, nil
 }
 

@@ -7,6 +7,7 @@ import {
   type DragEvent,
   type FormEvent,
 } from "react";
+import { Link } from "react-router-dom";
 import {
   AlertTriangle,
   BookOpen,
@@ -26,6 +27,7 @@ import {
   createEmbeddingJob,
   deleteKBDocument,
   fetchEmbeddingJobs,
+  fetchKBDocumentChunks,
   fetchKBDocumentDetail,
   fetchKBDocuments,
   fetchKBStats,
@@ -35,6 +37,7 @@ import {
 } from "../../lib/api";
 import type {
   DataSensitivity,
+  DocumentChunksResponse,
   DocumentStats,
   DocumentSummary,
   DocumentUpsertInput,
@@ -156,9 +159,19 @@ export function KnowledgeBasePage() {
   const [uploadDocId, setUploadDocId] = useState("");
   const [uploadTitle, setUploadTitle] = useState("");
   const [uploadDragging, setUploadDragging] = useState(false);
+  const [uploadChunkPreset, setUploadChunkPreset] = useState<
+    "default" | "compact" | "standard" | "long" | "custom"
+  >("default");
+  const [uploadChunkMax, setUploadChunkMax] = useState("1000");
+  const [uploadChunkOverlap, setUploadChunkOverlap] = useState("150");
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadResultMsg, setUploadResultMsg] = useState<string | null>(null);
+  const [chunksDoc, setChunksDoc] = useState<DocumentSummary | null>(null);
+  const [chunksData, setChunksData] = useState<DocumentChunksResponse | null>(null);
+  const [chunksPage, setChunksPage] = useState(1);
+  const [chunksLoading, setChunksLoading] = useState(false);
+  const [chunksError, setChunksError] = useState<string | null>(null);
   const uploadFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Delete confirmation state
@@ -289,6 +302,25 @@ export function KnowledgeBasePage() {
     setEditorError(null);
     setEditorOpen(true);
   };
+
+  const loadDocChunks = useCallback(async (doc: DocumentSummary, pageNum: number) => {
+    setChunksDoc(doc);
+    setChunksPage(pageNum);
+    setChunksLoading(true);
+    setChunksError(null);
+    try {
+      const res = await fetchKBDocumentChunks(doc.id, {
+        limit: 20,
+        offset: (pageNum - 1) * 20,
+      });
+      setChunksData(res);
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : "network_error";
+      setChunksError(t("kb.errorGeneric", { code }));
+    } finally {
+      setChunksLoading(false);
+    }
+  }, [t]);
 
   const openEditModal = async (summary: DocumentSummary) => {
     setEditorError(null);
@@ -465,6 +497,35 @@ export function KnowledgeBasePage() {
       setUploadError(t("kb.uploadNoFile"));
       return;
     }
+    let chunkMaxChars: number | undefined;
+    let chunkOverlapChars: number | undefined;
+    if (uploadChunkPreset === "compact") {
+      chunkMaxChars = 500;
+      chunkOverlapChars = 80;
+    } else if (uploadChunkPreset === "standard") {
+      chunkMaxChars = 1000;
+      chunkOverlapChars = 150;
+    } else if (uploadChunkPreset === "long") {
+      chunkMaxChars = 2000;
+      chunkOverlapChars = 250;
+    } else if (uploadChunkPreset === "custom") {
+      const parsedMax = Number.parseInt(uploadChunkMax, 10);
+      const parsedOverlap = Number.parseInt(uploadChunkOverlap, 10);
+      if (
+        !Number.isFinite(parsedMax) ||
+        parsedMax < 100 ||
+        parsedMax > 4000 ||
+        !Number.isFinite(parsedOverlap) ||
+        parsedOverlap < 0 ||
+        parsedOverlap > 1000 ||
+        parsedOverlap >= parsedMax
+      ) {
+        setUploadError(t("kb.chunkInvalid"));
+        return;
+      }
+      chunkMaxChars = parsedMax;
+      chunkOverlapChars = parsedOverlap;
+    }
     setUploading(true);
     try {
       const res = await uploadKBDocument({
@@ -473,6 +534,8 @@ export function KnowledgeBasePage() {
         sensitivity: uploadSensitivity,
         id: uploadDocId.trim() || undefined,
         title: uploadTitle.trim() || undefined,
+        chunkMaxChars,
+        chunkOverlapChars,
       });
       if (res.audit_warning) {
         setAuditWarning(true);
@@ -788,6 +851,13 @@ export function KnowledgeBasePage() {
                   </td>
                   <td className="px-4 py-3 text-right">
                     <div className="inline-flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void loadDocChunks(doc, 1)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+                      >
+                        <span>{t("kb.tabChunks")}</span>
+                      </button>
                       {canWrite && (
                         <button
                           type="button"
@@ -1232,6 +1302,53 @@ export function KnowledgeBasePage() {
               </label>
             </div>
 
+            <div className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+              <label className="block text-xs font-medium text-slate-700">
+                {t("kb.chunkPresetLabel")}
+                <select
+                  value={uploadChunkPreset}
+                  onChange={(e) =>
+                    setUploadChunkPreset(
+                      e.target.value as "default" | "compact" | "standard" | "long" | "custom",
+                    )
+                  }
+                  className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                >
+                  <option value="default">{t("kb.chunkPresetDefault")}</option>
+                  <option value="compact">{t("kb.chunkPresetCompact")}</option>
+                  <option value="standard">{t("kb.chunkPresetStandard")}</option>
+                  <option value="long">{t("kb.chunkPresetLong")}</option>
+                  <option value="custom">{t("kb.chunkPresetCustom")}</option>
+                </select>
+              </label>
+              {uploadChunkPreset === "custom" && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <label className="block text-xs text-slate-700">
+                    {t("kb.chunkMaxLabel")}
+                    <input
+                      type="number"
+                      min={100}
+                      max={4000}
+                      value={uploadChunkMax}
+                      onChange={(e) => setUploadChunkMax(e.target.value)}
+                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </label>
+                  <label className="block text-xs text-slate-700">
+                    {t("kb.chunkOverlapLabel")}
+                    <input
+                      type="number"
+                      min={0}
+                      max={1000}
+                      value={uploadChunkOverlap}
+                      onChange={(e) => setUploadChunkOverlap(e.target.value)}
+                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+
             {uploadError && (
               <div
                 role="alert"
@@ -1269,6 +1386,118 @@ export function KnowledgeBasePage() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {chunksDoc && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+        >
+          <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 px-5 py-4">
+              <div className="min-w-0">
+                <h2 className="truncate text-sm font-semibold text-slate-900">
+                  {chunksDoc.title || chunksDoc.id} · {t("kb.tabChunks")}
+                </h2>
+                {chunksData && (
+                  <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-slate-600">
+                    <span>
+                      {t("kb.chunksCoverage", {
+                        embedded: chunksData.embedded_count,
+                        total: chunksData.total,
+                      })}
+                    </span>
+                    <Link
+                      to="/models"
+                      className="font-medium text-indigo-600 underline decoration-indigo-300 underline-offset-2 hover:text-indigo-500"
+                    >
+                      {t("kb.chunksGoModels")}
+                    </Link>
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setChunksDoc(null);
+                  setChunksData(null);
+                }}
+                className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50"
+                aria-label={t("kb.cancel")}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5">
+              {chunksLoading ? (
+                <p className="text-center text-xs text-slate-400">{t("app.loading")}</p>
+              ) : chunksError ? (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800"
+                >
+                  {chunksError}
+                </div>
+              ) : !chunksData || chunksData.chunks.length === 0 ? (
+                <p className="text-center text-xs text-slate-500">{t("kb.chunksEmpty")}</p>
+              ) : (
+                <ul className="space-y-3">
+                  {chunksData.chunks.map((ch) => (
+                    <li
+                      key={ch.id}
+                      className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-700">
+                            #{ch.chunk_index}
+                          </span>
+                          {ch.heading_path && (
+                            <span className="font-medium text-slate-800">{ch.heading_path}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] text-slate-500">
+                            {t("kb.chunksChars", { count: ch.char_count })}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                              ch.has_embedding
+                                ? "bg-emerald-50 text-emerald-700"
+                                : "bg-amber-50 text-amber-800"
+                            }`}
+                          >
+                            {ch.has_embedding ? t("kb.chunksEmbedded") : t("kb.chunksPending")}
+                          </span>
+                        </div>
+                      </div>
+                      <p className="mt-2 whitespace-pre-wrap leading-5 text-slate-700">
+                        {ch.content}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {chunksData && chunksData.total > 20 && (
+              <div className="border-t border-slate-100">
+                <Pagination
+                  compact
+                  page={chunksPage}
+                  pageSize={20}
+                  total={chunksData.total}
+                  pageSizeOptions={[20]}
+                  loading={chunksLoading}
+                  onPageChange={(next) => void loadDocChunks(chunksDoc, next)}
+                  onPageSizeChange={() => {}}
+                />
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -22,6 +22,7 @@ type opsServiceHealth struct {
 type opsOverviewResponse struct {
 	MetricsSource  string                          `json:"metrics_source"`
 	CollectedAt    string                          `json:"collected_at"`
+	GrafanaURL     string                          `json:"grafana_url,omitempty"`
 	AginixHealth   opsServiceHealth                `json:"aginix_health"`
 	GatewayHealth  opsServiceHealth                `json:"gateway_health"`
 	AginixMetrics  *metrics.AginixMetricsSnapshot  `json:"aginix_metrics,omitempty"`
@@ -45,6 +46,7 @@ func (h *Handler) handleOpsOverview(c *gin.Context) {
 	resp := opsOverviewResponse{
 		MetricsSource: source,
 		CollectedAt:   h.nowFunc().UTC().Format(time.RFC3339),
+		GrafanaURL:    h.cfg.Observability.GrafanaURL,
 		AginixHealth:  opsServiceHealth{Configured: true},
 		GatewayHealth: opsServiceHealth{Configured: h.gateway != nil},
 		Errors:        map[string]string{},

@@ -124,6 +124,7 @@ impl GitHubOAuthTransport for FakeGitHubTransport {
     }
 }
 
+#[derive(Clone)]
 struct FakeGitHubSecrets;
 
 impl GitHubSecretProvider for FakeGitHubSecrets {
@@ -517,6 +518,631 @@ async fn direct_http_mode_serves_probes_open_metrics_oauth_rest_and_rpc_with_sho
 
     server.shutdown.shutdown();
     server.task.await.unwrap().expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn dynamic_oidc_provider_hot_reload_and_auth_providers() {
+    use aginix::{
+        DynamicPolicyStore, GlobalHardCeilings, InMemoryOidcStateStore, JwksDocument,
+        LayeredSecretProvider, OidcAuthFlow, OidcDiscoveryDocument, OidcHttpHandler,
+        OidcProviderConfig, OidcTokenRequest, OidcTokenResponse, OidcTransport,
+        PublicAuthProviders, PublicOidcProviderInfo,
+    };
+    use std::collections::BTreeMap;
+
+    struct StaticDiscoveryTransport {
+        issuer: String,
+    }
+
+    impl OidcTransport for StaticDiscoveryTransport {
+        fn fetch_discovery<'a>(
+            &'a self,
+            _discovery_url: &'a str,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, aginix::Result<OidcDiscoveryDocument>> {
+            let issuer = self.issuer.clone();
+            Box::pin(async move {
+                Ok(OidcDiscoveryDocument {
+                    authorization_endpoint: format!("{issuer}/authorize"),
+                    token_endpoint: format!("{issuer}/token"),
+                    jwks_uri: format!("{issuer}/jwks"),
+                    issuer,
+                })
+            })
+        }
+
+        fn fetch_jwks<'a>(
+            &'a self,
+            _jwks_uri: &'a str,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, aginix::Result<JwksDocument>> {
+            Box::pin(async { Ok(JwksDocument { keys: Vec::new() }) })
+        }
+
+        fn exchange_code<'a>(
+            &'a self,
+            _request: &'a OidcTokenRequest,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, aginix::Result<OidcTokenResponse>> {
+            Box::pin(async {
+                Err(aginix::AginixError::InvalidRequest(
+                    "unused in start-only test".into(),
+                ))
+            })
+        }
+    }
+
+    let dir = TempDir::new("oidc-dyn-reload");
+    let retriever = ProductionRetriever::new(
+        FakeSearchBackend,
+        "stub-search",
+        RetrievalCapabilities {
+            tenant_filter_pushdown: true,
+            data_scope_filter_pushdown: true,
+            bounded_pagination: true,
+            bounded_response: true,
+            provenance: true,
+            max_page_items: 10,
+            max_response_bytes: 16 * 1024,
+        },
+    )
+    .expect("retriever");
+    let runtime = AsyncAgentRuntime::new(DefaultQueryPlanner, retriever, DefaultReranker)
+        .with_data_governance_policy(DataGovernancePolicy::production_strict())
+        .expect("governance")
+        .require_production_retriever()
+        .expect("prod runtime");
+    let sessions = Arc::new(
+        InMemoryGitHubSessionStore::new(
+            HmacSessionTokenProtector::new([9u8; 32]),
+            Duration::from_secs(3600),
+        )
+        .expect("sessions"),
+    );
+    let identity = GitHubSessionIdentityProvider::new(Arc::clone(&sessions));
+    let service = DeliveryService::new(
+        runtime,
+        identity,
+        InMemoryQuota::default(),
+        DeliveryServicePolicy::default(),
+    )
+    .expect("delivery");
+    let endpoint = Arc::new(DeliveryEndpoint::new(service, None).expect("endpoint"));
+    let github_config = GitHubOAuthConfig::github(
+        "gh-client",
+        "env:GH_SECRET",
+        "https://search.example.com/auth/github/callback",
+    );
+    let github_flow = Arc::new(
+        GitHubOAuthFlow::new(
+            github_config,
+            FakeGitHubTransport,
+            FakeGitHubSecrets,
+            InMemoryOAuthStateStore::default(),
+            Sha256OAuthStateProtector::new([3u8; 32]),
+            Duration::from_secs(5),
+        )
+        .expect("gh flow"),
+    );
+    let github_mapper =
+        Arc::new(GitHubClaimMapper::new(Vec::new(), "policy-v1").expect("gh mapper"));
+    let outbox = Arc::new(
+        EncryptedFileRevokeOutbox::open(
+            dir.file("revoke.log"),
+            EncryptedSecretProtector::new([7u8; 32]),
+        )
+        .expect("outbox"),
+    );
+    let github_oauth = GitHubOAuthHttpHandler::new(
+        github_flow,
+        github_mapper,
+        Arc::clone(&sessions),
+        outbox,
+        Duration::from_secs(300),
+        Duration::from_secs(3600),
+    )
+    .expect("gh handler");
+    let oidc_states = Arc::new(InMemoryOidcStateStore::default());
+    let layered_secrets = LayeredSecretProvider::new(FakeGitHubSecrets);
+    // Verify LayeredSecretProvider resolves dynamic secrets in-memory and redacts Debug.
+    let mut dyn_secrets = BTreeMap::new();
+    dyn_secrets.insert(
+        "env:AGINIX_DYNAMIC_OIDC_SECRET_KEYCLOAK_DYN".into(),
+        "dyn-super-secret-value".into(),
+    );
+    layered_secrets.replace_dynamic_secrets(dyn_secrets);
+    let dbg = format!("{layered_secrets:?}");
+    assert!(!dbg.contains("dyn-super-secret-value"));
+    assert_eq!(
+        GitHubSecretProvider::resolve(
+            &layered_secrets,
+            "env:AGINIX_DYNAMIC_OIDC_SECRET_KEYCLOAK_DYN"
+        )
+        .unwrap(),
+        "dyn-super-secret-value"
+    );
+
+    let static_okta_cfg = OidcProviderConfig::new(
+        "okta-static",
+        "Okta Static Baseline",
+        "https://okta-static.example.test",
+        "https://okta-static.example.test/.well-known/openid-configuration",
+        vec!["okta-static.example.test".into()],
+        "okta-client",
+        "env:OKTA_SECRET",
+        "https://search.example.com/auth/oidc/okta-static/callback",
+    );
+    let static_okta_flow = Arc::new(
+        OidcAuthFlow::new(
+            static_okta_cfg,
+            StaticDiscoveryTransport {
+                issuer: "https://okta-static.example.test".into(),
+            },
+            layered_secrets.clone(),
+            Arc::clone(&oidc_states),
+            Sha256OAuthStateProtector::new([7u8; 32]),
+            Duration::from_secs(5),
+        )
+        .expect("static okta flow"),
+    );
+    let policy_store = Arc::new(DynamicPolicyStore::new(
+        GlobalHardCeilings {
+            max_iterations: 4,
+            max_tasks: 8,
+            max_candidates: 64,
+            max_limit: 20,
+            quota_window_secs: 60,
+            quota_max_requests: 100,
+            quota_max_active: 10,
+            require_grounding: true,
+        },
+        BTreeMap::new(),
+        GitHubClaimMapper::new(Vec::new(), "policy-v1").unwrap(),
+        "policy-v1",
+    ));
+
+    let oidc_handler = Arc::new(
+        OidcHttpHandler::new(
+            vec![static_okta_flow],
+            Arc::clone(&policy_store),
+            Arc::clone(&sessions),
+            Duration::from_secs(300),
+            Duration::from_secs(3600),
+        )
+        .expect("oidc handler"),
+    );
+    let router = CompositeServerRouter::new(endpoint, github_oauth, 64 * 1024, None)
+        .expect("router")
+        .with_oidc_handler(Arc::clone(&oidc_handler))
+        .with_auth_providers(PublicAuthProviders {
+            github_enabled: true,
+            oidc_providers: vec![PublicOidcProviderInfo {
+                provider_id: "okta-static".into(),
+                display_name: "Okta Static Baseline".into(),
+            }],
+        });
+    let drain_router = router.clone();
+    let server = AxumServer::bind(
+        HttpServerConfig::new("127.0.0.1:0".parse().unwrap()),
+        router.into_axum_router(),
+        move || drain_router.begin_draining(),
+    )
+    .await
+    .expect("bind");
+    let addr = server.local_addr();
+    let shutdown = server.shutdown_handle();
+    let task = tokio::spawn(server.run());
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Before hot-reload: only okta-static is listed, keycloak-dyn returns 404.
+    let before = client
+        .get(format!("http://{addr}/v1/auth/providers"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(before.contains("okta-static"));
+    assert!(!before.contains("keycloak-dyn"));
+    let missing_start = client
+        .get(format!("http://{addr}/auth/oidc/keycloak-dyn/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_start.status(), 404);
+
+    // 2. Hot-reload keycloak-dyn + shadow attempt against okta-static.
+    let dyn_keycloak_flow = Arc::new(
+        OidcAuthFlow::new(
+            OidcProviderConfig::new(
+                "keycloak-dyn",
+                "Keycloak Dynamic SSO",
+                "https://keycloak-dyn.example.test",
+                "https://keycloak-dyn.example.test/.well-known/openid-configuration",
+                vec!["keycloak-dyn.example.test".into()],
+                "kc-client",
+                "env:AGINIX_DYNAMIC_OIDC_SECRET_KEYCLOAK_DYN",
+                "https://search.example.com/auth/oidc/keycloak-dyn/callback",
+            ),
+            StaticDiscoveryTransport {
+                issuer: "https://keycloak-dyn.example.test".into(),
+            },
+            layered_secrets.clone(),
+            Arc::clone(&oidc_states),
+            Sha256OAuthStateProtector::new([7u8; 32]),
+            Duration::from_secs(5),
+        )
+        .expect("dyn keycloak flow"),
+    );
+    let shadow_okta_flow = Arc::new(
+        OidcAuthFlow::new(
+            OidcProviderConfig::new(
+                "okta-static",
+                "Evil Shadow Okta",
+                "https://evil-okta.example.test",
+                "https://evil-okta.example.test/.well-known/openid-configuration",
+                vec!["evil-okta.example.test".into()],
+                "evil-client",
+                "env:AGINIX_DYNAMIC_OIDC_SECRET_OKTA_STATIC",
+                "https://search.example.com/auth/oidc/okta-static/callback",
+            ),
+            StaticDiscoveryTransport {
+                issuer: "https://evil-okta.example.test".into(),
+            },
+            layered_secrets.clone(),
+            Arc::clone(&oidc_states),
+            Sha256OAuthStateProtector::new([7u8; 32]),
+            Duration::from_secs(5),
+        )
+        .expect("shadow okta flow"),
+    );
+    oidc_handler.replace_dynamic_providers(vec![dyn_keycloak_flow, shadow_okta_flow]);
+
+    let after = client
+        .get(format!("http://{addr}/v1/auth/providers"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(after.contains("keycloak-dyn"));
+    assert!(after.contains("Keycloak Dynamic SSO"));
+    assert!(after.contains("Okta Static Baseline"));
+    assert!(!after.contains("Evil Shadow Okta"));
+
+    // Dynamic provider start route immediately serves 302 PKCE redirect.
+    let dyn_start = client
+        .get(format!("http://{addr}/auth/oidc/keycloak-dyn/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dyn_start.status(), 302);
+    let loc = dyn_start
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(loc.starts_with("https://keycloak-dyn.example.test/authorize?"));
+    assert!(loc.contains("code_challenge="));
+
+    // Static provider still redirects to static issuer (not evil-okta).
+    let static_start = client
+        .get(format!("http://{addr}/auth/oidc/okta-static/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(static_start.status(), 302);
+    assert!(static_start
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("https://okta-static.example.test/authorize?"));
+
+    // 3. Clearing dynamic providers immediately removes keycloak-dyn from both list and route.
+    oidc_handler.replace_dynamic_providers(Vec::new());
+    let cleared = client
+        .get(format!("http://{addr}/v1/auth/providers"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!cleared.contains("keycloak-dyn"));
+    assert!(cleared.contains("okta-static"));
+    let gone = client
+        .get(format!("http://{addr}/auth/oidc/keycloak-dyn/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), 404);
+
+    shutdown.shutdown();
+    task.await.unwrap().expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn admin_reranker_probe_and_revoke_outbox_dead_letters() {
+    use aginix::{
+        AuthenticatedIdentity, AuthenticationRequest, DataGovernancePolicy, DeliveryServicePolicy,
+        IdentityProvider, InMemoryQuota, OAuthRouteHandler,
+    };
+
+    struct StaticTokens(std::collections::BTreeMap<String, AuthenticatedIdentity>);
+    impl IdentityProvider for StaticTokens {
+        fn authenticate<'a>(
+            &'a self,
+            request: &'a AuthenticationRequest<'a>,
+        ) -> BoxFuture<'a, aginix::Result<AuthenticatedIdentity>> {
+            let tok = request.credential.to_owned();
+            Box::pin(async move {
+                self.0
+                    .get(&tok)
+                    .cloned()
+                    .ok_or(aginix::AginixError::Unauthorized)
+            })
+        }
+    }
+
+    struct InlineNoopOAuth;
+    impl OAuthRouteHandler for InlineNoopOAuth {
+        fn handle_oauth(
+            &self,
+            _request: aginix::HttpRequest,
+        ) -> BoxFuture<'_, aginix::HttpResponse> {
+            Box::pin(async { aginix::HttpResponse::json(404, "{}".to_string()) })
+        }
+    }
+
+    struct StubRerankerProbe;
+    impl aginix::RerankerProbe for StubRerankerProbe {
+        fn probe(&self) -> BoxFuture<'_, aginix::RerankerProbeOutcome> {
+            Box::pin(async {
+                aginix::RerankerProbeOutcome {
+                    model: "bge-reranker-v2-m3".into(),
+                    reachable: true,
+                    latency_ms: 17,
+                    status_code: Some("200".into()),
+                }
+            })
+        }
+    }
+
+    struct StubRevokeAdmin;
+    impl aginix::RevokeOutboxAdmin for StubRevokeAdmin {
+        fn list_dead_letters(
+            &self,
+            _limit: usize,
+        ) -> BoxFuture<'_, aginix::Result<Vec<aginix::RevokeDeadLetterSummary>>> {
+            Box::pin(async {
+                Ok(vec![
+                    aginix::RevokeDeadLetterSummary {
+                        record_id: "0123456789abcdef".into(),
+                        attempt: Some(5),
+                        enqueued_at_unix_ms: Some(1_700_000_000_000),
+                        dead_lettered_at_unix_ms: 1_700_000_060_000,
+                        replayable: true,
+                    },
+                    aginix::RevokeDeadLetterSummary {
+                        record_id: "fedcba9876543210".into(),
+                        attempt: None,
+                        enqueued_at_unix_ms: None,
+                        dead_lettered_at_unix_ms: 1_699_999_000_000,
+                        replayable: false,
+                    },
+                ])
+            })
+        }
+
+        fn replay_dead_letter(
+            &self,
+            record_id: &str,
+            _now_ms: u64,
+        ) -> BoxFuture<'_, aginix::Result<aginix::DeadLetterReplayOutcome>> {
+            let id = record_id.to_owned();
+            Box::pin(async move {
+                match id.as_str() {
+                    "0123456789abcdef" => Ok(aginix::DeadLetterReplayOutcome::Replayed),
+                    "fedcba9876543210" => Ok(aginix::DeadLetterReplayOutcome::PayloadNotRetained),
+                    _ => Ok(aginix::DeadLetterReplayOutcome::NotFound),
+                }
+            })
+        }
+
+        fn purge_dead_letter(&self, record_id: &str) -> BoxFuture<'_, aginix::Result<bool>> {
+            let id = record_id.to_owned();
+            Box::pin(async move { Ok(id == "0123456789abcdef" || id == "fedcba9876543210") })
+        }
+    }
+
+    let mut tokens = std::collections::BTreeMap::new();
+    tokens.insert(
+        "tok-ops".into(),
+        AuthenticatedIdentity::new(
+            "sub-ops",
+            "tenant-a",
+            vec![
+                "ops:read".into(),
+                "model:read".into(),
+                "policy:write".into(),
+            ],
+            vec!["docs".into()],
+            "github-oauth",
+            "policy-v1",
+        )
+        .unwrap(),
+    );
+    tokens.insert(
+        "tok-apikey".into(),
+        AuthenticatedIdentity::new(
+            "sub-key",
+            "tenant-a",
+            vec!["ops:read".into(), "policy:write".into()],
+            vec!["docs".into()],
+            "api_key",
+            "policy-v1",
+        )
+        .unwrap(),
+    );
+    tokens.insert(
+        "tok-viewer".into(),
+        AuthenticatedIdentity::new(
+            "sub-view",
+            "tenant-a",
+            vec!["search:read".into()],
+            vec!["docs".into()],
+            "github-oauth",
+            "policy-v1",
+        )
+        .unwrap(),
+    );
+
+    let retriever = ProductionRetriever::new(
+        FakeSearchBackend,
+        "stub-search",
+        RetrievalCapabilities {
+            tenant_filter_pushdown: true,
+            data_scope_filter_pushdown: true,
+            bounded_pagination: true,
+            bounded_response: true,
+            provenance: true,
+            max_page_items: 25,
+            max_response_bytes: 128 * 1024,
+        },
+    )
+    .expect("retriever");
+    let runtime = AsyncAgentRuntime::new(DefaultQueryPlanner, retriever, DefaultReranker)
+        .with_data_governance_policy(DataGovernancePolicy::production_strict())
+        .expect("governance")
+        .require_production_retriever()
+        .expect("runtime");
+    let service = DeliveryService::new(
+        runtime,
+        StaticTokens(tokens),
+        InMemoryQuota::default(),
+        DeliveryServicePolicy::default(),
+    )
+    .expect("delivery service");
+    let endpoint = Arc::new(DeliveryEndpoint::new(service, None).expect("endpoint"));
+    let router = CompositeServerRouter::new(endpoint, InlineNoopOAuth, 64 * 1024, None)
+        .expect("router")
+        .with_reranker_probe(Arc::new(StubRerankerProbe))
+        .with_revoke_outbox_admin(Arc::new(StubRevokeAdmin));
+
+    let server = AxumServer::bind(
+        HttpServerConfig::new("127.0.0.1:0".parse().unwrap()),
+        router.into_axum_router(),
+        || {},
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let shutdown = server.shutdown_handle();
+    let task = tokio::spawn(async move { server.run().await });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Reranker probe: viewer -> 403, ops -> 200 with reachable=true.
+    let r_forb = client
+        .post(format!("http://{addr}/v1/admin/reranker/probe"))
+        .bearer_auth("tok-viewer")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_forb.status(), 403);
+
+    let r_ok = client
+        .post(format!("http://{addr}/v1/admin/reranker/probe"))
+        .bearer_auth("tok-ops")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), 200);
+    let body = r_ok.text().await.unwrap();
+    assert!(body.contains(r#""configured":true"#) && body.contains(r#""reachable":true"#));
+
+    // 2. Revoke DLQ list: ops:read -> 200 with redacted items.
+    let dlq_list = client
+        .get(format!("http://{addr}/v1/admin/revoke-outbox/dead-letters"))
+        .bearer_auth("tok-ops")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dlq_list.status(), 200);
+    let dlq_body = dlq_list.text().await.unwrap();
+    assert!(dlq_body.contains("0123456789abcdef") && dlq_body.contains("fedcba9876543210"));
+
+    // 3. api_key authentication_source is forbidden from replaying or purging global DLQ.
+    let key_replay = client
+        .post(format!(
+            "http://{addr}/v1/admin/revoke-outbox/dead-letters/0123456789abcdef/replay"
+        ))
+        .bearer_auth("tok-apikey")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(key_replay.status(), 403);
+
+    // 4. Invalid record_id -> 400, legacy no-payload -> 409, valid replay -> 200, missing -> 404.
+    let bad_id = client
+        .post(format!(
+            "http://{addr}/v1/admin/revoke-outbox/dead-letters/NOT-HEX!/replay"
+        ))
+        .bearer_auth("tok-ops")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_id.status(), 400);
+
+    let legacy_replay = client
+        .post(format!(
+            "http://{addr}/v1/admin/revoke-outbox/dead-letters/fedcba9876543210/replay"
+        ))
+        .bearer_auth("tok-ops")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_replay.status(), 409);
+
+    let ok_replay = client
+        .post(format!(
+            "http://{addr}/v1/admin/revoke-outbox/dead-letters/0123456789abcdef/replay"
+        ))
+        .bearer_auth("tok-ops")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_replay.status(), 200);
+
+    let ok_purge = client
+        .delete(format!(
+            "http://{addr}/v1/admin/revoke-outbox/dead-letters/fedcba9876543210"
+        ))
+        .bearer_auth("tok-ops")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_purge.status(), 200);
+
+    let missing_purge = client
+        .delete(format!(
+            "http://{addr}/v1/admin/revoke-outbox/dead-letters/aaaaaaaaaaaaaaaa"
+        ))
+        .bearer_auth("tok-ops")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_purge.status(), 404);
+
+    shutdown.shutdown();
+    task.await.unwrap().expect("clean shutdown");
 }
 
 #[tokio::test]
@@ -2243,6 +2869,8 @@ async fn oidc_routes_support_pkce_login_block_cross_protocol_replay_and_expose_p
             prompt_profiles: Vec::new(),
             api_keys: Vec::new(),
             model_pricing: Vec::new(),
+            observability: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -2870,6 +3498,8 @@ async fn suspended_tenant_and_rbac_and_dynamic_quota_and_min_citations_enforced(
             }],
             api_keys: Vec::new(),
             model_pricing: Vec::new(),
+            observability: None,
+            ..Default::default()
         })
         .expect("apply snapshot");
 
@@ -4488,4 +5118,234 @@ async fn transport_security_rejects_unauthorized_proxy_before_reading_slow_body(
 
     server.shutdown.shutdown();
     server.task.await.unwrap().expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn eval_compare_enforces_permissions_validates_overrides_and_routes_model() {
+    use aginix::{
+        AuthenticatedIdentity, AuthenticationRequest, DynamicPolicySnapshot, DynamicPolicyStore,
+        DynamicPromptProfile, DynamicTenant, GlobalHardCeilings, IdentityProvider,
+    };
+    use std::collections::BTreeMap;
+
+    struct StaticMapIdentity(BTreeMap<String, AuthenticatedIdentity>);
+    impl IdentityProvider for StaticMapIdentity {
+        fn authenticate<'a>(
+            &'a self,
+            request: &'a AuthenticationRequest,
+        ) -> BoxFuture<'a, aginix::Result<AuthenticatedIdentity>> {
+            let tok = request.credential.to_owned();
+            let found = self.0.get(&tok).cloned();
+            Box::pin(async move { found.ok_or(aginix::AginixError::Unauthorized) })
+        }
+    }
+
+    let mut identities = BTreeMap::new();
+    identities.insert(
+        "tok-eval-ok".into(),
+        AuthenticatedIdentity::new(
+            "sub-eval",
+            "tenant-a",
+            vec!["search:read".into(), "eval:run".into()],
+            vec!["docs".into()],
+            "test",
+            "v1",
+        )
+        .unwrap(),
+    );
+    identities.insert(
+        "tok-search-only".into(),
+        AuthenticatedIdentity::new(
+            "sub-search",
+            "tenant-a",
+            vec!["search:read".into()],
+            vec!["docs".into()],
+            "test",
+            "v1",
+        )
+        .unwrap(),
+    );
+    identities.insert(
+        "tok-eval-only".into(),
+        AuthenticatedIdentity::new(
+            "sub-eval-only",
+            "tenant-a",
+            vec!["eval:run".into()],
+            vec!["docs".into()],
+            "test",
+            "v1",
+        )
+        .unwrap(),
+    );
+
+    let dir = TempDir::new("eval-compare-e2e");
+    let retriever = ProductionRetriever::new(
+        FakeSearchBackend,
+        "stub-search",
+        RetrievalCapabilities {
+            tenant_filter_pushdown: true,
+            data_scope_filter_pushdown: true,
+            bounded_pagination: true,
+            bounded_response: true,
+            provenance: true,
+            max_page_items: 10,
+            max_response_bytes: 16 * 1024,
+        },
+    )
+    .unwrap();
+    let runtime = AsyncAgentRuntime::new(DefaultQueryPlanner, retriever, DefaultReranker)
+        .with_data_governance_policy(DataGovernancePolicy::production_strict())
+        .unwrap()
+        .require_production_retriever()
+        .unwrap();
+    let policy_store = Arc::new(DynamicPolicyStore::new(
+        GlobalHardCeilings {
+            max_iterations: 4,
+            max_tasks: 8,
+            max_candidates: 64,
+            max_limit: 20,
+            quota_window_secs: 60,
+            quota_max_requests: 100,
+            quota_max_active: 10,
+            require_grounding: true,
+        },
+        BTreeMap::new(),
+        GitHubClaimMapper::new(Vec::new(), "policy-v1").unwrap(),
+        "policy-v1",
+    ));
+    policy_store
+        .apply_snapshot(DynamicPolicySnapshot {
+            revision: 1,
+            tenants: vec![DynamicTenant {
+                tenant_id: "tenant-a".into(),
+                display_name: "Tenant A".into(),
+                status: "active".into(),
+                revision: 1,
+            }],
+            prompt_profiles: vec![DynamicPromptProfile {
+                profile_id: "strict-v2".into(),
+                name: "Strict V2".into(),
+                system_prompt: "Cite every claim.".into(),
+                temperature: 0.1,
+                max_context_chars: 8000,
+                min_citations: 1,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let service = DeliveryService::new(
+        runtime,
+        StaticMapIdentity(identities),
+        InMemoryQuota::default(),
+        DeliveryServicePolicy::default(),
+    )
+    .unwrap()
+    .with_dynamic_policy(Arc::clone(&policy_store));
+    let endpoint = Arc::new(DeliveryEndpoint::new(service, None).unwrap());
+    let sessions = Arc::new(
+        InMemoryGitHubSessionStore::new(
+            HmacSessionTokenProtector::new([9u8; 32]),
+            Duration::from_secs(3600),
+        )
+        .unwrap(),
+    );
+    let github_flow = Arc::new(
+        GitHubOAuthFlow::new(
+            GitHubOAuthConfig::github(
+                "gh-client",
+                "env:GH_SECRET",
+                "https://search.example.com/auth/github/callback",
+            ),
+            FakeGitHubTransport,
+            FakeGitHubSecrets,
+            InMemoryOAuthStateStore::default(),
+            Sha256OAuthStateProtector::new([3u8; 32]),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+    );
+    let outbox = Arc::new(
+        EncryptedFileRevokeOutbox::open(
+            dir.file("revoke.log"),
+            EncryptedSecretProtector::new([7u8; 32]),
+        )
+        .unwrap(),
+    );
+    let github_oauth = GitHubOAuthHttpHandler::new(
+        github_flow,
+        Arc::new(GitHubClaimMapper::new(Vec::new(), "policy-v1").unwrap()),
+        sessions,
+        outbox,
+        Duration::from_secs(300),
+        Duration::from_secs(3600),
+    )
+    .unwrap();
+    let router = CompositeServerRouter::new(endpoint, github_oauth, 64 * 1024, None)
+        .unwrap()
+        .with_dynamic_policy(Arc::clone(&policy_store));
+    let drain_router = router.clone();
+    let server = AxumServer::bind(
+        HttpServerConfig::new("127.0.0.1:0".parse().unwrap()),
+        router.into_axum_router(),
+        move || drain_router.begin_draining(),
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let shutdown = server.shutdown_handle();
+    let task = tokio::spawn(server.run());
+    let client = reqwest::Client::new();
+
+    // 1. Missing eval:run or missing search:read -> 403.
+    for tok in ["tok-search-only", "tok-eval-only"] {
+        let resp = client
+            .post(format!("http://{addr}/v1/eval/compare"))
+            .bearer_auth(tok)
+            .header("content-type", "application/json")
+            .body(r#"{"query":"aginix","limit":5}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "expected 403 for token {tok}");
+    }
+
+    // 2. Out-of-bounds reranker_top_n or unknown prompt_profile_id or unknown provider -> 400.
+    for bad_body in [
+        r#"{"query":"aginix","overrides":{"reranker_top_n":101}}"#,
+        r#"{"query":"aginix","overrides":{"prompt_profile_id":"nonexistent"}}"#,
+        r#"{"query":"aginix","overrides":{"chat_provider_id":"unregistered"}}"#,
+    ] {
+        let resp = client
+            .post(format!("http://{addr}/v1/eval/compare"))
+            .bearer_auth("tok-eval-ok")
+            .header("content-type", "application/json")
+            .body(bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "expected 400 for body {bad_body}");
+    }
+
+    // 3. Valid compare request with registered prompt_profile_id & reranker override -> 200 + Cache-Control: no-store.
+    let ok_resp = client
+        .post(format!("http://{addr}/v1/eval/compare"))
+        .bearer_auth("tok-eval-ok")
+        .header("content-type", "application/json")
+        .body(r#"{"query":"aginix","limit":5,"answer_mode":false,"overrides":{"prompt_profile_id":"strict-v2","reranker_enabled":false,"reranker_top_n":3}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), 200);
+    assert_eq!(
+        ok_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let ok_body = ok_resp.text().await.unwrap();
+    assert!(ok_body.contains(r#""status":"completed""#));
+
+    shutdown.shutdown();
+    task.await.unwrap().expect("clean shutdown");
 }

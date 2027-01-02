@@ -67,6 +67,35 @@ type DocumentChunk struct {
 	UpdatedAt   pgtype.Timestamptz
 }
 
+type DynamicModelProvider struct {
+	ProviderID       string
+	DisplayName      string
+	Endpoint         string
+	AllowedHosts     []string
+	DefaultModel     string
+	AllowedModels    []string
+	TimeoutSecs      int32
+	ApiKeyCiphertext string
+	Enabled          bool
+	Revision         int64
+	UpdatedAt        pgtype.Timestamptz
+}
+
+type DynamicOidcProvider struct {
+	ProviderID             string
+	DisplayName            string
+	Issuer                 string
+	ClientID               string
+	ClientSecretCiphertext string
+	RedirectUri            string
+	AllowedHosts           []string
+	Scopes                 []string
+	GroupsClaim            string
+	Enabled                bool
+	Revision               int64
+	UpdatedAt              pgtype.Timestamptz
+}
+
 type EmbeddingJob struct {
 	JobID          string
 	TenantID       string
@@ -88,6 +117,32 @@ type EmbeddingJob struct {
 	CreatedAt      pgtype.Timestamptz
 	UpdatedAt      pgtype.Timestamptz
 	FinishedAt     pgtype.Timestamptz
+}
+
+type EvalDataset struct {
+	DatasetID   string
+	TenantID    string
+	Name        string
+	Description string
+	CasesJson   []byte
+	CaseCount   int32
+	Revision    int64
+	CreatedByFp string
+	CreatedAt   pgtype.Timestamptz
+	UpdatedAt   pgtype.Timestamptz
+}
+
+type EvalRun struct {
+	RunID                string
+	DatasetID            pgtype.Text
+	TenantID             string
+	Label                string
+	ExperimentConfigJson []byte
+	SummaryJson          []byte
+	CaseOutcomesJson     []byte
+	Status               string
+	CreatedByFp          string
+	CreatedAt            pgtype.Timestamptz
 }
 
 type ModelPricing struct {
@@ -118,6 +173,14 @@ type PromptProfile struct {
 	MinCitations    int32
 	Revision        int64
 	UpdatedAt       pgtype.Timestamptz
+}
+
+type RuntimeObservabilitySetting struct {
+	ID                   int16
+	TraceSampleRatio     float64
+	SlowQueryThresholdMs int32
+	Revision             int64
+	UpdatedAt            pgtype.Timestamptz
 }
 
 type SchemaMigration struct {
@@ -177,6 +240,10 @@ type TenantPolicy struct {
 	BudgetExceededAction   string
 	Revision               int64
 	UpdatedAt              pgtype.Timestamptz
+	RerankerEnabled        pgtype.Bool
+	RerankerTopN           pgtype.Int4
+	ChunkMaxChars          pgtype.Int4
+	ChunkOverlapChars      pgtype.Int4
 }
 
 type TokenUsageLedger struct {

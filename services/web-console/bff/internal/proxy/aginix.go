@@ -630,6 +630,43 @@ func (c *HTTPClient) logoutAt(ctx context.Context, endpointPath, bearerToken, re
 }
 
 // Search forwards POST /v1/search with the user's Bearer session and returns the bounded response.
+// EvalCompareAginixClient is an optional interface implemented by HTTPClient to invoke
+// aginix-server's controlled experiment endpoint POST /v1/eval/compare.
+type EvalCompareAginixClient interface {
+	EvalCompare(ctx context.Context, bearerToken string, body []byte, requestID, traceID string) (RawResponse, error)
+}
+
+// EvalCompare forwards a controlled experiment search comparison to POST /v1/eval/compare.
+func (c *HTTPClient) EvalCompare(
+	ctx context.Context,
+	bearerToken string,
+	body []byte,
+	requestID, traceID string,
+) (RawResponse, error) {
+	req, err := c.newRequest(ctx, http.MethodPost, "/v1/eval/compare", "", bytes.NewReader(body), requestID, traceID, true)
+	if err != nil {
+		return RawResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return RawResponse{}, err
+	}
+	defer resp.Body.Close()
+	raw, err := readBounded(resp.Body, maxUpstreamResponseBytes)
+	if err != nil {
+		return RawResponse{}, err
+	}
+	return RawResponse{
+		Status:      resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+		Body:        raw,
+		RequestID:   resp.Header.Get("X-Request-Id"),
+		TraceID:     resp.Header.Get("X-Trace-Id"),
+	}, nil
+}
+
 func (c *HTTPClient) Search(
 	ctx context.Context,
 	bearerToken string,
@@ -802,6 +839,15 @@ type ModelAdminAginixClient interface {
 	TriggerControlPlaneSync(ctx context.Context, bearerToken, requestID, traceID string) (RawResponse, error)
 }
 
+// GovernanceAginixClient is an optional extension implemented by HTTPClient for
+// reranker probes and Redis OAuth revoke dead-letter queue administration.
+type GovernanceAginixClient interface {
+	ProbeReranker(ctx context.Context, bearerToken, requestID, traceID string) (RawResponse, error)
+	ListRevokeDeadLetters(ctx context.Context, bearerToken string, limit int, requestID, traceID string) (RawResponse, error)
+	ReplayRevokeDeadLetter(ctx context.Context, bearerToken, recordID, requestID, traceID string) (RawResponse, error)
+	PurgeRevokeDeadLetter(ctx context.Context, bearerToken, recordID, requestID, traceID string) (RawResponse, error)
+}
+
 // AdminModels proxies GET /v1/admin/models with the user's Bearer session token.
 func (c *HTTPClient) AdminModels(
 	ctx context.Context,
@@ -828,6 +874,57 @@ func (c *HTTPClient) AdminModels(
 		RequestID:   resp.Header.Get("X-Request-Id"),
 		TraceID:     resp.Header.Get("X-Trace-Id"),
 	}, nil
+}
+
+func (c *HTTPClient) doAdminJSON(
+	ctx context.Context,
+	method, path, rawQuery, bearerToken, requestID, traceID string,
+) (RawResponse, error) {
+	req, err := c.newRequest(ctx, method, path, rawQuery, nil, requestID, traceID, true)
+	if err != nil {
+		return RawResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerToken)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return RawResponse{}, err
+	}
+	defer resp.Body.Close()
+	raw, err := readBounded(resp.Body, maxUpstreamResponseBytes)
+	if err != nil {
+		return RawResponse{}, err
+	}
+	return RawResponse{
+		Status:      resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+		Body:        raw,
+		RequestID:   resp.Header.Get("X-Request-Id"),
+		TraceID:     resp.Header.Get("X-Trace-Id"),
+	}, nil
+}
+
+// ProbeReranker proxies POST /v1/admin/reranker/probe.
+func (c *HTTPClient) ProbeReranker(ctx context.Context, bearerToken, requestID, traceID string) (RawResponse, error) {
+	return c.doAdminJSON(ctx, http.MethodPost, "/v1/admin/reranker/probe", "", bearerToken, requestID, traceID)
+}
+
+// ListRevokeDeadLetters proxies GET /v1/admin/revoke-outbox/dead-letters.
+func (c *HTTPClient) ListRevokeDeadLetters(ctx context.Context, bearerToken string, limit int, requestID, traceID string) (RawResponse, error) {
+	rawQuery := ""
+	if limit > 0 {
+		rawQuery = fmt.Sprintf("limit=%d", limit)
+	}
+	return c.doAdminJSON(ctx, http.MethodGet, "/v1/admin/revoke-outbox/dead-letters", rawQuery, bearerToken, requestID, traceID)
+}
+
+// ReplayRevokeDeadLetter proxies POST /v1/admin/revoke-outbox/dead-letters/:record_id/replay.
+func (c *HTTPClient) ReplayRevokeDeadLetter(ctx context.Context, bearerToken, recordID, requestID, traceID string) (RawResponse, error) {
+	return c.doAdminJSON(ctx, http.MethodPost, "/v1/admin/revoke-outbox/dead-letters/"+url.PathEscape(recordID)+"/replay", "", bearerToken, requestID, traceID)
+}
+
+// PurgeRevokeDeadLetter proxies DELETE /v1/admin/revoke-outbox/dead-letters/:record_id.
+func (c *HTTPClient) PurgeRevokeDeadLetter(ctx context.Context, bearerToken, recordID, requestID, traceID string) (RawResponse, error) {
+	return c.doAdminJSON(ctx, http.MethodDelete, "/v1/admin/revoke-outbox/dead-letters/"+url.PathEscape(recordID), "", bearerToken, requestID, traceID)
 }
 
 // AdminModelProbe proxies POST /v1/admin/models/:provider_id/probe with the user's Bearer session token.

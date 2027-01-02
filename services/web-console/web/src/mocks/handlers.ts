@@ -720,4 +720,415 @@ export const handlers = [
       global_revision: 10,
     }),
   ),
+  http.get("/api/admin/revisions/:revision", ({ params }) =>
+    HttpResponse.json({
+      revision: {
+        revision: Number(params.revision),
+        kind: "tenant_policy",
+        target_id: "tenant-acme",
+        actor_subject_fp: "h:subj-1",
+        audit_event_id: "evt-rev-1",
+        change_summary: "Update tenant policy",
+        created_at: "2026-12-28T09:30:00Z",
+        payload_json: {
+          max_tasks: Number(params.revision) >= 5 ? 16 : 12,
+          chat_model: "gpt-4o-mini",
+        },
+      },
+    }),
+  ),
+  http.post("/api/admin/control-plane/sync", () =>
+    HttpResponse.json({
+      enabled: true,
+      synced: true,
+      changed: true,
+      revision: 10,
+    }),
+  ),
+  http.get("/api/kb/documents/:id/chunks", ({ params, request }) => {
+    const url = new URL(request.url);
+    const limit = Number(url.searchParams.get("limit") ?? "20");
+    const offset = Number(url.searchParams.get("offset") ?? "0");
+    const docId = String(params.id);
+    return HttpResponse.json({
+      document_id: docId,
+      total: 2,
+      embedded_count: 1,
+      limit,
+      offset,
+      chunks: [
+        {
+          id: `${docId}#0`,
+          chunk_index: 0,
+          heading_path: "Overview",
+          content: "First chunk explaining pre_drain_delay_secs.",
+          char_count: 44,
+          has_embedding: true,
+        },
+        {
+          id: `${docId}#1`,
+          chunk_index: 1,
+          heading_path: "Checklist",
+          content: "Second chunk pending vector backfill.",
+          char_count: 37,
+          has_embedding: false,
+        },
+      ],
+    });
+  }),
+  http.post("/api/admin/reranker/probe", () =>
+    HttpResponse.json({
+      configured: true,
+      reachable: true,
+      model: "bge-reranker-v2-m3",
+      latency_ms: 19,
+      status_code: "200",
+    }),
+  ),
+  http.get("/api/admin/observability", () =>
+    HttpResponse.json({
+      observability: {
+        trace_sample_ratio: 1.0,
+        slow_query_threshold_ms: 1000,
+        revision: 1,
+        updated_at: "2027-01-02T00:00:00Z",
+      },
+    }),
+  ),
+  http.put("/api/admin/observability", async ({ request }) => {
+    const body = (await request.json()) as {
+      trace_sample_ratio: number;
+      slow_query_threshold_ms: number;
+    };
+    return HttpResponse.json({
+      observability: {
+        trace_sample_ratio: body.trace_sample_ratio,
+        slow_query_threshold_ms: body.slow_query_threshold_ms,
+        revision: 2,
+        updated_at: "2027-01-02T01:00:00Z",
+      },
+      global_revision: 12,
+    });
+  }),
+  http.get("/api/ops/revoke-dead-letters", () =>
+    HttpResponse.json({
+      configured: true,
+      items: [
+        {
+          record_id: "0123456789abcdef",
+          attempt: 5,
+          enqueued_at_unix_ms: 1700000000000,
+          dead_lettered_at_unix_ms: 1700000060000,
+          replayable: true,
+        },
+        {
+          record_id: "fedcba9876543210",
+          attempt: null,
+          enqueued_at_unix_ms: null,
+          dead_lettered_at_unix_ms: 1699999000000,
+          replayable: false,
+        },
+      ],
+    }),
+  ),
+  http.post("/api/ops/revoke-dead-letters/:record_id/replay", ({ params }) =>
+    HttpResponse.json({ replayed: true, record_id: String(params.record_id) }),
+  ),
+  http.delete("/api/ops/revoke-dead-letters/:record_id", ({ params }) =>
+    HttpResponse.json({ purged: true, record_id: String(params.record_id) }),
+  ),
+  http.get("/api/admin/model-providers", () =>
+    HttpResponse.json({
+      encryption_configured: true,
+      items: [
+        {
+          provider_id: "deepseek-dyn",
+          display_name: "DeepSeek Dynamic",
+          endpoint: "https://api.deepseek.com/v1/chat/completions",
+          allowed_hosts: ["api.deepseek.com"],
+          default_model: "deepseek-chat",
+          allowed_models: ["deepseek-chat", "deepseek-reasoner"],
+          timeout_secs: 30,
+          secret_configured: true,
+          enabled: true,
+          revision: 1,
+          updated_at: "2027-01-02T00:00:00Z",
+        },
+      ],
+    }),
+  ),
+  http.put("/api/admin/model-providers/:provider_id", async ({ params, request }) => {
+    const body = (await request.json()) as Record<string, unknown>;
+    return HttpResponse.json({
+      provider: {
+        provider_id: String(params.provider_id),
+        display_name: String(body.display_name ?? params.provider_id),
+        endpoint: String(body.endpoint ?? "https://api.example.com/v1/chat/completions"),
+        allowed_hosts: Array.isArray(body.allowed_hosts) ? body.allowed_hosts : ["api.example.com"],
+        default_model: String(body.default_model ?? "gpt-4o-mini"),
+        allowed_models: Array.isArray(body.allowed_models) ? body.allowed_models : ["gpt-4o-mini"],
+        timeout_secs: Number(body.timeout_secs ?? 30),
+        secret_configured: true,
+        enabled: Boolean(body.enabled ?? true),
+        revision: Number(body.expected_revision ?? 0) + 1,
+        updated_at: "2027-01-02T01:00:00Z",
+      },
+      global_revision: 15,
+    });
+  }),
+  http.delete("/api/admin/model-providers/:provider_id", ({ params }) =>
+    HttpResponse.json({
+      deleted: true,
+      provider_id: String(params.provider_id),
+      global_revision: 16,
+    }),
+  ),
+  http.get("/api/admin/oidc-providers", () =>
+    HttpResponse.json({
+      encryption_configured: true,
+      items: [
+        {
+          provider_id: "keycloak-dyn",
+          display_name: "Keycloak Dynamic SSO",
+          issuer: "https://idp.example.com/realms/main",
+          client_id: "aginix-console",
+          secret_configured: true,
+          redirect_uri: "https://console.example.com/auth/oidc/keycloak-dyn/callback",
+          allowed_hosts: ["idp.example.com"],
+          scopes: ["openid", "profile", "email"],
+          groups_claim: "groups",
+          enabled: true,
+          revision: 1,
+          updated_at: "2027-01-02T00:00:00Z",
+        },
+      ],
+    }),
+  ),
+  http.put("/api/admin/oidc-providers/:provider_id", async ({ params, request }) => {
+    const body = (await request.json()) as Record<string, unknown>;
+    return HttpResponse.json({
+      provider: {
+        provider_id: String(params.provider_id),
+        display_name: String(body.display_name ?? params.provider_id),
+        issuer: String(body.issuer ?? "https://idp.example.com"),
+        client_id: String(body.client_id ?? "aginix-client"),
+        secret_configured: true,
+        redirect_uri: String(
+          body.redirect_uri ??
+            `https://console.example.com/auth/oidc/${String(params.provider_id)}/callback`,
+        ),
+        allowed_hosts: Array.isArray(body.allowed_hosts) ? body.allowed_hosts : ["idp.example.com"],
+        scopes: Array.isArray(body.scopes) ? body.scopes : ["openid", "profile", "email"],
+        groups_claim: String(body.groups_claim ?? "groups"),
+        enabled: Boolean(body.enabled ?? true),
+        revision: Number(body.expected_revision ?? 0) + 1,
+        updated_at: "2027-01-02T01:00:00Z",
+      },
+      global_revision: 17,
+    });
+  }),
+  http.delete("/api/admin/oidc-providers/:provider_id", ({ params }) =>
+    HttpResponse.json({
+      deleted: true,
+      provider_id: String(params.provider_id),
+      global_revision: 18,
+    }),
+  ),
+  http.post("/api/eval/compare", async ({ request }) => {
+    const body = (await request.json()) as {
+      query?: string;
+      answer_mode?: boolean;
+      overrides?: { chat_provider_id?: string; chat_model?: string; reranker_enabled?: boolean };
+    };
+    const modelLabel = body.overrides?.chat_provider_id
+      ? `${body.overrides.chat_provider_id}/${body.overrides.chat_model || "default-model"}`
+      : "default/gpt-4o-mini";
+    const hits = body.overrides?.reranker_enabled === false
+      ? [
+          {
+            document_id: "doc-aginix-security",
+            title: "Session Crypto & ACL",
+            snippet: "AES-GCM session cookies and tenant ACL pushdown.",
+            score: 0.89,
+            metadata: { source: "security.md" },
+          },
+          {
+            document_id: "doc-aginix-runtime",
+            title: "Aginix Async Runtime",
+            snippet: "TokioAsyncExecutor and bounded retrieval.",
+            score: 0.82,
+            metadata: { source: "runtime.md" },
+          },
+        ]
+      : [
+          {
+            document_id: "doc-aginix-runtime",
+            title: "Aginix Async Runtime",
+            snippet: "TokioAsyncExecutor and bounded retrieval.",
+            score: 0.96,
+            metadata: { source: "runtime.md" },
+          },
+          {
+            document_id: "doc-aginix-security",
+            title: "Session Crypto & ACL",
+            snippet: "AES-GCM session cookies and tenant ACL pushdown.",
+            score: 0.84,
+            metadata: { source: "security.md" },
+          },
+        ];
+    return HttpResponse.json({
+      request_id: "req-cmp-001",
+      trace_id: "0123456789abcdef0123456789abcdef",
+      status: "completed",
+      stop_reason: "completed",
+      grounding: body.answer_mode ? "grounded" : "not_requested",
+      answer: body.answer_mode
+        ? `[${modelLabel}] Answer for "${body.query ?? ""}" [1].`
+        : undefined,
+      citations: body.answer_mode
+        ? [{ document_id: hits[0].document_id, title: hits[0].title, excerpt: hits[0].snippet }]
+        : [],
+      hits,
+      synthesis_model: modelLabel,
+      resource_usage: {
+        input_tokens: 180,
+        output_tokens: body.answer_mode ? 64 : 0,
+        total_tokens: body.answer_mode ? 244 : 180,
+      },
+    });
+  }),
+  http.get("/api/eval/datasets", () =>
+    HttpResponse.json({
+      items: [
+        {
+          dataset_id: "ds-core-rag",
+          tenant_id: "tenant-acme",
+          name: "核心 RAG 回归集",
+          description: "覆盖运行时与安全架构核心问题",
+          cases: [
+            { query: "Aginix 异步运行时架构", expected_document_ids: ["doc-aginix-runtime"] },
+            { query: "会话加密与租户 ACL 下推", expected_document_ids: ["doc-aginix-security"] },
+          ],
+          case_count: 2,
+          revision: 1,
+          updated_at: "2027-01-02T00:00:00Z",
+        },
+      ],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    }),
+  ),
+  http.put("/api/eval/datasets/:dataset_id", async ({ params, request }) => {
+    const body = (await request.json()) as {
+      name: string;
+      description: string;
+      cases: unknown[];
+      expected_revision?: number;
+    };
+    return HttpResponse.json({
+      dataset: {
+        dataset_id: String(params.dataset_id),
+        tenant_id: "tenant-acme",
+        name: body.name,
+        description: body.description,
+        cases: body.cases,
+        case_count: body.cases.length,
+        revision: (body.expected_revision ?? 0) + 1,
+        updated_at: "2027-01-02T01:00:00Z",
+      },
+    });
+  }),
+  http.delete("/api/eval/datasets/:dataset_id", ({ params }) =>
+    HttpResponse.json({ deleted: true, dataset_id: String(params.dataset_id) }),
+  ),
+  http.get("/api/eval/runs", () =>
+    HttpResponse.json({
+      items: [
+        {
+          run_id: "run-baseline-1",
+          dataset_id: "ds-core-rag",
+          tenant_id: "tenant-acme",
+          label: "Baseline v1 (rerank off)",
+          experiment_config: { reranker_enabled: false, answer_mode: true },
+          summary: {
+            total_cases: 2,
+            error_count: 0,
+            avg_recall: 0.75,
+            hit_rate: 0.8,
+            p50_ms: 140,
+            p95_ms: 220,
+            grounded_rate: 0.8,
+          },
+          status: "completed",
+          created_at: "2027-01-01T10:00:00Z",
+        },
+        {
+          run_id: "run-target-2",
+          dataset_id: "ds-core-rag",
+          tenant_id: "tenant-acme",
+          label: "Experiment v2 (rerank on)",
+          experiment_config: { reranker_enabled: true, answer_mode: true },
+          summary: {
+            total_cases: 2,
+            error_count: 0,
+            avg_recall: 0.95,
+            hit_rate: 1.0,
+            p50_ms: 120,
+            p95_ms: 185,
+            grounded_rate: 1.0,
+          },
+          status: "completed",
+          created_at: "2027-01-02T10:00:00Z",
+        },
+      ],
+      total: 2,
+      limit: 50,
+      offset: 0,
+    }),
+  ),
+  http.get("/api/eval/runs/:run_id", ({ params }) => {
+    const isTarget = String(params.run_id) === "run-target-2";
+    return HttpResponse.json({
+      run: {
+        run_id: String(params.run_id),
+        dataset_id: "ds-core-rag",
+        tenant_id: "tenant-acme",
+        label: isTarget ? "Experiment v2 (rerank on)" : "Baseline v1 (rerank off)",
+        summary: isTarget
+          ? { total_cases: 2, error_count: 0, avg_recall: 0.95, hit_rate: 1.0, p50_ms: 120, p95_ms: 185, grounded_rate: 1.0 }
+          : { total_cases: 2, error_count: 0, avg_recall: 0.75, hit_rate: 0.8, p50_ms: 140, p95_ms: 220, grounded_rate: 0.8 },
+        case_outcomes: [
+          {
+            query_index: 0,
+            query: "Aginix 异步运行时架构",
+            expected_count: 1,
+            matched_count: 1,
+            recall: isTarget ? 1.0 : 0.5,
+            hit: true,
+            status: "completed",
+            grounding: "grounded",
+            latency_ms: isTarget ? 110 : 140,
+            answer_excerpt: isTarget ? "Target grounded answer [1]." : "Baseline answer [1].",
+          },
+        ],
+        status: "completed",
+        created_at: "2027-01-02T10:00:00Z",
+      },
+    });
+  }),
+  http.post("/api/eval/runs", async ({ request }) => {
+    const body = (await request.json()) as Record<string, unknown>;
+    return HttpResponse.json({
+      run: {
+        run_id: "run-saved-99",
+        tenant_id: "tenant-acme",
+        ...body,
+        created_at: "2027-01-02T12:00:00Z",
+      },
+    });
+  }),
+  http.delete("/api/eval/runs/:run_id", ({ params }) =>
+    HttpResponse.json({ deleted: true, run_id: String(params.run_id) }),
+  ),
 ];

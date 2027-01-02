@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Code2,
   Copy,
   FileText,
   History,
@@ -26,9 +27,15 @@ import type {
   SearchStatus,
   StopReason,
 } from "../../lib/types";
+import {
+  buildApiSnippet,
+  formatAnswerAsMarkdown,
+  type ApiSnippetLang,
+} from "../../lib/workbench";
 import { MarkdownAnswer } from "../../components/MarkdownAnswer";
 import { useAuth } from "../auth/AuthContext";
 import { useSearchHistory } from "./SearchHistoryContext";
+import { SearchABComparePanel } from "./SearchABComparePanel";
 
 const MAX_QUERY_BYTES = 16_384;
 const utf8Encoder = new TextEncoder();
@@ -61,8 +68,10 @@ function groundingBadgeClass(status: GroundingStatus): string {
 
 export function SearchPage() {
   const { t } = useI18n();
-  const { refreshIdentity, hasPermission } = useAuth();
+  const { identity, refreshIdentity, hasPermission } = useAuth();
   const { entries: historyEntries, addEntry, clearHistory } = useSearchHistory();
+  const canCompare = hasPermission("eval:run");
+  const [viewMode, setViewMode] = useState<"single" | "compare">("single");
 
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(10);
@@ -71,6 +80,9 @@ export function SearchPage() {
   const [maxIterations, setMaxIterations] = useState("");
   const [maxTasks, setMaxTasks] = useState("");
   const [maxCandidates, setMaxCandidates] = useState("");
+  const [selectedScopes, setSelectedScopes] = useState<string[] | null>(null);
+  const [showSnippetModal, setShowSnippetModal] = useState(false);
+  const [snippetLang, setSnippetLang] = useState<ApiSnippetLang>("curl");
 
   const [isSearching, setIsSearching] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
@@ -113,6 +125,32 @@ export function SearchPage() {
   }, []);
 
   const queryBytes = useMemo(() => utf8Encoder.encode(query).length, [query]);
+  const availableScopes = useMemo(() => identity?.data_scopes ?? [], [identity?.data_scopes]);
+  const effectiveScopes = useMemo(() => {
+    if (selectedScopes === null) return availableScopes;
+    const allowed = new Set(availableScopes);
+    const filtered = selectedScopes.filter((s) => allowed.has(s));
+    return filtered.length > 0 ? filtered : availableScopes;
+  }, [availableScopes, selectedScopes]);
+  const narrowedScopes = useMemo(
+    () =>
+      availableScopes.length > 1 && effectiveScopes.length < availableScopes.length
+        ? effectiveScopes
+        : undefined,
+    [availableScopes.length, effectiveScopes],
+  );
+
+  const toggleScope = (scope: string) => {
+    const current = new Set(effectiveScopes);
+    if (current.has(scope)) {
+      if (current.size <= 1) return;
+      current.delete(scope);
+    } else {
+      current.add(scope);
+    }
+    const next = availableScopes.filter((s) => current.has(s));
+    setSelectedScopes(next.length === availableScopes.length ? null : next);
+  };
 
   const buildBudgetOverride = (): SearchBudgetOverride | undefined => {
     const budget: SearchBudgetOverride = {};
@@ -154,6 +192,7 @@ export function SearchPage() {
         query: activeQuery,
         limit: boundedLimit,
         answer_mode: answerMode,
+        data_scopes: narrowedScopes,
         budget: buildBudgetOverride(),
       };
 
@@ -506,11 +545,50 @@ export function SearchPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-slate-900">{t("search.title")}</h1>
-        <p className="mt-1 text-sm text-slate-600">{t("search.subtitle")}</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-900">{t("search.title")}</h1>
+          <p className="mt-1 text-sm text-slate-600">{t("search.subtitle")}</p>
+        </div>
+        {canCompare && (
+          <div
+            role="tablist"
+            className="inline-flex rounded-xl border border-slate-200 bg-white p-1 shadow-2xs"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "single"}
+              onClick={() => setViewMode("single")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                viewMode === "single"
+                  ? "bg-slate-900 text-white shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              {t("search.modeSingle")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "compare"}
+              onClick={() => setViewMode("compare")}
+              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                viewMode === "compare"
+                  ? "bg-slate-900 text-white shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              {t("search.modeCompare")}
+            </button>
+          </div>
+        )}
       </div>
 
+      {viewMode === "compare" && canCompare ? (
+        <SearchABComparePanel availableScopes={identity?.data_scopes ?? []} />
+      ) : (
+        <>
       <form
         onSubmit={handleSubmit}
         className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs"
@@ -543,6 +621,23 @@ export function SearchPage() {
           <p role="alert" className="mt-2 text-xs font-medium text-rose-600">
             {validationError}
           </p>
+        )}
+
+        {availableScopes.length > 1 && (
+          <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-700">
+            <span className="font-medium text-slate-600">{t("search.dataScopesLabel")}:</span>
+            {availableScopes.map((scope) => (
+              <label key={scope} className="inline-flex cursor-pointer items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={effectiveScopes.includes(scope)}
+                  onChange={() => toggleScope(scope)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span className="font-mono">{scope}</span>
+              </label>
+            ))}
+          </div>
         )}
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
@@ -599,6 +694,14 @@ export function SearchPage() {
             <span className="hidden text-[11px] text-slate-400 sm:inline">
               {t("search.shortcutHint")}
             </span>
+            <button
+              type="button"
+              onClick={() => setShowSnippetModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Code2 className="h-3.5 w-3.5" />
+              <span>{t("search.apiSnippetButton")}</span>
+            </button>
             {isSearching && (
               <button
                 type="button"
@@ -806,6 +909,33 @@ export function SearchPage() {
                       )}
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
+                      {result.data.answer && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopy(
+                              "answer_markdown",
+                              formatAnswerAsMarkdown(
+                                result.data.answer ?? "",
+                                result.data.citations,
+                                result.data.hits,
+                              ),
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          {copiedField === "answer_markdown" ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {copiedField === "answer_markdown"
+                              ? t("search.copiedMarkdown")
+                              : t("search.copyMarkdown")}
+                          </span>
+                        </button>
+                      )}
                       {result.data.fallback_used && result.data.synthesis_model && (
                         <span className="rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 font-mono text-[11px] font-medium text-amber-800">
                           {t("search.fallbackUsedBadge", {
@@ -1124,6 +1254,92 @@ export function SearchPage() {
           </section>
         </aside>
       </div>
+
+      {showSnippetModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("search.apiSnippetTitle")}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+        >
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  {t("search.apiSnippetTitle")}
+                </h2>
+                <p className="mt-1 text-xs text-slate-600">{t("search.apiSnippetNote")}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSnippetModal(false)}
+                className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              >
+                {t("kb.cancel")}
+              </button>
+            </div>
+
+            <div className="mt-4 flex items-center justify-between gap-2">
+              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                {(["curl", "python", "typescript"] as const).map((lang) => (
+                  <button
+                    key={lang}
+                    type="button"
+                    onClick={() => setSnippetLang(lang)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                      snippetLang === lang
+                        ? "bg-white text-slate-900 shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {lang}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCopy(
+                    "api_snippet",
+                    buildApiSnippet({
+                      lang: snippetLang,
+                      origin: typeof window !== "undefined" ? window.location.origin : "",
+                      query: query.trim(),
+                      limit,
+                      answerMode,
+                      dataScopes: narrowedScopes,
+                    }),
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {copiedField === "api_snippet" ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>{t("search.copy")}</span>
+              </button>
+            </div>
+
+            <pre
+              data-testid="api-snippet-code"
+              className="mt-3 max-h-96 overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-3.5 font-mono text-xs leading-5 text-slate-100"
+            >
+              {buildApiSnippet({
+                lang: snippetLang,
+                origin: typeof window !== "undefined" ? window.location.origin : "",
+                query: query.trim(),
+                limit,
+                answerMode,
+                dataScopes: narrowedScopes,
+              })}
+            </pre>
+          </div>
+        </div>
+      )}
+        </>
+      )}
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import {
   AlertTriangle,
   Building2,
@@ -19,16 +20,24 @@ import { useI18n } from "../../i18n";
 import {
   ApiError,
   createAdminAPIKey,
+  deleteDynamicOidcProvider,
   fetchAdminAPIKeys,
   fetchAdminOrgMappings,
   fetchAdminTenants,
+  fetchDynamicOidcProviders,
   fetchOpsConfig,
   replaceAdminOrgMappings,
   revokeAdminAPIKey,
   rotateAdminAPIKey,
   upsertAdminTenant,
+  upsertDynamicOidcProvider,
 } from "../../lib/api";
-import type { OrgTenantMappingRecord, TenantAPIKeyRecord, TenantRecord } from "../../lib/types";
+import type {
+  DynamicOidcProviderRecord,
+  OrgTenantMappingRecord,
+  TenantAPIKeyRecord,
+  TenantRecord,
+} from "../../lib/types";
 import { useAuth } from "../auth/AuthContext";
 
 const ROLE_PRESETS: Record<string, string[]> = {
@@ -91,8 +100,28 @@ export function TenantsPage() {
   const { identity, hasPermission } = useAuth();
   const canWrite = hasPermission("tenant:write") || hasPermission("policy:write");
   const canReadApiKeys = hasPermission("policy:read") || hasPermission("tenant:read");
+  const canReadOidc = hasPermission("policy:read") || hasPermission("ops:read");
+  const canWriteOidc = hasPermission("policy:write");
 
-  const [activeTab, setActiveTab] = useState<"overview" | "api-keys">("overview");
+  const [activeTab, setActiveTab] = useState<"overview" | "api-keys" | "oidc">("overview");
+
+  // Dynamic OIDC SSO Providers state
+  const [oidcProviders, setOidcProviders] = useState<DynamicOidcProviderRecord[]>([]);
+  const [oidcEncryptionConfigured, setOidcEncryptionConfigured] = useState(true);
+  const [oidcLoading, setOidcLoading] = useState(false);
+  const [oidcModalOpen, setOidcModalOpen] = useState(false);
+  const [oidcEditing, setOidcEditing] = useState<DynamicOidcProviderRecord | null>(null);
+  const [oidcProviderId, setOidcProviderId] = useState("");
+  const [oidcDisplayName, setOidcDisplayName] = useState("");
+  const [oidcIssuer, setOidcIssuer] = useState("");
+  const [oidcClientId, setOidcClientId] = useState("");
+  const [oidcClientSecret, setOidcClientSecret] = useState("");
+  const [oidcRedirectUri, setOidcRedirectUri] = useState("");
+  const [oidcAllowedHosts, setOidcAllowedHosts] = useState("");
+  const [oidcScopes, setOidcScopes] = useState("openid, profile, email");
+  const [oidcGroupsClaim, setOidcGroupsClaim] = useState("groups");
+  const [oidcEnabled, setOidcEnabled] = useState(true);
+  const [pendingDeleteOidc, setPendingDeleteOidc] = useState<DynamicOidcProviderRecord | null>(null);
 
   const [tenants, setTenants] = useState<TenantViewRecord[]>([]);
   const [mappings, setMappings] = useState<MappingRow[]>([]);
@@ -300,6 +329,126 @@ export function TenantsPage() {
       void loadApiKeys();
     }
   }, [activeTab, loadApiKeys]);
+
+  const loadOidcProviders = useCallback(async () => {
+    if (!canReadOidc) return;
+    setOidcLoading(true);
+    try {
+      const res = await fetchDynamicOidcProviders();
+      setOidcEncryptionConfigured(res.encryption_configured);
+      setOidcProviders(res.items);
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : "network_error";
+      if (code !== "control_plane_not_configured") {
+        setBannerMsg({ kind: "err", text: t("cp.errorGeneric", { code }) });
+      }
+    } finally {
+      setOidcLoading(false);
+    }
+  }, [canReadOidc, t]);
+
+  useEffect(() => {
+    if (activeTab === "oidc") {
+      void loadOidcProviders();
+    }
+  }, [activeTab, loadOidcProviders]);
+
+  const openCreateOidc = () => {
+    setOidcEditing(null);
+    setOidcProviderId("");
+    setOidcDisplayName("");
+    setOidcIssuer("https://");
+    setOidcClientId("");
+    setOidcClientSecret("");
+    setOidcRedirectUri("https://");
+    setOidcAllowedHosts("");
+    setOidcScopes("openid, profile, email");
+    setOidcGroupsClaim("groups");
+    setOidcEnabled(true);
+    setOidcModalOpen(true);
+  };
+
+  const openEditOidc = (rec: DynamicOidcProviderRecord) => {
+    setOidcEditing(rec);
+    setOidcProviderId(rec.provider_id);
+    setOidcDisplayName(rec.display_name);
+    setOidcIssuer(rec.issuer);
+    setOidcClientId(rec.client_id);
+    setOidcClientSecret("");
+    setOidcRedirectUri(rec.redirect_uri);
+    setOidcAllowedHosts(rec.allowed_hosts.join(", "));
+    setOidcScopes(rec.scopes.join(", "));
+    setOidcGroupsClaim(rec.groups_claim || "groups");
+    setOidcEnabled(rec.enabled);
+    setOidcModalOpen(true);
+  };
+
+  const handleSaveOidc = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canWriteOidc || !oidcProviderId.trim()) return;
+    setSaving(true);
+    setBannerMsg(null);
+    try {
+      const hosts = oidcAllowedHosts
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const scopes = oidcScopes
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const payload: Parameters<typeof upsertDynamicOidcProvider>[1] = {
+        display_name: oidcDisplayName.trim() || oidcProviderId.trim(),
+        issuer: oidcIssuer.trim(),
+        client_id: oidcClientId.trim(),
+        redirect_uri: oidcRedirectUri.trim(),
+        allowed_hosts: hosts,
+        scopes: scopes.length > 0 ? scopes : ["openid", "profile", "email"],
+        groups_claim: oidcGroupsClaim.trim() || "groups",
+        enabled: oidcEnabled,
+        expected_revision: oidcEditing ? oidcEditing.revision : 0,
+      };
+      if (oidcClientSecret.trim()) {
+        payload.client_secret = oidcClientSecret.trim();
+      }
+      const res = await upsertDynamicOidcProvider(oidcProviderId.trim(), payload);
+      setOidcModalOpen(false);
+      setBannerMsg({
+        kind: "ok",
+        text: t("tenants.oidcSaved", {
+          id: res.provider.provider_id,
+          rev: res.global_revision,
+        }),
+      });
+      await loadOidcProviders();
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : "network_error";
+      setBannerMsg({ kind: "err", text: t("cp.errorGeneric", { code }) });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmDeleteOidc = async () => {
+    if (!pendingDeleteOidc) return;
+    setSaving(true);
+    setBannerMsg(null);
+    try {
+      const targetId = pendingDeleteOidc.provider_id;
+      const res = await deleteDynamicOidcProvider(targetId);
+      setPendingDeleteOidc(null);
+      setBannerMsg({
+        kind: "ok",
+        text: t("tenants.oidcDeleted", { id: targetId, rev: res.global_revision }),
+      });
+      await loadOidcProviders();
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : "network_error";
+      setBannerMsg({ kind: "err", text: t("cp.errorGeneric", { code }) });
+    } finally {
+      setSaving(false);
+    }
+  };
 
   useEffect(() => {
     if (tenants.length > 0 && !tenants.some((x) => x.tenant_id === newKeyTenantId)) {
@@ -589,19 +738,32 @@ export function TenantsPage() {
           <h1 className="text-xl font-semibold text-slate-900">{t("tenants.title")}</h1>
           <p className="mt-1 text-sm text-slate-600">{t("tenants.subtitle")}</p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            void loadAll();
-            if (activeTab === "api-keys") {
-              void loadApiKeys();
-            }
-          }}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading || apiKeysLoading ? "animate-spin" : ""}`} />
-          <span>{t("ops.refresh")}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to="/audit?kind=mutation"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <span>{t("tenants.viewAudit")}</span>
+          </Link>
+          <button
+            type="button"
+            onClick={() => {
+              void loadAll();
+              if (activeTab === "api-keys") {
+                void loadApiKeys();
+              }
+              if (activeTab === "oidc") {
+                void loadOidcProviders();
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${loading || apiKeysLoading || oidcLoading ? "animate-spin" : ""}`}
+            />
+            <span>{t("ops.refresh")}</span>
+          </button>
+        </div>
       </div>
 
       <div role="tablist" className="inline-flex rounded-xl border border-slate-200 bg-white p-1 shadow-2xs">
@@ -636,6 +798,22 @@ export function TenantsPage() {
           >
             <KeyRound className="h-3.5 w-3.5" />
             <span>{t("tenants.tabApiKeys")}</span>
+          </button>
+        )}
+        {canReadOidc && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "oidc"}
+            onClick={() => setActiveTab("oidc")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
+              activeTab === "oidc"
+                ? "bg-slate-900 text-white shadow-xs"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Shield className="h-3.5 w-3.5" />
+            <span>{t("tenants.tabOidc")}</span>
           </button>
         )}
       </div>
@@ -1403,6 +1581,262 @@ export function TenantsPage() {
                 className="rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-60"
               >
                 {t("tenants.suspend")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeTab === "oidc" && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                <Shield className="h-4 w-4 text-indigo-600" />
+                <span>{t("tenants.oidcTitle")}</span>
+              </div>
+              <p className="mt-1 text-xs text-slate-500">{t("tenants.oidcSubtitle")}</p>
+            </div>
+            {canWriteOidc && (
+              <button
+                type="button"
+                disabled={!oidcEncryptionConfigured}
+                onClick={openCreateOidc}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t("tenants.oidcAdd")}</span>
+              </button>
+            )}
+          </div>
+          {!oidcEncryptionConfigured && (
+            <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+              <span>{t("tenants.oidcEncryptionMissing")}</span>
+            </div>
+          )}
+          {oidcProviders.length === 0 ? (
+            <p className="mt-4 text-xs text-slate-500">{t("tenants.oidcEmpty")}</p>
+          ) : (
+            <div className="mt-4 space-y-2.5">
+              {oidcProviders.map((op) => (
+                <div
+                  key={op.provider_id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 p-3.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-900">
+                        {op.display_name}
+                      </span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
+                        {op.provider_id}
+                      </span>
+                      {op.secret_configured && (
+                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
+                          {t("models.dynamicSecretConfigured")}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 truncate font-mono text-xs text-slate-600">
+                      {op.issuer} · client: {op.client_id} · claim: {op.groups_claim} · r
+                      {op.revision}
+                    </div>
+                  </div>
+                  {canWriteOidc && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openEditOidc(op)}
+                        className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        {t("models.dynamicEdit")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPendingDeleteOidc(op)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>{t("models.dynamicDelete")}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {oidcModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-30 flex items-center justify-center bg-slate-900/40 p-4"
+        >
+          <form
+            onSubmit={handleSaveOidc}
+            className="w-full max-w-lg space-y-3 rounded-2xl bg-white p-6 shadow-lg"
+          >
+            <h3 className="text-sm font-semibold text-slate-900">
+              {oidcEditing
+                ? t("tenants.oidcModalEditTitle", { id: oidcEditing.provider_id })
+                : t("tenants.oidcModalCreateTitle")}
+            </h3>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block text-xs text-slate-700">
+                <span>{t("tenants.oidcProviderId")}</span>
+                <input
+                  type="text"
+                  required
+                  disabled={Boolean(oidcEditing)}
+                  value={oidcProviderId}
+                  onChange={(e) => setOidcProviderId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono disabled:bg-slate-100"
+                />
+              </label>
+              <label className="block text-xs text-slate-700">
+                <span>{t("tenants.oidcDisplayName")}</span>
+                <input
+                  type="text"
+                  required
+                  value={oidcDisplayName}
+                  onChange={(e) => setOidcDisplayName(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                />
+              </label>
+            </div>
+            <label className="block text-xs text-slate-700">
+              <span>{t("tenants.oidcIssuer")}</span>
+              <input
+                type="url"
+                required
+                value={oidcIssuer}
+                onChange={(e) => setOidcIssuer(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+              />
+            </label>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block text-xs text-slate-700">
+                <span>{t("tenants.oidcClientId")}</span>
+                <input
+                  type="text"
+                  required
+                  value={oidcClientId}
+                  onChange={(e) => setOidcClientId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+                />
+              </label>
+              <label className="block text-xs text-slate-700">
+                <span>{t("tenants.oidcGroupsClaim")}</span>
+                <input
+                  type="text"
+                  value={oidcGroupsClaim}
+                  onChange={(e) => setOidcGroupsClaim(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+                />
+              </label>
+            </div>
+            <label className="block text-xs text-slate-700">
+              <span>{t("tenants.oidcRedirectUri")}</span>
+              <input
+                type="url"
+                required
+                value={oidcRedirectUri}
+                onChange={(e) => setOidcRedirectUri(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+              />
+            </label>
+            <label className="block text-xs text-slate-700">
+              <span>{t("tenants.oidcAllowedHosts")}</span>
+              <input
+                type="text"
+                required
+                value={oidcAllowedHosts}
+                onChange={(e) => setOidcAllowedHosts(e.target.value)}
+                placeholder="idp.example.com"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+              />
+            </label>
+            <label className="block text-xs text-slate-700">
+              <span>{t("tenants.oidcScopes")}</span>
+              <input
+                type="text"
+                value={oidcScopes}
+                onChange={(e) => setOidcScopes(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+              />
+            </label>
+            <label className="block text-xs text-slate-700">
+              <span>{t("tenants.oidcClientSecret")}</span>
+              <input
+                type="password"
+                required={!oidcEditing}
+                value={oidcClientSecret}
+                onChange={(e) => setOidcClientSecret(e.target.value)}
+                autoComplete="new-password"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono"
+              />
+              {oidcEditing && (
+                <span className="mt-1 block text-[11px] text-slate-500">
+                  {t("tenants.oidcClientSecretEditHint")}
+                </span>
+              )}
+            </label>
+            <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={oidcEnabled}
+                onChange={(e) => setOidcEnabled(e.target.checked)}
+              />
+              <span>{t("tenants.oidcEnabled")}</span>
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setOidcModalOpen(false)}
+                className="rounded-xl border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700"
+              >
+                {t("kb.cancel")}
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+              >
+                {t("models.dynamicSave")}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {pendingDeleteOidc && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-30 flex items-center justify-center bg-slate-900/40 p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-lg">
+            <p className="text-sm text-slate-800">
+              {t("tenants.oidcConfirmDelete", { id: pendingDeleteOidc.provider_id })}
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteOidc(null)}
+                className="rounded-xl border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700"
+              >
+                {t("kb.cancel")}
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleConfirmDeleteOidc()}
+                className="rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-60"
+              >
+                {t("models.dynamicDelete")}
               </button>
             </div>
           </div>

@@ -586,4 +586,71 @@ describe("Search Workspace Phase 1 Contracts", () => {
     expect(await screen.findByText(/中文验证/)).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+
+  it("supports data_scopes subset selection, Markdown answer copy, and API snippet modal without leaking cookies", async () => {
+    let capturedBody: Record<string, unknown> | null = null;
+    server.use(
+      http.post("/api/search", async ({ request }) => {
+        capturedBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({
+          request_id: "req-scope-001",
+          trace_id: "0123456789abcdef0123456789abcdef",
+          hits: [
+            {
+              id: "h:doc-1",
+              title: "Scope Guide",
+              content: "Scoped content.",
+              metadata: {},
+              score: 0.9,
+            },
+          ],
+          answer: "结论 [1]",
+          citations: [{ document_id: "h:doc-1", backend: "pgvector" }],
+          grounding: "grounded",
+          status: "completed",
+          stop_reason: "target_reached",
+          error: null,
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderConsole("/search", "zh-CN");
+
+    const input = await screen.findByLabelText("查询内容");
+    const wikiCheckbox = await screen.findByRole("checkbox", { name: "wiki" });
+    await user.click(wikiCheckbox);
+
+    await user.type(input, "scope filter test");
+    await user.click(screen.getByRole("button", { name: "开始检索" }));
+
+    expect(await screen.findByText(/结论/)).toBeInTheDocument();
+    expect(capturedBody).not.toBeNull();
+    expect(capturedBody!.data_scopes).toEqual(["docs"]);
+    expect(screen.getByRole("button", { name: "复制 Markdown" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "API 代码示例" }));
+    expect(await screen.findByText("API 调用代码示例")).toBeInTheDocument();
+    const snippetPre = screen.getByTestId("api-snippet-code");
+    expect(snippetPre.textContent).toContain("agx_<YOUR_API_KEY>");
+    expect(snippetPre.textContent).not.toContain("aginix_console_session");
+  });
+
+  it("supports side-by-side A/B compare mode with concurrent /api/eval/compare calls and hit rank diff badges", async () => {
+    const user = userEvent.setup();
+    renderConsole("/search", "zh-CN");
+
+    const compareTab = await screen.findByRole("tab", { name: "并排 A/B 对比" });
+    await user.click(compareTab);
+
+    const input = await screen.findByLabelText("查询内容");
+    await user.type(input, "Aginix 异步运行时");
+    await user.click(screen.getByRole("button", { name: "并发执行 A/B 对比" }));
+
+    // Variant A has reranker off (doc-aginix-security #1, doc-aginix-runtime #2)
+    // Variant B has reranker on (doc-aginix-runtime #1, doc-aginix-security #2)
+    expect(await screen.findAllByText(/Answer for "Aginix 异步运行时"/)).toHaveLength(2);
+    expect(screen.getAllByText("↑1").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("↓1").length).toBeGreaterThanOrEqual(1);
+  });
 });

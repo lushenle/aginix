@@ -52,3 +52,5 @@ dev_session_login = true
 # otlp_endpoint = "http://otel-collector:4318/v1/traces"
 # sample_ratio = 1.0
 # internal_trace_enabled = true
+# Optional Grafana base URL (relative `/grafana` or `https://...`) for /ops and /traces deep links.
+# grafana_url = "/grafana"

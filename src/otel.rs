@@ -6,6 +6,7 @@
 //! blocking or failing production search requests.
 
 use std::fmt;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,8 +66,8 @@ impl fmt::Debug for ObservabilityExporterConfig {
 /// Non-blocking dual-sink [`SpanSink`] exporting redacted spans to built-in PG trace store and/or OTLP.
 pub struct ObservabilityExporter {
     tx: mpsc::Sender<TraceSpanRecord>,
-    sample_ratio: f64,
-    slow_threshold_us: i64,
+    sample_ratio_bits: AtomicU64,
+    slow_threshold_us: AtomicI64,
     has_internal: bool,
     has_otlp: bool,
     metrics: Arc<OperationalMetrics>,
@@ -76,8 +77,8 @@ pub struct ObservabilityExporter {
 impl fmt::Debug for ObservabilityExporter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ObservabilityExporter")
-            .field("sample_ratio", &self.sample_ratio)
-            .field("slow_threshold_us", &self.slow_threshold_us)
+            .field("sample_ratio", &self.sample_ratio())
+            .field("slow_threshold_us", &self.slow_threshold_us())
             .finish()
     }
 }
@@ -144,13 +145,38 @@ impl ObservabilityExporter {
 
         Ok(Arc::new(Self {
             tx,
-            sample_ratio,
-            slow_threshold_us,
+            sample_ratio_bits: AtomicU64::new(sample_ratio.to_bits()),
+            slow_threshold_us: AtomicI64::new(slow_threshold_us),
             has_internal,
             has_otlp,
             metrics,
             shutdown,
         }))
+    }
+
+    /// Returns the currently active trace sampling ratio in `0.0..=1.0`.
+    pub fn sample_ratio(&self) -> f64 {
+        f64::from_bits(self.sample_ratio_bits.load(Ordering::Relaxed))
+    }
+
+    /// Returns the currently active slow-span threshold in microseconds.
+    pub fn slow_threshold_us(&self) -> i64 {
+        self.slow_threshold_us.load(Ordering::Relaxed)
+    }
+
+    /// Atomically updates the trace sampling ratio (`0.0..=1.0`) and slow-span threshold (`50..=60_000` ms).
+    pub fn update_sampling(&self, sample_ratio: f64, slow_request_ms: u64) {
+        let clamped_ratio = if sample_ratio.is_finite() {
+            sample_ratio.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let clamped_ms = slow_request_ms.clamp(50, 60_000);
+        let threshold_us = i64::try_from(clamped_ms.saturating_mul(1_000)).unwrap_or(60_000_000);
+        self.sample_ratio_bits
+            .store(clamped_ratio.to_bits(), Ordering::Relaxed);
+        self.slow_threshold_us
+            .store(threshold_us, Ordering::Relaxed);
     }
 
     /// Triggers graceful drain of the background exporter worker.
@@ -164,13 +190,15 @@ impl ObservabilityExporter {
     }
 
     fn should_retain(&self, span: &TraceSpanRecord) -> bool {
-        if span.status_code != "ok" || span.duration_us >= self.slow_threshold_us {
+        let slow_threshold_us = self.slow_threshold_us();
+        if span.status_code != "ok" || span.duration_us >= slow_threshold_us {
             return true;
         }
-        if self.sample_ratio >= 1.0 {
+        let sample_ratio = self.sample_ratio();
+        if sample_ratio >= 1.0 {
             return true;
         }
-        if self.sample_ratio <= 0.0 {
+        if sample_ratio <= 0.0 {
             return false;
         }
         let tail = span
@@ -179,7 +207,7 @@ impl ObservabilityExporter {
             .unwrap_or("0");
         let bucket = u32::from_str_radix(tail, 16).unwrap_or(0);
         let ratio = f64::from(bucket) / f64::from(u32::MAX);
-        ratio <= self.sample_ratio
+        ratio <= sample_ratio
     }
 }
 
@@ -539,8 +567,8 @@ mod tests {
         drop(rx);
         let exporter = ObservabilityExporter {
             tx,
-            sample_ratio: 1.0,
-            slow_threshold_us: 1_000_000,
+            sample_ratio_bits: AtomicU64::new(1.0_f64.to_bits()),
+            slow_threshold_us: AtomicI64::new(1_000_000),
             has_internal: false,
             has_otlp: true,
             metrics: Arc::clone(&metrics),
@@ -562,5 +590,49 @@ mod tests {
                 r#"aginix_trace_spans_exported_total{outcome="dropped",sink="internal"} 0"#
             )
         );
+    }
+
+    #[tokio::test]
+    async fn observability_exporter_hot_reloads_sampling_and_slow_threshold() {
+        let metrics = Arc::new(OperationalMetrics::default());
+        let exporter = ObservabilityExporter::spawn(
+            ObservabilityExporterConfig {
+                service_name: "aginix".into(),
+                internal_endpoint: None,
+                internal_api_key: None,
+                internal_ca_pem: None,
+                otlp_endpoint: None,
+                sample_ratio: 1.0,
+                slow_request_ms: 1_000,
+            },
+            metrics,
+        )
+        .expect("spawn exporter");
+
+        let fast_span = TraceSpanRecord {
+            trace_id: "0123456789abcdef0123456789abcdef".into(),
+            span_id: "0123456789abcdef".into(),
+            parent_span_id: String::new(),
+            request_id: "req-1".into(),
+            service_name: "aginix".into(),
+            operation_name: "aginix.search".into(),
+            span_kind: "server".into(),
+            tenant_fp: String::new(),
+            status_code: "ok".into(),
+            http_status: Some(200),
+            start_time_us: 1_700_000_000_000_000,
+            duration_us: 200_000,
+            attributes: std::collections::BTreeMap::new(),
+        };
+        assert!(exporter.should_retain(&fast_span));
+
+        exporter.update_sampling(0.0, 150);
+        assert_eq!(exporter.sample_ratio(), 0.0);
+        assert_eq!(exporter.slow_threshold_us(), 150_000);
+        assert!(exporter.should_retain(&fast_span));
+
+        exporter.update_sampling(0.0, 500);
+        assert!(!exporter.should_retain(&fast_span));
+        exporter.shutdown_token().cancel();
     }
 }
