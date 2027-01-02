@@ -65,3 +65,18 @@ func TestUpdateDocumentMetadataOnHashHitSQLContract(t *testing.T) {
 		}
 	}
 }
+
+func TestDocumentQuerySpaceAndFolderPrefixContract(t *testing.T) {
+	for _, name := range []string{"SearchChunksFTS", "SearchChunksVector", "ListDocumentsByTenant", "ListDocumentsByTenantOffset"} {
+		q := readDocumentQuerySection(t, name)
+		for _, want := range []string{
+			"sqlc.narg(space_id)::text",
+			"f.path = sqlc.narg(folder_path_prefix)::text",
+			"f.path LIKE sqlc.narg(folder_path_like)::text || '/%' ESCAPE '\\'",
+		} {
+			if !strings.Contains(q, want) {
+				t.Fatalf("%s missing exact folder-prefix contract %q:\n%s", name, want, q)
+			}
+		}
+	}
+}

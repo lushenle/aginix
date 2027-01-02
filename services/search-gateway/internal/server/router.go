@@ -140,6 +140,7 @@ func (rc *RouterController) Metrics() *Metrics {
 type Handler struct {
 	cfg            config.Config
 	store          store.Store
+	spaceStore     store.KnowledgeSpaceStore
 	cpStore        store.ControlPlaneStore
 	evalStore      store.EvalStore
 	traceStore     store.TraceStore
@@ -190,6 +191,7 @@ func NewRouterController(
 	}
 
 	cpStore, _ := st.(store.ControlPlaneStore)
+	spaceStore, _ := st.(store.KnowledgeSpaceStore)
 	evalStore, _ := st.(store.EvalStore)
 	traceStore, _ := st.(store.TraceStore)
 	usageStore, _ := st.(store.UsageStore)
@@ -206,6 +208,7 @@ func NewRouterController(
 	h := &Handler{
 		cfg:            cfg,
 		store:          st,
+		spaceStore:     spaceStore,
 		cpStore:        cpStore,
 		evalStore:      evalStore,
 		traceStore:     traceStore,
@@ -258,7 +261,18 @@ func (h *Handler) registerSearchRoutes(engine *gin.Engine) {
 	api.GET("/documents/:id/chunks", h.handleListDocumentChunks)
 	api.GET("/document-stats", h.handleDocumentStats)
 	api.POST("/documents", h.handleUpsertDocuments)
+	api.PATCH("/documents/:id/location", h.handleMoveDocumentLocation)
 	api.DELETE("/documents/:id", h.handleDeleteDocument)
+
+	api.GET("/spaces", h.handleListKnowledgeSpaces)
+	api.POST("/spaces", h.handleCreateKnowledgeSpace)
+	api.PATCH("/spaces/:space_id", h.handleUpdateKnowledgeSpace)
+	api.DELETE("/spaces/:space_id", h.handleDeleteKnowledgeSpace)
+	api.GET("/spaces/:space_id/folders", h.handleListKnowledgeFolders)
+	api.POST("/spaces/:space_id/folders", h.handleCreateKnowledgeFolder)
+	api.PATCH("/spaces/:space_id/folders/:folder_id", h.handleRenameKnowledgeFolder)
+	api.DELETE("/spaces/:space_id/folders/:folder_id", h.handleDeleteKnowledgeFolder)
+	api.POST("/spaces/:space_id/folders/ensure-path", h.handleEnsureKnowledgeFolderPath)
 
 	// Dedicated authenticated ingest route group with independent ingestSem so heavy
 	// file parsing never consumes searchSem slots needed by /v1/query.
@@ -415,12 +429,14 @@ func (h *Handler) handleMetrics(c *gin.Context) {
 }
 
 type queryRequest struct {
-	Query         string   `json:"query"`
-	TenantID      string   `json:"tenant_id"`
-	DataScopes    []string `json:"data_scopes"`
-	PolicyVersion string   `json:"policy_version"`
-	PageSize      *int     `json:"page_size"`
-	PageToken     *string  `json:"page_token"`
+	Query            string   `json:"query"`
+	TenantID         string   `json:"tenant_id"`
+	DataScopes       []string `json:"data_scopes"`
+	SpaceID          string   `json:"space_id"`
+	FolderPathPrefix string   `json:"folder_path_prefix"`
+	PolicyVersion    string   `json:"policy_version"`
+	PageSize         *int     `json:"page_size"`
+	PageToken        *string  `json:"page_token"`
 }
 
 func (h *Handler) handleQuery(c *gin.Context) {
@@ -512,12 +528,14 @@ func (h *Handler) handleQuery(c *gin.Context) {
 	}
 	pgStart := time.Now()
 	page, err := h.store.Query(pgCtx, store.QueryParams{
-		Query:         query,
-		TenantID:      tenantID,
-		DataScopes:    scopes,
-		PageSize:      pageSize,
-		Offset:        offset,
-		VectorLiteral: vectorLiteral,
+		Query:            query,
+		TenantID:         tenantID,
+		DataScopes:       scopes,
+		SpaceID:          strings.TrimSpace(req.SpaceID),
+		FolderPathPrefix: strings.TrimSpace(req.FolderPathPrefix),
+		PageSize:         pageSize,
+		Offset:           offset,
+		VectorLiteral:    vectorLiteral,
 	})
 	pgElapsed := time.Since(pgStart)
 	h.metrics.ObserveQueryStage("pg_query", pgElapsed, traceID)
@@ -541,6 +559,10 @@ func (h *Handler) handleQuery(c *gin.Context) {
 		pgSpan.End()
 	}
 	if err != nil {
+		if errors.Is(err, store.ErrInvalidControlPlaneInput) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_query_parameters"})
+			return
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			c.JSON(http.StatusGatewayTimeout, gin.H{"error": "query_timeout"})
 			return
@@ -556,6 +578,11 @@ type documentInput struct {
 	ID           string         `json:"id"`
 	TenantID     string         `json:"tenant_id"`
 	DataScope    string         `json:"data_scope"`
+	SpaceID      string         `json:"space_id"`
+	FolderID     *string        `json:"folder_id"`
+	SourceID     *string        `json:"source_id"`
+	ExternalID   *string        `json:"external_id"`
+	SourceURL    *string        `json:"source_url"`
 	Title        string         `json:"title"`
 	Content      string         `json:"content"`
 	Sensitivity  string         `json:"sensitivity"`
@@ -609,11 +636,13 @@ func (h *Handler) handleUpsertDocuments(c *gin.Context) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "data_scope_forbidden"})
 			return
 		}
-		if _, dup := seenIDs[doc.ID]; dup {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "duplicate_document_id"})
-			return
+		if doc.ID != "" {
+			if _, dup := seenIDs[doc.ID]; dup {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "duplicate_document_id"})
+				return
+			}
+			seenIDs[doc.ID] = struct{}{}
 		}
-		seenIDs[doc.ID] = struct{}{}
 		docs = append(docs, doc)
 		if doc.VectorLiteral == nil && h.embedder != nil && h.embedder.Enabled() {
 			needEmbedIdx = append(needEmbedIdx, i)
@@ -652,6 +681,11 @@ func (h *Handler) handleUpsertDocuments(c *gin.Context) {
 
 	ids, err := h.store.UpsertBatch(c.Request.Context(), docs, allowedScopes)
 	if err != nil {
+		if errors.Is(err, store.ErrSpaceNotFound) || errors.Is(err, store.ErrFolderNotFound) ||
+			errors.Is(err, store.ErrSourceExternalIDConflict) || errors.Is(err, store.ErrInvalidControlPlaneInput) {
+			writeKnowledgeSpaceError(c, err)
+			return
+		}
 		if errors.Is(err, store.ErrDuplicateDocumentID) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "duplicate_document_id"})
 			return
@@ -704,6 +738,11 @@ func (h *Handler) handleUploadDocument(c *gin.Context) {
 		docID           string
 		tenantID        string
 		dataScope       string
+		spaceID         string
+		folderID        string
+		sourceID        string
+		externalID      string
+		sourceURL       string
 		explicitTitle   string
 		sensitivity     string
 		metadataRaw     string
@@ -786,6 +825,16 @@ func (h *Handler) handleUploadDocument(c *gin.Context) {
 			tenantID = val
 		case "data_scope":
 			dataScope = val
+		case "space_id":
+			spaceID = val
+		case "folder_id":
+			folderID = val
+		case "source_id":
+			sourceID = val
+		case "external_id":
+			externalID = val
+		case "source_url":
+			sourceURL = val
 		case "title":
 			explicitTitle = val
 		case "sensitivity":
@@ -1035,12 +1084,34 @@ func (h *Handler) handleUploadDocument(c *gin.Context) {
 		}
 	}
 
+	var folderIDPtr, sourceIDPtr, externalIDPtr, sourceURLPtr *string
+	if folderID != "" {
+		folderIDPtr = &folderID
+	}
+	if sourceID != "" {
+		sourceIDPtr = &sourceID
+	}
+	if externalID != "" {
+		externalIDPtr = &externalID
+	}
+	if sourceURL != "" {
+		if _, err := store.ValidateSourceURL(&sourceURL); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_source_url"})
+			return
+		}
+		sourceURLPtr = &sourceURL
+	}
 	res, err := h.store.UpsertDocumentWithChunks(
 		c.Request.Context(),
 		store.DocumentUploadInput{
 			ID:            docID,
 			TenantID:      tenantID,
 			DataScope:     dataScope,
+			SpaceID:       spaceID,
+			FolderID:      folderIDPtr,
+			SourceID:      sourceIDPtr,
+			ExternalID:    externalIDPtr,
+			SourceURL:     sourceURLPtr,
 			Title:         title,
 			Content:       parsed.RawContent,
 			Sensitivity:   sensitivity,
@@ -1054,6 +1125,11 @@ func (h *Handler) handleUploadDocument(c *gin.Context) {
 		allowedScopes,
 	)
 	if err != nil {
+		if errors.Is(err, store.ErrSpaceNotFound) || errors.Is(err, store.ErrFolderNotFound) ||
+			errors.Is(err, store.ErrSourceExternalIDConflict) || errors.Is(err, store.ErrInvalidControlPlaneInput) {
+			writeKnowledgeSpaceError(c, err)
+			return
+		}
 		if errors.Is(err, store.ErrTenantConflict) {
 			c.JSON(http.StatusConflict, gin.H{"error": "document_id_conflict"})
 			return
@@ -1187,16 +1263,24 @@ func (h *Handler) handleListDocuments(c *gin.Context) {
 		offsetPtr = &parsed
 	}
 
+	spaceID := strings.TrimSpace(c.Query("space_id"))
+	folderID := strings.TrimSpace(c.Query("folder_id"))
+	includeSubfolders := strings.EqualFold(strings.TrimSpace(c.Query("include_subfolders")), "true")
+	sourceID := strings.TrimSpace(c.Query("source_id"))
 	page, err := h.store.ListDocuments(c.Request.Context(), store.DocumentListParams{
-		TenantID:        tenantID,
-		AllowedScopes:   allowedScopes,
-		DataScope:       dataScope,
-		Sensitivity:     sensitivity,
-		Keyword:         keyword,
-		CursorUpdatedAt: cursorTS,
-		CursorID:        cursorID,
-		Offset:          offsetPtr,
-		Limit:           limit,
+		TenantID:          tenantID,
+		AllowedScopes:     allowedScopes,
+		DataScope:         dataScope,
+		SpaceID:           spaceID,
+		FolderID:          folderID,
+		IncludeSubfolders: includeSubfolders,
+		SourceID:          sourceID,
+		Sensitivity:       sensitivity,
+		Keyword:           keyword,
+		CursorUpdatedAt:   cursorTS,
+		CursorID:          cursorID,
+		Offset:            offsetPtr,
+		Limit:             limit,
 	})
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -1472,10 +1556,31 @@ func (h *Handler) validateDocument(in documentInput) (store.UpsertDocument, erro
 	id := strings.TrimSpace(in.ID)
 	tenantID := strings.TrimSpace(in.TenantID)
 	dataScope := strings.TrimSpace(in.DataScope)
+	spaceID := strings.TrimSpace(in.SpaceID)
 	title := strings.TrimSpace(in.Title)
 	content := strings.TrimSpace(in.Content)
-	if id == "" || tenantID == "" || dataScope == "" || title == "" || content == "" {
+	hasSourceExternal := in.SourceID != nil && in.ExternalID != nil &&
+		strings.TrimSpace(*in.SourceID) != "" && strings.TrimSpace(*in.ExternalID) != ""
+	if (id == "" && !hasSourceExternal) || tenantID == "" || dataScope == "" || title == "" || content == "" {
 		return store.UpsertDocument{}, errors.New("id, tenant_id, data_scope, title, and content are required")
+	}
+	cleanSourceURL, err := store.ValidateSourceURL(in.SourceURL)
+	if err != nil {
+		return store.UpsertDocument{}, err
+	}
+	var cleanFolderID *string
+	if in.FolderID != nil && strings.TrimSpace(*in.FolderID) != "" {
+		v := strings.TrimSpace(*in.FolderID)
+		cleanFolderID = &v
+	}
+	var cleanSourceID, cleanExternalID *string
+	if in.SourceID != nil && strings.TrimSpace(*in.SourceID) != "" {
+		v := strings.TrimSpace(*in.SourceID)
+		cleanSourceID = &v
+	}
+	if in.ExternalID != nil && strings.TrimSpace(*in.ExternalID) != "" {
+		v := strings.TrimSpace(*in.ExternalID)
+		cleanExternalID = &v
 	}
 	sensitivity := strings.TrimSpace(in.Sensitivity)
 	if sensitivity == "" {
@@ -1517,6 +1622,11 @@ func (h *Handler) validateDocument(in documentInput) (store.UpsertDocument, erro
 		ID:            id,
 		TenantID:      tenantID,
 		DataScope:     dataScope,
+		SpaceID:       spaceID,
+		FolderID:      cleanFolderID,
+		SourceID:      cleanSourceID,
+		ExternalID:    cleanExternalID,
+		SourceURL:     cleanSourceURL,
 		Title:         title,
 		Content:       content,
 		Sensitivity:   sensitivity,

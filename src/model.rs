@@ -18,9 +18,29 @@ pub struct Document {
     pub content: String,
     /// Sensitivity classification used by data governance projection.
     pub sensitivity: crate::DataSensitivity,
+    /// Optional business-domain knowledge space identifier.
+    pub space_id: Option<String>,
+    /// Optional hierarchical folder identifier inside the knowledge space.
+    pub folder_id: Option<String>,
+    /// Optional external source URL (`https://` only) for citation provenance.
+    pub source_url: Option<String>,
     /// Application-defined metadata. Values are intentionally strings so the core does not
     /// impose a serialization format or expose secrets accidentally.
     pub metadata: BTreeMap<String, String>,
+}
+
+/// Sanitizes an optional external source URL, retaining only valid `https://` URLs up to 2048 bytes.
+pub(crate) fn sanitize_https_source_url(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_owned();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    Some(trimmed)
 }
 
 impl Document {
@@ -35,6 +55,9 @@ impl Document {
             title: title.into(),
             content: content.into(),
             sensitivity: crate::DataSensitivity::Internal,
+            space_id: None,
+            folder_id: None,
+            source_url: None,
             metadata: BTreeMap::new(),
         }
     }
@@ -50,6 +73,24 @@ impl Document {
         self.sensitivity = sensitivity;
         self
     }
+
+    /// Sets the optional knowledge space identifier for this document.
+    pub fn with_space_id(mut self, space_id: impl Into<String>) -> Self {
+        self.space_id = Some(space_id.into());
+        self
+    }
+
+    /// Sets the optional folder identifier for this document.
+    pub fn with_folder_id(mut self, folder_id: impl Into<String>) -> Self {
+        self.folder_id = Some(folder_id.into());
+        self
+    }
+
+    /// Sets the optional external source URL when it is a valid `https://` URL.
+    pub fn with_source_url(mut self, source_url: impl Into<String>) -> Self {
+        self.source_url = sanitize_https_source_url(Some(source_url.into()));
+        self
+    }
 }
 
 /// Input accepted by the agent runtime.
@@ -61,6 +102,10 @@ pub struct SearchRequest {
     pub limit: usize,
     /// Optional per-request answer synthesis switch (`Some(false)` skips synthesis even when enabled).
     pub answer_mode: Option<bool>,
+    /// Optional knowledge space filter (narrowed within authorized `data_scopes`).
+    pub space_id: Option<String>,
+    /// Optional materialized folder path prefix filter (e.g. `"/backend/postgres"`).
+    pub folder_path_prefix: Option<String>,
     /// Identity and permission context for the request.
     pub context: PolicyContext,
     /// Resource limits for this request.
@@ -78,6 +123,8 @@ impl SearchRequest {
             query: query.into(),
             limit: 10,
             answer_mode: None,
+            space_id: None,
+            folder_path_prefix: None,
             context: PolicyContext::anonymous(),
             budget: Budget::default(),
             deadline: None,
@@ -88,6 +135,28 @@ impl SearchRequest {
     /// Sets an explicit per-request answer synthesis switch (`false` disables synthesis).
     pub fn with_answer_mode(mut self, enabled: bool) -> Self {
         self.answer_mode = Some(enabled);
+        self
+    }
+
+    /// Narrows retrieval to a single business-domain knowledge space within authorized scopes.
+    pub fn with_space_id(mut self, space_id: impl Into<String>) -> Self {
+        let trimmed = space_id.into().trim().to_owned();
+        self.space_id = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self
+    }
+
+    /// Narrows retrieval to a folder subtree prefix within authorized scopes.
+    pub fn with_folder_path_prefix(mut self, prefix: impl Into<String>) -> Self {
+        let trimmed = prefix.into().trim().to_owned();
+        self.folder_path_prefix = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
         self
     }
 

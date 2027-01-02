@@ -98,6 +98,8 @@ func classifyRoute(c *gin.Context) string {
 		return routeDocumentsGet
 	case "/v1/document-stats":
 		return routeDocumentsStats
+	case "/v1/documents/:id/location":
+		return routeDocumentsUpsert
 	case "/internal/v1/audit":
 		return routeInternalAudit
 	case "/internal/v1/audit/events":
@@ -109,6 +111,9 @@ func classifyRoute(c *gin.Context) string {
 	case "/internal/v1/usage/batch", "/internal/v1/usage/summary":
 		return routeInternalUsage
 	default:
+		if strings.HasPrefix(c.FullPath(), "/v1/spaces") {
+			return routeDocumentsList
+		}
 		if strings.HasPrefix(c.FullPath(), "/internal/v1/control-plane/") || strings.HasPrefix(c.FullPath(), "/internal/v1/embedding/") || strings.HasPrefix(c.FullPath(), "/internal/v1/eval/") {
 			return routeInternalCP
 		}

@@ -81,6 +81,10 @@ pub struct RetrievalBackendRequest {
     pub tenant_id: String,
     /// Data-scope predicates that must be applied before candidate materialization.
     pub data_scopes: Vec<String>,
+    /// Optional knowledge space filter narrowed within authorized `data_scopes`.
+    pub space_id: Option<String>,
+    /// Optional folder path prefix filter narrowed within authorized `data_scopes`.
+    pub folder_path_prefix: Option<String>,
     /// Policy version used to authorize the predicates.
     pub policy_version: String,
     /// Maximum number of candidates the backend may return.
@@ -100,6 +104,11 @@ impl fmt::Debug for RetrievalBackendRequest {
             .field("query", &"<redacted>")
             .field("tenant_id", &"<redacted>")
             .field("data_scope_count", &self.data_scopes.len())
+            .field("space_id_present", &self.space_id.is_some())
+            .field(
+                "folder_path_prefix_present",
+                &self.folder_path_prefix.is_some(),
+            )
             .field("policy_version", &self.policy_version)
             .field("page_size", &self.page_size)
             .field("max_response_bytes", &self.max_response_bytes)
@@ -191,6 +200,8 @@ impl<B> ProductionRetriever<B> {
             query: request.query.clone(),
             tenant_id: scope.tenant_id().to_owned(),
             data_scopes: scope.data_scopes().to_vec(),
+            space_id: request.space_id.clone(),
+            folder_path_prefix: request.folder_path_prefix.clone(),
             policy_version: scope.policy_version().to_owned(),
             page_size,
             max_response_bytes: self.capabilities.max_response_bytes,

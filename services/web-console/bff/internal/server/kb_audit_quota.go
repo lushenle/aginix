@@ -159,7 +159,7 @@ func (h *Handler) handleKBListDocuments(c *gin.Context) {
 	if dataScope != "" {
 		q.Set("data_scope", dataScope)
 	}
-	for _, key := range []string{"sensitivity", "q", "cursor", "offset", "limit"} {
+	for _, key := range []string{"space_id", "folder_id", "include_subfolders", "source_id", "sensitivity", "q", "cursor", "offset", "limit"} {
 		if val := strings.TrimSpace(c.Query(key)); val != "" {
 			q.Set(key, val)
 		}
@@ -282,6 +282,11 @@ type kbDocumentInput struct {
 	ID           string         `json:"id"`
 	TenantID     string         `json:"tenant_id,omitempty"`
 	DataScope    string         `json:"data_scope"`
+	SpaceID      string         `json:"space_id,omitempty"`
+	FolderID     *string        `json:"folder_id,omitempty"`
+	SourceID     *string        `json:"source_id,omitempty"`
+	ExternalID   *string        `json:"external_id,omitempty"`
+	SourceURL    *string        `json:"source_url,omitempty"`
 	Title        string         `json:"title"`
 	Content      string         `json:"content"`
 	Sensitivity  string         `json:"sensitivity,omitempty"`
@@ -432,6 +437,9 @@ func (h *Handler) handleKBUploadDocument(c *gin.Context) {
 		hasFile         bool
 		providedTenant  string
 		dataScope       string
+		spaceID         string
+		folderID        string
+		sourceURL       string
 		docID           string
 		title           string
 		sensitivity     string
@@ -512,6 +520,12 @@ func (h *Handler) handleKBUploadDocument(c *gin.Context) {
 			providedTenant = val
 		case "data_scope":
 			dataScope = val
+		case "space_id":
+			spaceID = val
+		case "folder_id":
+			folderID = val
+		case "source_url":
+			sourceURL = val
 		case "id":
 			docID = val
 		case "title":
@@ -593,6 +607,15 @@ func (h *Handler) handleKBUploadDocument(c *gin.Context) {
 	}
 	if docID != "" {
 		fields["id"] = docID
+	}
+	if spaceID != "" {
+		fields["space_id"] = spaceID
+	}
+	if folderID != "" {
+		fields["folder_id"] = folderID
+	}
+	if sourceURL != "" {
+		fields["source_url"] = sourceURL
 	}
 	if title != "" {
 		fields["title"] = title

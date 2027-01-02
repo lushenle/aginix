@@ -37,22 +37,27 @@ type ControlPlaneRevision struct {
 }
 
 type Document struct {
-	ID           string    `json:"id"`
-	TenantID     string    `json:"tenant_id"`
-	DataScope    string    `json:"data_scope"`
-	Title        string    `json:"title"`
-	Content      string    `json:"content"`
-	Sensitivity  string    `json:"sensitivity"`
-	Metadata     []byte    `json:"metadata"`
-	IndexVersion string    `json:"index_version"`
-	ContentHash  string    `json:"content_hash"`
-	SourceFormat string    `json:"source_format"`
-	ChunkCount   int32     `json:"chunk_count"`
-	IngestStatus string    `json:"ingest_status"`
-	ContentTsv   any       `json:"content_tsv"`
-	Embedding    *string   `json:"embedding"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID           string      `json:"id"`
+	TenantID     string      `json:"tenant_id"`
+	DataScope    string      `json:"data_scope"`
+	SpaceID      string      `json:"space_id"`
+	FolderID     pgtype.Text `json:"folder_id"`
+	SourceID     pgtype.Text `json:"source_id"`
+	ExternalID   pgtype.Text `json:"external_id"`
+	SourceUrl    pgtype.Text `json:"source_url"`
+	Title        string      `json:"title"`
+	Content      string      `json:"content"`
+	Sensitivity  string      `json:"sensitivity"`
+	Metadata     []byte      `json:"metadata"`
+	IndexVersion string      `json:"index_version"`
+	ContentHash  string      `json:"content_hash"`
+	SourceFormat string      `json:"source_format"`
+	ChunkCount   int32       `json:"chunk_count"`
+	IngestStatus string      `json:"ingest_status"`
+	ContentTsv   any         `json:"content_tsv"`
+	Embedding    *string     `json:"embedding"`
+	CreatedAt    time.Time   `json:"created_at"`
+	UpdatedAt    time.Time   `json:"updated_at"`
 }
 
 type DocumentChunk struct {
@@ -145,6 +150,33 @@ type EvalRun struct {
 	Status               string      `json:"status"`
 	CreatedByFp          string      `json:"created_by_fp"`
 	CreatedAt            time.Time   `json:"created_at"`
+}
+
+type KnowledgeFolder struct {
+	FolderID  string      `json:"folder_id"`
+	TenantID  string      `json:"tenant_id"`
+	SpaceID   string      `json:"space_id"`
+	ParentID  pgtype.Text `json:"parent_id"`
+	Name      string      `json:"name"`
+	Path      string      `json:"path"`
+	Depth     int32       `json:"depth"`
+	CreatedAt time.Time   `json:"created_at"`
+	UpdatedAt time.Time   `json:"updated_at"`
+}
+
+type KnowledgeSpace struct {
+	SpaceID                  string      `json:"space_id"`
+	TenantID                 string      `json:"tenant_id"`
+	DataScope                string      `json:"data_scope"`
+	Name                     string      `json:"name"`
+	Description              string      `json:"description"`
+	IsDefault                bool        `json:"is_default"`
+	DefaultSensitivity       string      `json:"default_sensitivity"`
+	DefaultChunkMaxChars     pgtype.Int4 `json:"default_chunk_max_chars"`
+	DefaultChunkOverlapChars pgtype.Int4 `json:"default_chunk_overlap_chars"`
+	Revision                 int64       `json:"revision"`
+	CreatedAt                time.Time   `json:"created_at"`
+	UpdatedAt                time.Time   `json:"updated_at"`
 }
 
 type ModelPricing struct {

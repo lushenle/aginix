@@ -18,9 +18,16 @@ import {
   XCircle,
 } from "lucide-react";
 import { useI18n, type MessageKey } from "../../i18n";
-import { ApiError, executeSearch, fetchAdminModels, streamSearch } from "../../lib/api";
+import {
+  ApiError,
+  executeSearch,
+  fetchAdminModels,
+  fetchKBSpaces,
+  streamSearch,
+} from "../../lib/api";
 import type {
   GroundingStatus,
+  KnowledgeSpaceRecord,
   PublicSearchHit,
   SearchBudgetOverride,
   SearchExecutionResult,
@@ -81,6 +88,8 @@ export function SearchPage() {
   const [maxTasks, setMaxTasks] = useState("");
   const [maxCandidates, setMaxCandidates] = useState("");
   const [selectedScopes, setSelectedScopes] = useState<string[] | null>(null);
+  const [spaces, setSpaces] = useState<KnowledgeSpaceRecord[]>([]);
+  const [selectedSpaceId, setSelectedSpaceId] = useState("");
   const [showSnippetModal, setShowSnippetModal] = useState(false);
   const [snippetLang, setSnippetLang] = useState<ApiSnippetLang>("curl");
 
@@ -125,6 +134,12 @@ export function SearchPage() {
   }, []);
 
   const queryBytes = useMemo(() => utf8Encoder.encode(query).length, [query]);
+  useEffect(() => {
+    void fetchKBSpaces()
+      .then(setSpaces)
+      .catch(() => setSpaces([]));
+  }, []);
+
   const availableScopes = useMemo(() => identity?.data_scopes ?? [], [identity?.data_scopes]);
   const effectiveScopes = useMemo(() => {
     if (selectedScopes === null) return availableScopes;
@@ -193,6 +208,7 @@ export function SearchPage() {
         limit: boundedLimit,
         answer_mode: answerMode,
         data_scopes: narrowedScopes,
+        space_id: selectedSpaceId || undefined,
         budget: buildBudgetOverride(),
       };
 
@@ -724,6 +740,26 @@ export function SearchPage() {
 
         {showAdvanced && (
           <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4">
+            {spaces.length > 0 && (
+              <div className="mb-3">
+                <label className="text-xs font-medium text-slate-700">
+                  {t("kb.spacesTitle")}
+                  <select
+                    aria-label={t("kb.spacesTitle")}
+                    value={selectedSpaceId}
+                    onChange={(e) => setSelectedSpaceId(e.target.value)}
+                    className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 sm:w-64"
+                  >
+                    <option value="">{t("search.spaceFilterAll")}</option>
+                    {spaces.map((sp) => (
+                      <option key={sp.space_id} value={sp.space_id}>
+                        {sp.name} ({sp.data_scope})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
             <div className="grid gap-3 sm:grid-cols-3">
               <label className="text-xs font-medium text-slate-700">
                 {t("search.maxIterations")}
@@ -1052,6 +1088,16 @@ export function SearchPage() {
                                 <h3 className="text-sm font-semibold text-slate-900">
                                   {hit.title || hit.id}
                                 </h3>
+                                {hit.source_url && hit.source_url.startsWith("https://") && (
+                                  <a
+                                    href={hit.source_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
+                                  >
+                                    {t("search.openSource")}
+                                  </a>
+                                )}
                                 {isHighlighted && (
                                   <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
                                     {t("search.highlightedBadge")}

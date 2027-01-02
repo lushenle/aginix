@@ -123,12 +123,14 @@ func BuildPoolConfig(
 
 // QueryParams represents a validated, ACL-scoped search request.
 type QueryParams struct {
-	Query         string
-	TenantID      string
-	DataScopes    []string
-	PageSize      int
-	Offset        int
-	VectorLiteral string
+	Query            string
+	TenantID         string
+	DataScopes       []string
+	SpaceID          string
+	FolderPathPrefix string
+	PageSize         int
+	Offset           int
+	VectorLiteral    string
 }
 
 // DocumentRecord is one document returned inside a search hit.
@@ -137,6 +139,9 @@ type DocumentRecord struct {
 	Title       string            `json:"title"`
 	Content     string            `json:"content"`
 	Sensitivity string            `json:"sensitivity"`
+	SpaceID     string            `json:"space_id,omitempty"`
+	FolderID    *string           `json:"folder_id,omitempty"`
+	SourceURL   *string           `json:"source_url,omitempty"`
 	Metadata    map[string]string `json:"metadata"`
 }
 
@@ -171,6 +176,9 @@ type RankedChunk struct {
 	Title        string
 	Content      string
 	Sensitivity  string
+	SpaceID      string
+	FolderID     *string
+	SourceURL    *string
 	Metadata     map[string]string
 	IndexVersion string
 	Score        float64
@@ -181,6 +189,11 @@ type UpsertDocument struct {
 	ID            string
 	TenantID      string
 	DataScope     string
+	SpaceID       string
+	FolderID      *string
+	SourceID      *string
+	ExternalID    *string
+	SourceURL     *string
 	Title         string
 	Content       string
 	Sensitivity   string
@@ -203,6 +216,11 @@ type DocumentUploadInput struct {
 	ID            string
 	TenantID      string
 	DataScope     string
+	SpaceID       string
+	FolderID      *string
+	SourceID      *string
+	ExternalID    *string
+	SourceURL     *string
 	Title         string
 	Content       string
 	Sensitivity   string
@@ -227,6 +245,11 @@ type DocumentSummary struct {
 	ID             string            `json:"id"`
 	TenantID       string            `json:"tenant_id"`
 	DataScope      string            `json:"data_scope"`
+	SpaceID        string            `json:"space_id"`
+	FolderID       *string           `json:"folder_id,omitempty"`
+	SourceID       *string           `json:"source_id,omitempty"`
+	ExternalID     *string           `json:"external_id,omitempty"`
+	SourceURL      *string           `json:"source_url,omitempty"`
 	Title          string            `json:"title"`
 	ContentPreview string            `json:"content_preview"`
 	Sensitivity    string            `json:"sensitivity"`
@@ -244,6 +267,11 @@ type DocumentDetail struct {
 	ID            string            `json:"id"`
 	TenantID      string            `json:"tenant_id"`
 	DataScope     string            `json:"data_scope"`
+	SpaceID       string            `json:"space_id"`
+	FolderID      *string           `json:"folder_id,omitempty"`
+	SourceID      *string           `json:"source_id,omitempty"`
+	ExternalID    *string           `json:"external_id,omitempty"`
+	SourceURL     *string           `json:"source_url,omitempty"`
 	Title         string            `json:"title"`
 	Content       string            `json:"content"`
 	Sensitivity   string            `json:"sensitivity"`
@@ -277,15 +305,19 @@ type DocumentChunksPage struct {
 
 // DocumentListParams defines bounded, tenant-scoped document listing filters.
 type DocumentListParams struct {
-	TenantID        string
-	AllowedScopes   []string
-	DataScope       string
-	Sensitivity     string
-	Keyword         string
-	CursorUpdatedAt *time.Time
-	CursorID        string
-	Offset          *int
-	Limit           int
+	TenantID          string
+	AllowedScopes     []string
+	DataScope         string
+	SpaceID           string
+	FolderID          string
+	IncludeSubfolders bool
+	SourceID          string
+	Sensitivity       string
+	Keyword           string
+	CursorUpdatedAt   *time.Time
+	CursorID          string
+	Offset            *int
+	Limit             int
 }
 
 // DocumentPage is one paginated response for GET /v1/documents.
@@ -660,6 +692,9 @@ func FuseRRF(fts, vec []RankedChunk, k, offset, pageSize int) ([]SearchHit, bool
 				Title:       fc.chunk.Title,
 				Content:     fc.chunk.Content,
 				Sensitivity: fc.chunk.Sensitivity,
+				SpaceID:     fc.chunk.SpaceID,
+				FolderID:    fc.chunk.FolderID,
+				SourceURL:   fc.chunk.SourceURL,
 				Metadata:    meta,
 			},
 			Score: score,
@@ -685,14 +720,29 @@ func (s *PostgresStore) Query(ctx context.Context, params QueryParams) (Retrieva
 	// Use a fixed deterministic Top-K independent of offset/pageSize so RRF scores and
 	// parent document ordering never drift across pages.
 	const topK = int32(maxRRFTopK)
+	var spaceParam, folderPrefixParam, folderLikeParam pgtype.Text
+	if sid := strings.TrimSpace(params.SpaceID); sid != "" {
+		spaceParam = pgtype.Text{String: sid, Valid: true}
+	}
+	if fp := strings.TrimSpace(params.FolderPathPrefix); fp != "" {
+		_, norm, err := NormalizeFolderPath(fp)
+		if err != nil {
+			return RetrievalPage{}, err
+		}
+		folderPrefixParam = pgtype.Text{String: norm, Valid: true}
+		folderLikeParam = pgtype.Text{String: EscapeLikePattern(norm), Valid: true}
+	}
 
 	var ftsCandidates []RankedChunk
 	if tsQuery := tokenizer.BuildTSQuery(params.Query); tsQuery != "" {
 		ftsRows, err := s.queries.SearchChunksFTS(ctx, db.SearchChunksFTSParams{
-			TsQuery:    tsQuery,
-			TenantID:   params.TenantID,
-			DataScopes: params.DataScopes,
-			TopK:       topK,
+			TsQuery:          tsQuery,
+			TenantID:         params.TenantID,
+			DataScopes:       params.DataScopes,
+			SpaceID:          spaceParam,
+			FolderPathPrefix: folderPrefixParam,
+			FolderPathLike:   folderLikeParam,
+			TopK:             topK,
 		})
 		if err != nil {
 			return RetrievalPage{}, err
@@ -707,6 +757,9 @@ func (s *PostgresStore) Query(ctx context.Context, params QueryParams) (Retrieva
 				Title:        row.Title,
 				Content:      row.Content,
 				Sensitivity:  row.Sensitivity,
+				SpaceID:      row.SpaceID,
+				FolderID:     strPtrFromPgText(row.FolderID),
+				SourceURL:    strPtrFromPgText(row.SourceUrl),
 				Metadata:     decodeStringMetadata(row.Metadata),
 				IndexVersion: row.IndexVersion,
 				Score:        row.Score,
@@ -717,10 +770,13 @@ func (s *PostgresStore) Query(ctx context.Context, params QueryParams) (Retrieva
 	var vecCandidates []RankedChunk
 	if params.VectorLiteral != "" {
 		vecRows, err := s.queries.SearchChunksVector(ctx, db.SearchChunksVectorParams{
-			QueryVector: params.VectorLiteral,
-			TenantID:    params.TenantID,
-			DataScopes:  params.DataScopes,
-			TopK:        topK,
+			QueryVector:      params.VectorLiteral,
+			TenantID:         params.TenantID,
+			DataScopes:       params.DataScopes,
+			SpaceID:          spaceParam,
+			FolderPathPrefix: folderPrefixParam,
+			FolderPathLike:   folderLikeParam,
+			TopK:             topK,
 		})
 		if err != nil {
 			return RetrievalPage{}, err
@@ -735,6 +791,9 @@ func (s *PostgresStore) Query(ctx context.Context, params QueryParams) (Retrieva
 				Title:        row.Title,
 				Content:      row.Content,
 				Sensitivity:  row.Sensitivity,
+				SpaceID:      row.SpaceID,
+				FolderID:     strPtrFromPgText(row.FolderID),
+				SourceURL:    strPtrFromPgText(row.SourceUrl),
 				Metadata:     decodeStringMetadata(row.Metadata),
 				IndexVersion: row.IndexVersion,
 				Score:        1.0 - row.Distance,
@@ -887,6 +946,88 @@ func (s *PostgresStore) expectedEmbeddingDims() int {
 }
 
 // UpsertDocumentWithChunks atomically upserts a parent document and replaces its tokenized
+func resolveSpaceAndFolderTx(
+	ctx context.Context,
+	qtx *db.Queries,
+	tenantID, dataScope, spaceID string,
+	folderID *string,
+	allowedScopes []string,
+) (resolvedSpaceID, resolvedScope string, folderParam pgtype.Text, err error) {
+	spaceID = strings.TrimSpace(spaceID)
+	if spaceID == "" {
+		if allowedScopes != nil && !containsString(allowedScopes, dataScope) {
+			return "", "", pgtype.Text{}, ErrTenantConflict
+		}
+		sp, err := ensureDefaultSpaceTx(ctx, qtx, tenantID, dataScope)
+		if err != nil {
+			return "", "", pgtype.Text{}, err
+		}
+		resolvedSpaceID = sp.SpaceID
+		resolvedScope = sp.DataScope
+	} else {
+		sp, err := qtx.GetKnowledgeSpace(ctx, db.GetKnowledgeSpaceParams{
+			SpaceID:       spaceID,
+			TenantID:      tenantID,
+			AllowedScopes: allowedScopes,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", "", pgtype.Text{}, ErrSpaceNotFound
+		}
+		if err != nil {
+			return "", "", pgtype.Text{}, err
+		}
+		if dataScope != "" && dataScope != sp.DataScope {
+			return "", "", pgtype.Text{}, fmt.Errorf("%w: data_scope does not match target space", ErrInvalidControlPlaneInput)
+		}
+		resolvedSpaceID = sp.SpaceID
+		resolvedScope = sp.DataScope
+	}
+	if folderID != nil && strings.TrimSpace(*folderID) != "" {
+		fid := strings.TrimSpace(*folderID)
+		if _, err := qtx.GetKnowledgeFolder(ctx, db.GetKnowledgeFolderParams{
+			FolderID: fid,
+			TenantID: tenantID,
+			SpaceID:  resolvedSpaceID,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return "", "", pgtype.Text{}, ErrFolderNotFound
+			}
+			return "", "", pgtype.Text{}, err
+		}
+		folderParam = pgtype.Text{String: fid, Valid: true}
+	}
+	return resolvedSpaceID, resolvedScope, folderParam, nil
+}
+
+func resolveSourceExternalDocIDTx(
+	ctx context.Context,
+	qtx *db.Queries,
+	tenantID, requestedID string,
+	sourceID, externalID *string,
+) (string, error) {
+	requestedID = strings.TrimSpace(requestedID)
+	if sourceID != nil && externalID != nil && strings.TrimSpace(*sourceID) != "" && strings.TrimSpace(*externalID) != "" {
+		existingID, err := qtx.FindDocumentIDBySourceExternalID(ctx, db.FindDocumentIDBySourceExternalIDParams{
+			TenantID:   tenantID,
+			SourceID:   strings.TrimSpace(*sourceID),
+			ExternalID: strings.TrimSpace(*externalID),
+		})
+		if err == nil {
+			if requestedID != "" && requestedID != existingID {
+				return "", ErrSourceExternalIDConflict
+			}
+			return existingID, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+	}
+	if requestedID == "" {
+		return randomHexID("doc"), nil
+	}
+	return requestedID, nil
+}
+
 // document_chunks inside a single PostgreSQL transaction, skipping chunk rewrites when the
 // existing row already has the same content_hash and ingest_status = 'ready'.
 func (s *PostgresStore) UpsertDocumentWithChunks(
@@ -940,6 +1081,31 @@ func (s *PostgresStore) UpsertDocumentWithChunks(
 
 	var result UploadResult
 	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		cleanSourceID, err := ValidateOptionalBoundedID("source_id", doc.SourceID, maxSourceIDBytes)
+		if err != nil {
+			return err
+		}
+		cleanExternalID, err := ValidateOptionalBoundedID("external_id", doc.ExternalID, maxExternalIDBytes)
+		if err != nil {
+			return err
+		}
+		cleanSourceURL, err := ValidateSourceURL(doc.SourceURL)
+		if err != nil {
+			return err
+		}
+		resolvedSpaceID, resolvedScope, folderParam, err := resolveSpaceAndFolderTx(
+			ctx, qtx, doc.TenantID, doc.DataScope, doc.SpaceID, doc.FolderID, allowedScopes,
+		)
+		if err != nil {
+			return err
+		}
+		doc.DataScope = resolvedScope
+		resolvedDocID, err := resolveSourceExternalDocIDTx(ctx, qtx, doc.TenantID, doc.ID, cleanSourceID, cleanExternalID)
+		if err != nil {
+			return err
+		}
+		doc.ID = resolvedDocID
+
 		existing, err := qtx.SelectDocumentForUpdate(ctx, doc.ID)
 		if err == nil {
 			if existing.TenantID != doc.TenantID {
@@ -948,7 +1114,13 @@ func (s *PostgresStore) UpsertDocumentWithChunks(
 			if allowedScopes != nil && !containsString(allowedScopes, existing.DataScope) {
 				return ErrTenantConflict
 			}
-			if existing.DataScope == doc.DataScope && existing.ContentHash != "" && existing.ContentHash == contentHash && existing.IngestStatus == "ready" && existing.ChunkCount > 0 {
+			if existing.DataScope == doc.DataScope &&
+				existing.SpaceID == resolvedSpaceID &&
+				existing.FolderID == folderParam &&
+				existing.ContentHash != "" &&
+				existing.ContentHash == contentHash &&
+				existing.IngestStatus == "ready" &&
+				existing.ChunkCount > 0 {
 				affected, err := qtx.UpdateDocumentMetadataOnHashHit(ctx, db.UpdateDocumentMetadataOnHashHitParams{
 					ID:            doc.ID,
 					TenantID:      doc.TenantID,
@@ -984,6 +1156,11 @@ func (s *PostgresStore) UpsertDocumentWithChunks(
 			ID:            doc.ID,
 			TenantID:      doc.TenantID,
 			DataScope:     doc.DataScope,
+			SpaceID:       resolvedSpaceID,
+			FolderID:      folderParam,
+			SourceID:      pgTextFromPtr(cleanSourceID),
+			ExternalID:    pgTextFromPtr(cleanExternalID),
+			SourceUrl:     pgTextFromPtr(cleanSourceURL),
 			Title:         doc.Title,
 			Content:       doc.Content,
 			Sensitivity:   sensitivity,
@@ -1059,6 +1236,31 @@ func (s *PostgresStore) UpsertBatch(ctx context.Context, docs []UpsertDocument, 
 	ids := make([]string, 0, len(ordered))
 	if err := s.execTx(ctx, func(qtx *db.Queries) error {
 		for _, doc := range ordered {
+			cleanSourceID, err := ValidateOptionalBoundedID("source_id", doc.SourceID, maxSourceIDBytes)
+			if err != nil {
+				return err
+			}
+			cleanExternalID, err := ValidateOptionalBoundedID("external_id", doc.ExternalID, maxExternalIDBytes)
+			if err != nil {
+				return err
+			}
+			cleanSourceURL, err := ValidateSourceURL(doc.SourceURL)
+			if err != nil {
+				return err
+			}
+			resolvedSpaceID, resolvedScope, folderParam, err := resolveSpaceAndFolderTx(
+				ctx, qtx, doc.TenantID, doc.DataScope, doc.SpaceID, doc.FolderID, allowedScopes,
+			)
+			if err != nil {
+				return err
+			}
+			doc.DataScope = resolvedScope
+			resolvedDocID, err := resolveSourceExternalDocIDTx(ctx, qtx, doc.TenantID, doc.ID, cleanSourceID, cleanExternalID)
+			if err != nil {
+				return err
+			}
+			doc.ID = resolvedDocID
+
 			chunks, err := BuildChunksForDocument(doc.Title, doc.Content, s.ingestLimits, doc.VectorLiteral, expectedDims)
 			if err != nil {
 				return err
@@ -1072,6 +1274,11 @@ func (s *PostgresStore) UpsertBatch(ctx context.Context, docs []UpsertDocument, 
 				ID:            doc.ID,
 				TenantID:      doc.TenantID,
 				DataScope:     doc.DataScope,
+				SpaceID:       resolvedSpaceID,
+				FolderID:      folderParam,
+				SourceID:      pgTextFromPtr(cleanSourceID),
+				ExternalID:    pgTextFromPtr(cleanExternalID),
+				SourceUrl:     pgTextFromPtr(cleanSourceURL),
 				Title:         doc.Title,
 				Content:       doc.Content,
 				Sensitivity:   doc.Sensitivity,
@@ -1162,6 +1369,32 @@ func (s *PostgresStore) ListDocuments(ctx context.Context, params DocumentListPa
 	if params.Keyword != "" {
 		likeParam = pgtype.Text{String: "%" + EscapeLike(params.Keyword) + "%", Valid: true}
 	}
+	var spaceParam, folderParam, folderPrefixParam, folderLikeParam, sourceParam pgtype.Text
+	if sid := strings.TrimSpace(params.SpaceID); sid != "" {
+		spaceParam = pgtype.Text{String: sid, Valid: true}
+	}
+	if srcID := strings.TrimSpace(params.SourceID); srcID != "" {
+		sourceParam = pgtype.Text{String: srcID, Valid: true}
+	}
+	if fid := strings.TrimSpace(params.FolderID); fid != "" {
+		if params.IncludeSubfolders && spaceParam.Valid {
+			f, err := s.queries.GetKnowledgeFolder(ctx, db.GetKnowledgeFolderParams{
+				FolderID: fid,
+				TenantID: params.TenantID,
+				SpaceID:  spaceParam.String,
+			})
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return DocumentPage{Items: []DocumentSummary{}}, nil
+				}
+				return DocumentPage{}, err
+			}
+			folderPrefixParam = pgtype.Text{String: f.Path, Valid: true}
+			folderLikeParam = pgtype.Text{String: EscapeLikePattern(f.Path), Valid: true}
+		} else {
+			folderParam = pgtype.Text{String: fid, Valid: true}
+		}
+	}
 
 	var totalPtr *int64
 	var items []DocumentSummary
@@ -1172,24 +1405,34 @@ func (s *PostgresStore) ListDocuments(ctx context.Context, params DocumentListPa
 			return DocumentPage{}, errors.New("offset out of range")
 		}
 		total, err := s.queries.CountDocumentsByTenant(ctx, db.CountDocumentsByTenantParams{
-			TenantID:      params.TenantID,
-			AllowedScopes: params.AllowedScopes,
-			DataScope:     scopeParam,
-			Sensitivity:   sensParam,
-			LikePattern:   likeParam,
+			TenantID:         params.TenantID,
+			AllowedScopes:    params.AllowedScopes,
+			DataScope:        scopeParam,
+			SpaceID:          spaceParam,
+			FolderID:         folderParam,
+			FolderPathPrefix: folderPrefixParam,
+			FolderPathLike:   folderLikeParam,
+			SourceID:         sourceParam,
+			Sensitivity:      sensParam,
+			LikePattern:      likeParam,
 		})
 		if err != nil {
 			return DocumentPage{}, err
 		}
 		totalPtr = &total
 		rows, err := s.queries.ListDocumentsByTenantOffset(ctx, db.ListDocumentsByTenantOffsetParams{
-			TenantID:      params.TenantID,
-			AllowedScopes: params.AllowedScopes,
-			DataScope:     scopeParam,
-			Sensitivity:   sensParam,
-			LikePattern:   likeParam,
-			PageLimit:     int32(limit + 1),
-			PageOffset:    int32(offset),
+			TenantID:         params.TenantID,
+			AllowedScopes:    params.AllowedScopes,
+			DataScope:        scopeParam,
+			SpaceID:          spaceParam,
+			FolderID:         folderParam,
+			FolderPathPrefix: folderPrefixParam,
+			FolderPathLike:   folderLikeParam,
+			SourceID:         sourceParam,
+			Sensitivity:      sensParam,
+			LikePattern:      likeParam,
+			PageLimit:        int32(limit + 1),
+			PageOffset:       int32(offset),
 		})
 		if err != nil {
 			return DocumentPage{}, err
@@ -1204,6 +1447,11 @@ func (s *PostgresStore) ListDocuments(ctx context.Context, params DocumentListPa
 				ID:             row.ID,
 				TenantID:       row.TenantID,
 				DataScope:      row.DataScope,
+				SpaceID:        row.SpaceID,
+				FolderID:       strPtrFromPgText(row.FolderID),
+				SourceID:       strPtrFromPgText(row.SourceID),
+				ExternalID:     strPtrFromPgText(row.ExternalID),
+				SourceURL:      strPtrFromPgText(row.SourceUrl),
 				Title:          row.Title,
 				ContentPreview: row.ContentPreview,
 				Sensitivity:    row.Sensitivity,
@@ -1222,14 +1470,19 @@ func (s *PostgresStore) ListDocuments(ctx context.Context, params DocumentListPa
 			cursorTS = &t
 		}
 		rows, err := s.queries.ListDocumentsByTenant(ctx, db.ListDocumentsByTenantParams{
-			TenantID:        params.TenantID,
-			AllowedScopes:   params.AllowedScopes,
-			DataScope:       scopeParam,
-			Sensitivity:     sensParam,
-			LikePattern:     likeParam,
-			CursorUpdatedAt: cursorTS,
-			CursorID:        params.CursorID,
-			PageLimit:       int32(limit + 1),
+			TenantID:         params.TenantID,
+			AllowedScopes:    params.AllowedScopes,
+			DataScope:        scopeParam,
+			SpaceID:          spaceParam,
+			FolderID:         folderParam,
+			FolderPathPrefix: folderPrefixParam,
+			FolderPathLike:   folderLikeParam,
+			SourceID:         sourceParam,
+			Sensitivity:      sensParam,
+			LikePattern:      likeParam,
+			CursorUpdatedAt:  cursorTS,
+			CursorID:         params.CursorID,
+			PageLimit:        int32(limit + 1),
 		})
 		if err != nil {
 			return DocumentPage{}, err
@@ -1244,6 +1497,11 @@ func (s *PostgresStore) ListDocuments(ctx context.Context, params DocumentListPa
 				ID:             row.ID,
 				TenantID:       row.TenantID,
 				DataScope:      row.DataScope,
+				SpaceID:        row.SpaceID,
+				FolderID:       strPtrFromPgText(row.FolderID),
+				SourceID:       strPtrFromPgText(row.SourceID),
+				ExternalID:     strPtrFromPgText(row.ExternalID),
+				SourceURL:      strPtrFromPgText(row.SourceUrl),
 				Title:          row.Title,
 				ContentPreview: row.ContentPreview,
 				Sensitivity:    row.Sensitivity,
@@ -1282,6 +1540,11 @@ func (s *PostgresStore) GetDocument(ctx context.Context, docID, tenantID string,
 		ID:            row.ID,
 		TenantID:      row.TenantID,
 		DataScope:     row.DataScope,
+		SpaceID:       row.SpaceID,
+		FolderID:      strPtrFromPgText(row.FolderID),
+		SourceID:      strPtrFromPgText(row.SourceID),
+		ExternalID:    strPtrFromPgText(row.ExternalID),
+		SourceURL:     strPtrFromPgText(row.SourceUrl),
 		Title:         row.Title,
 		Content:       row.Content,
 		Sensitivity:   row.Sensitivity,
