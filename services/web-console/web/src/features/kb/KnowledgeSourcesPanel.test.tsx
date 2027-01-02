@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../../i18n";
 import * as api from "../../lib/api";
@@ -339,7 +339,16 @@ describe("KnowledgeSourcesPanel", () => {
     );
   });
 
-  it("preserves original data_scope for sources outside filtered spaces and clears target_folder_id when moving spaces", async () => {
+  it("preserves original data_scope, blocks cross-scope moves, and clears target_folder_id on same-scope space move", async () => {
+    const twoDocsSpaces: KnowledgeSpaceRecord[] = [
+      sampleSpaces[0],
+      {
+        ...sampleSpaces[0],
+        space_id: "sp_docs_2",
+        name: "Docs Archive",
+        is_default: false,
+      },
+    ];
     const opsSource: IngestSourceRecord = {
       ...sampleSource,
       source_id: "src_ops",
@@ -348,14 +357,22 @@ describe("KnowledgeSourcesPanel", () => {
       target_folder_id: "fld_ops_1",
       name: "Ops Runbook",
     };
-    vi.spyOn(api, "fetchKBSources").mockResolvedValue([opsSource]);
+    const docsSource: IngestSourceRecord = {
+      ...sampleSource,
+      source_id: "src_docs",
+      space_id: "sp_docs",
+      data_scope: "docs",
+      target_folder_id: "fld_docs_1",
+      name: "Docs Guide",
+    };
+    vi.spyOn(api, "fetchKBSources").mockResolvedValue([opsSource, docsSource]);
     vi.spyOn(api, "fetchKBSyncJobs").mockResolvedValue([]);
     const updateSpy = vi.spyOn(api, "updateKBSource").mockResolvedValue(opsSource);
 
     render(
       <I18nProvider>
         <KnowledgeSourcesPanel
-          spaces={sampleSpaces}
+          spaces={twoDocsSpaces}
           scopes={["docs", "ops"]}
           selectedSpaceId="sp_docs"
           selectedFolderId=""
@@ -365,13 +382,18 @@ describe("KnowledgeSourcesPanel", () => {
     );
 
     expect(await screen.findByText("Ops Runbook")).toBeTruthy();
-    fireEvent.click(screen.getByText(/编辑|Edit/));
+    const editButtons = screen.getAllByText(/编辑|Edit/);
+    fireEvent.click(editButtons[0]);
 
-    // 1. Renaming without changing space preserves original data_scope ("ops") and does not clear folder.
-    fireEvent.change(screen.getByPlaceholderText(/官方文档站点|Official Docs/), {
+    // 1. Editing an ops source only offers ops spaces (no cross-scope docs spaces) and preserves data_scope ("ops").
+    const editForm = screen.getByPlaceholderText(/官方文档站点|Official Docs/).closest("form")!;
+    const editSpaceSelect = within(editForm).getByLabelText(/目标业务域|Target Space/) as HTMLSelectElement;
+    expect(Array.from(editSpaceSelect.options).map((o) => o.value)).toEqual(["sp_ops"]);
+
+    fireEvent.change(within(editForm).getByPlaceholderText(/官方文档站点|Official Docs/), {
       target: { value: "Ops Runbook v2" },
     });
-    fireEvent.click(screen.getByText(/保存修改|Save Changes/));
+    fireEvent.click(within(editForm).getByText(/保存修改|Save Changes/));
     await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
     expect(updateSpy).toHaveBeenLastCalledWith(
       "src_ops",
@@ -383,18 +405,18 @@ describe("KnowledgeSourcesPanel", () => {
       }),
     );
 
-    // 2. Moving to sp_docs updates data_scope to "docs" and explicitly clears target_folder_id with "".
-    fireEvent.click(screen.getByText(/编辑|Edit/));
-    const spaceSelects = screen.getAllByLabelText(/目标业务域|Target Space/);
-    fireEvent.change(spaceSelects[0], {
-      target: { value: "sp_docs" },
+    // 2. Moving a docs source to another docs space clears target_folder_id with "".
+    fireEvent.click(screen.getAllByText(/编辑|Edit/)[1]);
+    const editForm2 = screen.getByPlaceholderText(/官方文档站点|Official Docs/).closest("form")!;
+    fireEvent.change(within(editForm2).getByLabelText(/目标业务域|Target Space/), {
+      target: { value: "sp_docs_2" },
     });
-    fireEvent.click(screen.getByText(/保存修改|Save Changes/));
+    fireEvent.click(within(editForm2).getByText(/保存修改|Save Changes/));
     await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(2));
     expect(updateSpy).toHaveBeenLastCalledWith(
-      "src_ops",
+      "src_docs",
       expect.objectContaining({
-        space_id: "sp_docs",
+        space_id: "sp_docs_2",
         data_scope: "docs",
         target_folder_id: "",
       }),

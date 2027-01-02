@@ -735,6 +735,10 @@ describe("Search Workspace Phase 1 Contracts", () => {
 
   it("clears previous space folders immediately on space switch and omits stale folder_path_prefix when folder fetch fails", async () => {
     let capturedBody: Record<string, unknown> | null = null;
+    let releaseSpaceBFolders!: () => void;
+    const spaceBFoldersGate = new Promise<void>((resolve) => {
+      releaseSpaceBFolders = resolve;
+    });
     server.use(
       http.get("/api/kb/spaces", () =>
         HttpResponse.json({
@@ -788,9 +792,10 @@ describe("Search Workspace Phase 1 Contracts", () => {
           ],
         }),
       ),
-      http.get("/api/kb/spaces/sp_b/folders", () =>
-        HttpResponse.json({ error: "unavailable" }, { status: 503 }),
-      ),
+      http.get("/api/kb/spaces/sp_b/folders", async () => {
+        await spaceBFoldersGate;
+        return HttpResponse.json({ error: "unavailable" }, { status: 503 });
+      }),
       http.post("/api/search", async ({ request }) => {
         capturedBody = (await request.json()) as Record<string, unknown>;
         return HttpResponse.json({
@@ -818,11 +823,12 @@ describe("Search Workspace Phase 1 Contracts", () => {
     const folderSelect = await screen.findByLabelText("目录路径前缀（可选）");
     await user.selectOptions(folderSelect, "/postgres");
 
-    // Switch to Space B (folders fail -> folder selector disappears and no stale prefix is sent).
+    // Switch to Space B: old folder selector must disappear immediately BEFORE Space B's response arrives.
     await user.selectOptions(spaceSelect, "sp_b");
     await waitFor(() => {
       expect(screen.queryByLabelText("目录路径前缀（可选）")).toBeNull();
     });
+    releaseSpaceBFolders();
 
     await user.type(input, "space b query");
     await user.click(screen.getByRole("button", { name: "开始检索" }));

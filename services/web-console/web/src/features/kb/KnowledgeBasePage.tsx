@@ -954,6 +954,7 @@ export function KnowledgeBasePage() {
               }
             }}
             onUpdateSpace={async (spaceId, payload) => {
+              setErrorBanner(null);
               try {
                 await updateKBSpace(spaceId, payload);
                 await loadSpacesAndFolders();

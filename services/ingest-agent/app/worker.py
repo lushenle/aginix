@@ -167,9 +167,10 @@ class SyncWorker:
                 ext_id = d.get("external_id")
                 if ext_id:
                     existing_by_ext[str(ext_id)] = str(d["id"])
-                    meta = d.get("metadata") or {}
-                    if isinstance(meta, dict) and meta.get("github_sha"):
-                        known_shas[str(ext_id)] = str(meta["github_sha"])
+                    if str(d.get("space_id") or "") == source.space_id:
+                        meta = d.get("metadata") or {}
+                        if isinstance(meta, dict) and meta.get("github_sha"):
+                            known_shas[str(ext_id)] = str(meta["github_sha"])
 
             if source.kind == "web_url":
                 batch = WebURLConnector(self._http).fetch(source.config)

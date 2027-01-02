@@ -236,5 +236,42 @@ class TestIngestAgentAPI(unittest.TestCase):
             )
         )
 
+    def test_update_source_rejects_data_scope_change_and_clears_folder_on_space_move(self) -> None:
+        hdrs = {"Authorization": "Bearer ingest-secret-key"}
+        r_src = self.client.post(
+            "/v1/sources?data_scopes=docs,ops",
+            headers=hdrs,
+            json={
+                "tenant_id": "t1",
+                "space_id": "sp_docs_1",
+                "data_scope": "docs",
+                "target_folder_id": "fld_1",
+                "kind": "web_url",
+                "name": "Docs Site",
+                "config": {"mode": "single", "url": "https://docs.example.com/a"},
+            },
+        )
+        self.assertEqual(r_src.status_code, 201)
+        sid = r_src.json()["source_id"]
+
+        # Cross-scope update must be rejected with 400.
+        r_cross = self.client.patch(
+            f"/v1/sources/{sid}?data_scopes=docs,ops",
+            headers=hdrs,
+            json={"tenant_id": "t1", "space_id": "sp_ops_1", "data_scope": "ops"},
+        )
+        self.assertEqual(r_cross.status_code, 400)
+        self.assertEqual(r_cross.json()["detail"], "data_scope_change_forbidden")
+
+        # Same-scope space move without target_folder_id automatically clears stale folder.
+        r_move = self.client.patch(
+            f"/v1/sources/{sid}?data_scopes=docs,ops",
+            headers=hdrs,
+            json={"tenant_id": "t1", "space_id": "sp_docs_2"},
+        )
+        self.assertEqual(r_move.status_code, 200)
+        self.assertEqual(r_move.json()["space_id"], "sp_docs_2")
+        self.assertIsNone(r_move.json()["target_folder_id"])
+
 if __name__ == "__main__":
     unittest.main()

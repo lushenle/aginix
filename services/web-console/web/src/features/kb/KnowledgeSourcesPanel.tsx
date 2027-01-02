@@ -253,6 +253,10 @@ export function KnowledgeSourcesPanel({
             setErrorMsg(t("kb.errorGeneric", { code: "space_not_found" }));
             return;
           }
+          if (editingOriginalDataScope && matchedSpace.data_scope !== editingOriginalDataScope) {
+            setErrorMsg(t("kb.errorGeneric", { code: "data_scope_change_forbidden" }));
+            return;
+          }
           resolvedScope = matchedSpace.data_scope;
         } else {
           resolvedScope = editingOriginalDataScope ?? undefined;
@@ -545,11 +549,13 @@ export function KnowledgeSourcesPanel({
                       {editingOriginalSpaceId} ({editingOriginalDataScope ?? ""})
                     </option>
                   )}
-                {spaces.map((s) => (
-                  <option key={s.space_id} value={s.space_id}>
-                    {s.name} ({s.data_scope})
-                  </option>
-                ))}
+                {spaces
+                  .filter((s) => !editingSourceId || !editingOriginalDataScope || s.data_scope === editingOriginalDataScope)
+                  .map((s) => (
+                    <option key={s.space_id} value={s.space_id}>
+                      {s.name} ({s.data_scope})
+                    </option>
+                  ))}
               </select>
             </label>
             <label className="space-y-1 text-xs">
