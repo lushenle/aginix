@@ -368,6 +368,7 @@ def create_app(
         allowed = _parse_allowed_scopes(data_scopes)
         if not store.cancel_sync_job(tenant_id.strip(), job_id, allowed):
             raise HTTPException(status_code=404, detail="sync_job_not_cancellable")
+        metrics.record_job_finished("cancelled")
         return {"status": "cancelled", "job_id": job_id}
 
     @app.post("/v1/upload-batch", dependencies=[Depends(require_auth)])

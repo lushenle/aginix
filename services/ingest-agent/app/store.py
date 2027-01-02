@@ -119,7 +119,7 @@ class IngestStore(Protocol):
         llm_degraded: int,
         error_code: str | None,
         lease_owner: str | None = None,
-    ) -> None: ...
+    ) -> bool: ...
 
 
 class InMemoryIngestStore:
@@ -320,14 +320,15 @@ class InMemoryIngestStore:
         llm_degraded: int,
         error_code: str | None,
         lease_owner: str | None = None,
-    ) -> None:
+    ) -> bool:
         now = _now()
         with self._lock:
             j = self._jobs.get(job_id)
             if j is None:
-                return
+                return False
             if lease_owner is not None and (j.status != "running" or j.lease_owner != lease_owner):
-                return
+                return False
+            accepted = j.status != "cancelled"
             if j.status != "cancelled":
                 j.status = status
             j.added_docs = added
@@ -347,6 +348,7 @@ class InMemoryIngestStore:
                 s.last_sync_status = j.status
                 s.last_sync_error = error_code
                 s.updated_at = now
+            return accepted
 
 
 class PostgresIngestStore:
@@ -795,7 +797,7 @@ class PostgresIngestStore:
         llm_degraded: int,
         error_code: str | None,
         lease_owner: str | None = None,
-    ) -> None:
+    ) -> bool:
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -831,3 +833,4 @@ class PostgresIngestStore:
                     (row[1], error_code, row[0]),
                 )
             conn.commit()
+            return bool(row) and str(row[1]) == status

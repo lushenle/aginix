@@ -127,7 +127,7 @@ class SyncWorker:
         try:
             source = self._store.get_source(job.tenant_id, job.source_id, None)
             if source is None:
-                self._store.finish_job(
+                accepted = self._store.finish_job(
                     job.job_id,
                     "failed",
                     added=0,
@@ -139,7 +139,7 @@ class SyncWorker:
                     error_code="source_not_found",
                     lease_owner=job.lease_owner,
                 )
-                if self._metrics is not None:
+                if accepted and self._metrics is not None:
                     self._metrics.record_job_finished("failed")
                 return
 
@@ -232,7 +232,7 @@ class SyncWorker:
                 err_code = "partial_sync_errors"
             if lease_lost.is_set():
                 return
-            self._store.finish_job(
+            accepted = self._store.finish_job(
                 job.job_id,
                 status,
                 added=added,
@@ -244,7 +244,7 @@ class SyncWorker:
                 error_code=err_code,
                 lease_owner=job.lease_owner,
             )
-            if self._metrics is not None:
+            if accepted and self._metrics is not None:
                 self._metrics.record_job_finished(
                     status,
                     added=added,
@@ -256,7 +256,7 @@ class SyncWorker:
         except Exception:
             if lease_lost.is_set():
                 return
-            self._store.finish_job(
+            accepted = self._store.finish_job(
                 job.job_id,
                 "failed",
                 added=added,
@@ -268,7 +268,7 @@ class SyncWorker:
                 error_code="sync_execution_failed",
                 lease_owner=job.lease_owner,
             )
-            if self._metrics is not None:
+            if accepted and self._metrics is not None:
                 self._metrics.record_job_finished(
                     "failed",
                     added=added,

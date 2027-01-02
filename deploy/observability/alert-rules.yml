@@ -58,13 +58,13 @@ groups:
   - name: aginix-infrastructure-alerts
     rules:
       - alert: RedisDown
-        expr: redis_up == 0
+        expr: redis_up == 0 or up{job="redis"} == 0
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "Redis exporter reports Redis is down"
-          description: "Verify redis container health, memory usage, and password auth."
+          summary: "Redis or redis-exporter is down"
+          description: "Verify redis and redis-exporter container health, memory usage, and password auth."
 
       - alert: RedisHighMemoryUsage
         expr: redis_memory_max_bytes > 0 and (redis_memory_used_bytes / redis_memory_max_bytes) > 0.85
@@ -76,13 +76,13 @@ groups:
           description: "Inspect key eviction, session TTLs, and quota key cardinality."
 
       - alert: PostgresDown
-        expr: pg_up == 0
+        expr: pg_up == 0 or up{job="postgres"} == 0
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "PostgreSQL exporter reports PostgreSQL is down"
-          description: "Verify postgres container health, disk space, and connections."
+          summary: "PostgreSQL or postgres-exporter is down"
+          description: "Verify postgres and postgres-exporter container health, disk space, and connections."
 
       - alert: PostgresHighConnections
         expr: sum(pg_stat_database_numbackends) > 80

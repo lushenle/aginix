@@ -32,6 +32,33 @@
         "query": "prometheus",
         "refresh": 1,
         "type": "datasource"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": "aginix",
+          "value": "aginix"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "definition": "label_values(pg_database_size_bytes{job=\"postgres\"}, datname)",
+        "hide": 0,
+        "includeAll": false,
+        "label": "Database",
+        "multi": false,
+        "name": "database",
+        "options": [],
+        "query": {
+          "qryType": 1,
+          "query": "label_values(pg_database_size_bytes{job=\"postgres\"}, datname)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "sort": 1,
+        "type": "query"
       }
     ]
   },
@@ -466,7 +493,7 @@
     {
       "id": 24,
       "type": "stat",
-      "title": "Database Size (aginix)",
+      "title": "Database Size ($database)",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -499,8 +526,8 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(pg_database_size_bytes{job=\"postgres\",datname=\"aginix\"})",
-          "legendFormat": "aginix"
+          "expr": "sum(pg_database_size_bytes{job=\"postgres\",datname=\"$database\"})",
+          "legendFormat": "$database"
         }
       ]
     },
