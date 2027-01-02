@@ -1,11 +1,157 @@
 use std::{
     collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use rand::Rng as _;
 use reqwest::{redirect::Policy, Client, RequestBuilder, Response};
+
+/// Returns `true` only if `ip` is a globally routable public IP address.
+///
+/// Rejects loopback, RFC1918 private, link-local (including cloud metadata `169.254.169.254`),
+/// CGNAT (`100.64.0.0/10`), multicast, broadcast, unspecified, reserved (`0.0.0.0/8`,
+/// `240.0.0.0/4`), IPv6 ULA (`fc00::/7`), and IPv4-mapped private IPv6 addresses.
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            let is_reserved = octets[0] >= 240 || octets[0] == 0;
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || is_cgnat
+                || is_reserved)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            let seg0 = segs[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_site_local = (seg0 & 0xffc0) == 0xfec0;
+            let is_nat64_well_known = segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
+            let is_ipv4_compatible = segs[0..6] == [0; 6];
+            !(v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unspecified()
+                || is_unique_local
+                || is_link_local
+                || is_site_local
+                || is_nat64_well_known
+                || is_ipv4_compatible)
+        }
+    }
+}
+
+/// Validates that a dynamic provider hostname or IP literal targets a public external host.
+pub(crate) fn is_public_dynamic_provider_host(raw: &str) -> bool {
+    let h = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    let unwrapped = h.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unwrapped.parse::<IpAddr>() {
+        return is_public_ip(ip);
+    }
+    if matches!(
+        h.as_str(),
+        "localhost" | "localhost.localdomain" | "metadata.google.internal" | "metadata.goog"
+    ) {
+        return false;
+    }
+    if [
+        ".local",
+        ".internal",
+        ".localhost",
+        ".svc",
+        ".cluster.local",
+    ]
+    .iter()
+    .any(|suffix| h.ends_with(suffix))
+    {
+        return false;
+    }
+    h.contains('.')
+}
+
+/// Validates resolved socket addresses for public-only egress (fail-closed on any non-public IP).
+pub(crate) fn filter_public_resolved_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let resolved: Vec<SocketAddr> = addrs.into_iter().collect();
+    if resolved.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "DNS resolution returned no addresses",
+        ));
+    }
+    if resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "resolved address is not a public IP",
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Resolves `url`'s host, enforces that every resolved IP is globally routable/public, and
+/// constructs a single-use `reqwest::Client` pinned to those validated addresses via
+/// `resolve_to_addrs` so TLS SNI/certificate validation stays intact while preventing DNS rebinding.
+///
+/// Note: `reqwest` 0.11 does not publicly re-export `reqwest::dns::Name`, so dynamic providers
+/// currently pin resolved IPs via a per-request client rather than sharing one pooled `Client`
+/// across requests; once `reqwest` is upgraded to 0.12+, this can switch to a pooled `Client`
+/// with a custom `reqwest::dns::Resolve` implementation.
+pub(crate) async fn build_public_pinned_https_client(
+    url: &str,
+    user_agent: Option<&str>,
+    timeout: Duration,
+) -> Result<Client> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| {
+        AginixError::InvalidRequest("dynamic provider endpoint URL is invalid".into())
+    })?;
+    let Some(host) = parsed.host_str() else {
+        return Err(AginixError::InvalidRequest(
+            "dynamic provider endpoint host is missing".into(),
+        ));
+    };
+    if !is_public_dynamic_provider_host(host) {
+        return Err(AginixError::InvalidRequest(
+            "dynamic provider host targets a blocked internal or private address".into(),
+        ));
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let lookup_target = host.trim_start_matches('[').trim_end_matches(']');
+    let resolved_iter =
+        tokio::time::timeout(timeout, tokio::net::lookup_host((lookup_target, port)))
+            .await
+            .map_err(|_| adapter_error(AdapterErrorKind::Timeout, "DNS resolution timed out"))?
+            .map_err(|_| transport_error("DNS resolution failed for dynamic provider".into()))?;
+    let addrs = filter_public_resolved_addrs(resolved_iter).map_err(|_| {
+        AginixError::InvalidRequest(
+            "dynamic provider DNS resolved to a non-public IP address".into(),
+        )
+    })?;
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .use_rustls_tls()
+        .resolve_to_addrs(host, &addrs);
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
+    builder
+        .build()
+        .map_err(|error| transport_error(error.to_string()))
+}
 
 use crate::observability::{audit_outcome_code, event_kind_code};
 use crate::openai::{http_error as openai_http_error, OpenAiSseLineParser};
@@ -420,6 +566,7 @@ pub struct ReqwestOpenAiHttpSender {
     endpoint_policy: ModelEndpointPolicy,
     circuit: Mutex<CircuitState>,
     metrics: Option<Arc<OperationalMetrics>>,
+    public_dns_only: bool,
 }
 
 impl std::fmt::Debug for ReqwestOpenAiHttpSender {
@@ -444,6 +591,14 @@ impl ReqwestOpenAiHttpSender {
         endpoint_policy: ModelEndpointPolicy,
         ca_cert_path: Option<&str>,
     ) -> Result<Self> {
+        Self::new_internal(endpoint_policy, ca_cert_path, false)
+    }
+
+    fn new_internal(
+        endpoint_policy: ModelEndpointPolicy,
+        ca_cert_path: Option<&str>,
+        public_dns_only: bool,
+    ) -> Result<Self> {
         if endpoint_policy.allowed_hosts.is_empty() || !endpoint_policy.require_https {
             return Err(AginixError::InvalidRequest(
                 "production model sender requires an explicit HTTPS host allowlist".into(),
@@ -466,6 +621,7 @@ impl ReqwestOpenAiHttpSender {
             endpoint_policy,
             circuit: Mutex::new(CircuitState::default()),
             metrics: None,
+            public_dns_only,
         })
     }
 
@@ -476,6 +632,26 @@ impl ReqwestOpenAiHttpSender {
         S: Into<String>,
     {
         Self::new(ModelEndpointPolicy::production(allowed_hosts))
+    }
+
+    /// Creates an HTTPS sender for dynamically configured providers that rejects non-public
+    /// hostnames and blocks DNS rebinding to private, loopback, or metadata IP addresses.
+    pub(crate) fn new_production_public_only<I, S>(allowed_hosts: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let policy = ModelEndpointPolicy::production(allowed_hosts);
+        if !policy
+            .allowed_hosts
+            .iter()
+            .all(|host| is_public_dynamic_provider_host(host))
+        {
+            return Err(AginixError::InvalidRequest(
+                "dynamic model sender requires public external allowed_hosts".into(),
+            ));
+        }
+        Self::new_internal(policy, None, true)
     }
 
     /// Creates an HTTPS sender for the supplied exact host allowlist and optional PEM CA bundle.
@@ -559,33 +735,17 @@ impl OpenAiHttpSender for ReqwestOpenAiHttpSender {
                     "model request body exceeds transport limit",
                 )));
             }
-            let mut builder = self
-                .client
-                .request(
-                    request.method.parse().map_err(|_| {
-                        AginixError::InvalidRequest("model HTTP method is invalid".into())
-                    })?,
+            let started = Instant::now();
+            let pinned_client;
+            let active_client = if self.public_dns_only {
+                pinned_client = match build_public_pinned_https_client(
                     &request.url,
+                    Some("aginix-model-client/1"),
+                    request.timeout,
                 )
-                .timeout(request.timeout)
-                .body(request.body.clone());
-            for (name, value) in &request.headers {
-                builder = builder.header(name, value);
-            }
-            let response = match builder.send().await {
-                Ok(response) => response,
-                Err(error) => {
-                    let error = map_reqwest_error(error, request.timeout);
-                    self.observe_dependency(dependency_outcome_for_error(&error));
-                    if is_retryable(&error) {
-                        self.record_failure();
-                    }
-                    return Err(error);
-                }
-            };
-            let body =
-                match read_response(response, request.max_response_chars, request.timeout).await {
-                    Ok(body) => body,
+                .await
+                {
+                    Ok(client) => client,
                     Err(error) => {
                         self.observe_dependency(dependency_outcome_for_error(&error));
                         if is_retryable(&error) {
@@ -594,6 +754,57 @@ impl OpenAiHttpSender for ReqwestOpenAiHttpSender {
                         return Err(error);
                     }
                 };
+                &pinned_client
+            } else {
+                &self.client
+            };
+            let remaining_timeout = match request.timeout.checked_sub(started.elapsed()) {
+                Some(rem) if !rem.is_zero() => rem,
+                _ => {
+                    let error = adapter_error(AdapterErrorKind::Timeout, "HTTP request timed out");
+                    self.observe_dependency(DependencyOutcome::Timeout);
+                    self.record_failure();
+                    return Err(error);
+                }
+            };
+            let mut builder = active_client
+                .request(
+                    request.method.parse().map_err(|_| {
+                        AginixError::InvalidRequest("model HTTP method is invalid".into())
+                    })?,
+                    &request.url,
+                )
+                .timeout(remaining_timeout)
+                .body(request.body.clone());
+            for (name, value) in &request.headers {
+                builder = builder.header(name, value);
+            }
+            let response = match builder.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    let error = map_reqwest_error(error, remaining_timeout);
+                    self.observe_dependency(dependency_outcome_for_error(&error));
+                    if is_retryable(&error) {
+                        self.record_failure();
+                    }
+                    return Err(error);
+                }
+            };
+            let read_timeout = request
+                .timeout
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_millis(1));
+            let body = match read_response(response, request.max_response_chars, read_timeout).await
+            {
+                Ok(body) => body,
+                Err(error) => {
+                    self.observe_dependency(dependency_outcome_for_error(&error));
+                    if is_retryable(&error) {
+                        self.record_failure();
+                    }
+                    return Err(error);
+                }
+            };
             self.observe_dependency(dependency_outcome_for_status(body.status));
             if (200..300).contains(&body.status) {
                 self.record_success();
@@ -649,8 +860,42 @@ impl OpenAiHttpSender for ReqwestOpenAiHttpSender {
                     adapter_error(AdapterErrorKind::Timeout, "HTTP request timed out")
                 })?;
 
-            let mut builder = self
-                .client
+            let pinned_client;
+            let active_client = if self.public_dns_only {
+                let dns_fut = build_public_pinned_https_client(
+                    &request.url,
+                    Some("aginix-model-client/1"),
+                    remaining,
+                );
+                let dns_res = tokio::select! {
+                    biased;
+                    _ = execution.cancellation().cancelled() => return Err(AginixError::Cancelled),
+                    res = dns_fut => res,
+                };
+                pinned_client = match dns_res {
+                    Ok(client) => client,
+                    Err(error) => {
+                        self.observe_dependency(dependency_outcome_for_error(&error));
+                        if is_retryable(&error) {
+                            self.record_failure();
+                        }
+                        return Err(error);
+                    }
+                };
+                &pinned_client
+            } else {
+                &self.client
+            };
+            let remaining = match deadline.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => rem,
+                _ => {
+                    let error = adapter_error(AdapterErrorKind::Timeout, "HTTP request timed out");
+                    self.observe_dependency(DependencyOutcome::Timeout);
+                    self.record_failure();
+                    return Err(error);
+                }
+            };
+            let mut builder = active_client
                 .request(
                     request.method.parse().map_err(|_| {
                         AginixError::InvalidRequest("model HTTP method is invalid".into())
@@ -4934,5 +5179,103 @@ httpd.serve_forever()
             ),
             "expected circuit-open error, got {open_err:?}"
         );
+    }
+
+    #[test]
+    fn filter_public_resolved_addrs_blocks_private_metadata_and_mixed_dns_rebinding() {
+        let public_v4: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let public_v6: SocketAddr = "[2606:2800:220:1:248:1893:25c8:1946]:443".parse().unwrap();
+        assert_eq!(
+            filter_public_resolved_addrs([public_v4, public_v6]).unwrap(),
+            vec![public_v4, public_v6]
+        );
+
+        assert!(filter_public_resolved_addrs([]).is_err());
+
+        for blocked in [
+            "127.0.0.1:443",
+            "[::1]:443",
+            "[::ffff:127.0.0.1]:443",
+            "169.254.169.254:443",
+            "10.0.0.5:443",
+            "172.16.0.1:443",
+            "192.168.1.1:443",
+            "100.64.0.1:443",
+            "0.0.0.0:443",
+            "[fc00::1]:443",
+            "[fe80::1]:443",
+            "[fec0::1]:443",
+            "[64:ff9b::127.0.0.1]:443",
+            "[::127.0.0.1]:443",
+        ] {
+            let addr: SocketAddr = blocked.parse().unwrap();
+            assert!(
+                filter_public_resolved_addrs([addr]).is_err(),
+                "expected resolved IP {blocked} to be rejected"
+            );
+            // Mixed public + private DNS responses must fail closed.
+            assert!(
+                filter_public_resolved_addrs([public_v4, addr]).is_err(),
+                "expected mixed DNS response containing {blocked} to fail closed"
+            );
+        }
+
+        assert!(ReqwestOpenAiHttpSender::new_production_public_only(["127.0.0.1"]).is_err());
+        assert!(ReqwestOpenAiHttpSender::new_production_public_only(["169.254.169.254"]).is_err());
+        assert!(ReqwestOpenAiHttpSender::new_production_public_only(["api.openai.com"]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn public_only_sender_records_circuit_failures_and_honors_stream_cancellation() {
+        let metrics = Arc::new(OperationalMetrics::default());
+        let sender =
+            ReqwestOpenAiHttpSender::new_production_public_only(["nonexistent.invalid.example"])
+                .unwrap()
+                .with_operational_metrics(Arc::clone(&metrics));
+
+        let req = OpenAiHttpRequest {
+            method: "POST".into(),
+            url: "https://nonexistent.invalid.example/v1/chat/completions".into(),
+            headers: vec![],
+            body: "{}".into(),
+            timeout: Duration::from_millis(50),
+            max_response_chars: 1024,
+        };
+        for attempt in 0..CIRCUIT_FAILURE_THRESHOLD {
+            let err = sender
+                .send(&req)
+                .await
+                .expect_err("unresolvable dynamic provider host must fail");
+            assert!(
+                matches!(err, AginixError::AdapterFailure(_)),
+                "expected AdapterFailure, got {err:?}"
+            );
+            assert_eq!(lock_circuit(&sender.circuit).failures, attempt + 1);
+        }
+        assert!(
+            !sender.readiness().await,
+            "repeated dynamic provider DNS failures must open circuit breaker"
+        );
+
+        // Stream path must honor immediate cancellation before touching DNS/circuit.
+        let cancel_sender =
+            ReqwestOpenAiHttpSender::new_production_public_only(["api.openai.com"]).unwrap();
+        let cancel_token = CancellationToken::new();
+        cancel_token.cancel();
+        let exec = ExecutionContext::new(cancel_token, None);
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let stream_req = OpenAiHttpRequest {
+            method: "POST".into(),
+            url: "https://api.openai.com/v1/chat/completions".into(),
+            headers: vec![],
+            body: "{}".into(),
+            timeout: Duration::from_secs(5),
+            max_response_chars: 1024,
+        };
+        let stream_err = cancel_sender
+            .send_stream(&stream_req, &exec, tx)
+            .await
+            .expect_err("pre-cancelled stream must fail immediately");
+        assert!(matches!(stream_err, AginixError::Cancelled));
     }
 }

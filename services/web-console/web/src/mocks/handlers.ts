@@ -1131,4 +1131,25 @@ export const handlers = [
   http.delete("/api/eval/runs/:run_id", ({ params }) =>
     HttpResponse.json({ deleted: true, run_id: String(params.run_id) }),
   ),
+  http.get("/api/kb/spaces", () =>
+    HttpResponse.json({
+      items: [
+        {
+          space_id: "sp_default",
+          tenant_id: "tenant-acme",
+          data_scope: "docs",
+          name: "Default",
+          description: "",
+          is_default: true,
+          default_sensitivity: "internal",
+          revision: 1,
+          document_count: 2,
+          folder_count: 0,
+          created_at: "2027-01-02T00:00:00Z",
+          updated_at: "2027-01-02T00:00:00Z",
+        },
+      ],
+    }),
+  ),
+  http.get("/api/kb/spaces/:spaceId/folders", () => HttpResponse.json({ items: [] })),
 ];

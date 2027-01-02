@@ -89,7 +89,7 @@ spec:
     - Ingress
     - Egress
   ingress:
-    # Only `aginix-server` and `web-console` BFF Pods may invoke search/document/audit endpoints.
+    # Only `aginix-server`, `web-console` BFF, and `ingest-agent` Pods may invoke search/document/audit endpoints.
     - from:
         - podSelector:
             matchLabels:
@@ -97,6 +97,9 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: web-console
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingest-agent
       ports:
         - protocol: TCP
           port: 8443
@@ -200,9 +203,56 @@ spec:
         - protocol: TCP
           port: 8443
     - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingest-agent
+      ports:
+        - protocol: TCP
+          port: 8090
+    - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: monitoring
       ports:
         - protocol: TCP
           port: 9090
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ingest-agent
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: ingest-agent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ingest-agent
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web-console
+      ports:
+        - protocol: TCP
+          port: 8090
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 443
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: search-gateway
+      ports:
+        - protocol: TCP
+          port: 8443

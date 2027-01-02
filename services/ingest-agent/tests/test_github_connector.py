@@ -63,6 +63,54 @@ class TestGitHubConnector(unittest.TestCase):
         ok_bad, _ = conn.probe({"repo": "a/b/c", "branch": "main"})
         self.assertFalse(ok_bad)
 
+    def test_rejects_path_traversal_and_query_injection_in_owner_repo_and_branch(self) -> None:
+        called = False
+
+        def fail_if_called(req: httpx.Request) -> httpx.Response:
+            nonlocal called
+            called = True
+            return httpx.Response(200)
+
+        http = SafeHTTPClient(
+            resolver=lambda h, p: ["140.82.121.6"],
+            transport=httpx.MockTransport(fail_if_called),
+        )
+        conn = GitHubConnector(http)
+        for bad_cfg in [
+            {"owner": "..", "repo": "aginix", "branch": "main"},
+            {"owner": "lushenle", "repo": "aginix?x=1", "branch": "main"},
+            {"owner": "lushenle", "repo": "aginix", "branch": "../../user"},
+            {"owner": "lushenle", "repo": "aginix", "branch": "main?recursive=0#frag"},
+        ]:
+            ok, _ = conn.probe(bad_cfg)
+            self.assertFalse(ok)
+            with self.assertRaises(ValueError):
+                conn.fetch(bad_cfg)
+        self.assertFalse(called)
+
+    def test_rejects_malformed_blob_sha_without_requesting_escaped_path(self) -> None:
+        blob_called = False
+        tree_payload = {
+            "truncated": False,
+            "tree": [{"type": "blob", "path": "docs/a.md", "sha": "../../user/emails?x=1"}],
+        }
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            nonlocal blob_called
+            if "/git/trees/" in str(req.url):
+                return httpx.Response(200, text=json.dumps(tree_payload))
+            blob_called = True
+            return httpx.Response(200, text="{}")
+
+        http = SafeHTTPClient(
+            resolver=lambda h, p: ["140.82.121.6"],
+            transport=httpx.MockTransport(handler),
+        )
+        res = GitHubConnector(http).fetch({"owner": "lushenle", "repo": "aginix", "branch": "main"})
+        self.assertFalse(blob_called)
+        self.assertEqual(len(res.items), 0)
+        self.assertEqual(len(res.errors), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

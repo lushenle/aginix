@@ -182,6 +182,28 @@ func TestControlPlaneAdminRBACAntiLockoutModelsAndSync(t *testing.T) {
 		t.Fatalf("probe failed: %d %s", rec.Code, rec.Body.String())
 	}
 
+	// 5b. A tenant:write-only admin cannot escalate via org-mappings or create/suspend other tenants.
+	mu.Lock()
+	activePerms = []string{"tenant:write", "policy:read"}
+	mu.Unlock()
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPut, "/api/admin/org-mappings", `{"items":[{"organization":"org-a","tenant_id":"tenant-ops","permissions":["policy:write"],"data_scopes":["docs"],"enabled":true}]}`},
+		{http.MethodPost, "/api/admin/tenants", `{"tenant_id":"tenant-c","display_name":"Tenant C","status":"active"}`},
+		{http.MethodPatch, "/api/admin/tenants/tenant-b", `{"display_name":"Tenant B","status":"suspended"}`},
+	} {
+		rec = makeReq(tc.method, tc.path, tc.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for tenant:write-only on %s %s, got %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	mu.Lock()
+	activePerms = []string{"policy:read", "policy:write", "tenant:write", "model:read", "model:write", "ops:read"}
+	mu.Unlock()
+
 	// 6. Major #6: Rollback anti-lockout blocks suspending active tenant or removing admin org mappings.
 	rec = makeReq(http.MethodPost, "/api/admin/revisions/10/rollback", `{"confirm":true}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "self_lockout_forbidden") {

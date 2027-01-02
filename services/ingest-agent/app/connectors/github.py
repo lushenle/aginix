@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from pathlib import PurePosixPath
 from typing import Any
+from urllib.parse import quote
 
 from app.connectors import ALLOWED_TEXT_EXTENSIONS, folder_path_for_file
 from app.models import FetchBatchResult, RawFetchedItem
 from app.safe_http import SafeHTTPClient
 
 MAX_GITHUB_FILES = 500
+_OWNER_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
+_BLOB_SHA_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
 class GitHubConnector:
@@ -35,18 +40,43 @@ class GitHubConnector:
         if not owner and "/" in repo:
             parts = [p.strip() for p in repo.split("/")]
             if len(parts) == 2 and parts[0] and parts[1]:
-                return parts[0], parts[1]
-            return "", ""
-        if "/" in owner or "/" in repo:
+                owner, repo = parts[0], parts[1]
+            else:
+                return "", ""
+        if (
+            not _OWNER_REPO_SEGMENT_RE.match(owner)
+            or not _OWNER_REPO_SEGMENT_RE.match(repo)
+            or owner in {".", ".."}
+            or repo in {".", ".."}
+        ):
             return "", ""
         return owner, repo
 
+    @staticmethod
+    def _validate_branch(raw_branch: Any) -> str:
+        branch = str(raw_branch or "main").strip() or "main"
+        if (
+            not _BRANCH_RE.match(branch)
+            or branch.startswith("/")
+            or branch.endswith("/")
+            or "//" in branch
+            or ".." in branch
+        ):
+            raise ValueError("invalid github branch name")
+        return branch
+
     def probe(self, config: dict[str, Any], token: str = "") -> tuple[bool, str]:
         owner, repo = self._resolve_owner_repo(config)
-        branch = str(config.get("branch", "main")).strip() or "main"
         if not owner or not repo:
             return False, "owner and repo are required"
-        url = f"{self._api_base}/repos/{owner}/{repo}/branches/{branch}"
+        try:
+            branch = self._validate_branch(config.get("branch", "main"))
+        except ValueError as exc:
+            return False, str(exc)
+        url = (
+            f"{self._api_base}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+            f"/branches/{quote(branch, safe='')}"
+        )
         resp = self._http.get(url, headers=self._headers(token))
         if 200 <= resp.status_code < 300:
             return True, f"branch {owner}/{repo}@{branch} reachable"
@@ -59,7 +89,7 @@ class GitHubConnector:
         known_shas: dict[str, str] | None = None,
     ) -> FetchBatchResult:
         owner, repo = self._resolve_owner_repo(config)
-        branch = str(config.get("branch", "main")).strip() or "main"
+        branch = self._validate_branch(config.get("branch", "main"))
         path_prefix = str(config.get("path_prefix", "")).strip().strip("/")
         raw_exts = config.get("extensions") or list(ALLOWED_TEXT_EXTENSIONS)
         allowed_exts = {
@@ -69,7 +99,10 @@ class GitHubConnector:
             raise ValueError("github config requires owner and repo")
 
         hdrs = self._headers(token)
-        tree_url = f"{self._api_base}/repos/{owner}/{repo}/git/trees/{branch}?recursive=1"
+        tree_url = (
+            f"{self._api_base}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+            f"/git/trees/{quote(branch, safe='')}?recursive=1"
+        )
         tree_resp = self._http.get(tree_url, headers=hdrs)
         if tree_resp.status_code < 200 or tree_resp.status_code >= 300:
             raise ValueError(f"GitHub tree fetch failed: HTTP {tree_resp.status_code}")
@@ -121,7 +154,13 @@ class GitHubConnector:
                 )
                 continue
 
-            blob_url = f"{self._api_base}/repos/{owner}/{repo}/git/blobs/{sha}"
+            if not _BLOB_SHA_RE.match(sha) or sha in {".", ".."} or ".." in sha:
+                errors.append(f"{rel_path}: invalid blob sha")
+                continue
+            blob_url = (
+                f"{self._api_base}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+                f"/git/blobs/{quote(sha, safe='')}"
+            )
             try:
                 blob_resp = self._http.get(blob_url, headers=hdrs)
                 if blob_resp.status_code < 200 or blob_resp.status_code >= 300:

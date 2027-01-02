@@ -18,8 +18,8 @@ use crate::{
     control_plane::DynamicModelPricing,
     http_clients::load_ca_certificates,
     observability::{
-        redact_identifier, AsyncAuditSink, AuditDecision, AuditEvent, AuditEventKind, AuditOutcome,
-        OperationalMetrics, TraceContext,
+        redact_tenant_identifier, AsyncAuditSink, AuditDecision, AuditEvent, AuditEventKind,
+        AuditOutcome, OperationalMetrics, TraceContext,
     },
     redis_quota::{RedisCommandClient, RedisCommandRequest, RedisConnectionConfig, RedisValue},
     secrets::{EnvFileSecretProvider, SecretRef},
@@ -290,7 +290,7 @@ impl fmt::Debug for TokenUsageRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TokenUsageRecord")
             .field("request_id", &self.request_id)
-            .field("tenant_fp", &redact_identifier(&self.tenant_id))
+            .field("tenant_fp", &redact_tenant_identifier(&self.tenant_id))
             .field("provider_id", &self.provider_id)
             .field("model", &self.model)
             .field("input_tokens", &self.input_tokens)
@@ -971,7 +971,7 @@ pub struct RecordTokenUsage<'a> {
 impl fmt::Debug for RecordTokenUsage<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecordTokenUsage")
-            .field("tenant_fp", &redact_identifier(self.tenant_id))
+            .field("tenant_fp", &redact_tenant_identifier(self.tenant_id))
             .field("request_id", &self.request_id)
             .field("trace_id", &self.trace_id)
             .field("provider_id", &self.provider_id)

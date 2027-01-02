@@ -341,7 +341,7 @@ impl GitHubAccessToken {
 }
 
 /// GitHub claims fetched after token validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GitHubClaims {
     /// Stable GitHub numeric user identifier.
     pub user_id: String,
@@ -351,6 +351,17 @@ pub struct GitHubClaims {
     pub organizations: Vec<String>,
     /// Teams whose membership was independently verified, encoded as `org:team`.
     pub teams: Vec<String>,
+}
+
+impl std::fmt::Debug for GitHubClaims {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitHubClaims")
+            .field("user_id", &"<redacted>")
+            .field("login", &"<redacted>")
+            .field("organizations", &self.organizations)
+            .field("teams", &self.teams)
+            .finish()
+    }
 }
 
 /// OAuth transport supplied by an approved HTTP/TLS adapter.

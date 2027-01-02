@@ -1,0 +1,107 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingest-agent
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: ingest-agent
+    app.kubernetes.io/component: ingest
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ingest-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ingest-agent
+        app.kubernetes.io/component: ingest
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ingest-agent
+          image: ghcr.io/lushenle/aginix-ingest-agent:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8090
+          env:
+            - name: INGEST_AGENT_HOST
+              value: "0.0.0.0"
+            - name: INGEST_AGENT_PORT
+              value: "8090"
+            - name: SEARCH_GATEWAY_URL
+              value: "https://search-gateway.aginix.svc.cluster.local:8443"
+            - name: SEARCH_GATEWAY_CA_CERT
+              value: "/etc/ingest-agent/certs/ca.pem"
+            - name: INGEST_MAX_CONCURRENT_JOBS
+              value: "2"
+            - name: INGEST_AGENT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: aginix-secrets
+                  key: ingest_agent_api_key
+            - name: INGEST_AGENT_SECRET_AES_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: aginix-secrets
+                  key: ingest_agent_secret_aes.key
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: aginix-secrets
+                  key: database_url
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: aginix-secrets
+                  key: postgres_password
+            - name: AGINIX_SEARCH_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: aginix-secrets
+                  key: aginix_search_api_key
+          volumeMounts:
+            - name: internal-ca
+              mountPath: /etc/ingest-agent/certs
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: internal-ca
+          secret:
+            secretName: aginix-internal-ca
+            defaultMode: 0444
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::observability::{
-    current_trace_context, generate_w3c_span_id, now_unix_us, redact_identifier,
+    current_trace_context, generate_w3c_span_id, now_unix_us, redact_query_identifier,
     with_active_trace_context, OperationalMetrics, SpanAttrValue, SpanSink, TraceSpanRecord,
 };
 use crate::resource::estimate_tokens;
@@ -1114,7 +1114,7 @@ impl AsyncAgentRuntime {
                 self.record_trace(
                     &mut trace,
                     TraceEvent::Planned {
-                        query: redact_identifier(&plan.query),
+                        query: redact_query_identifier(&plan.query),
                     },
                 );
                 let planned_request = SearchRequest {
@@ -1134,7 +1134,7 @@ impl AsyncAgentRuntime {
                 let child_trace_ctx = current_trace_context().map(|ctx| ctx.child());
                 let span_sink = self.span_sink.clone();
                 let metrics = self.metrics.clone();
-                let query_fp = redact_identifier(&planned_request.query);
+                let query_fp = redact_query_identifier(&planned_request.query);
                 let retrieval: BoxFuture<'static, Result<Vec<SearchHit>>> = Box::pin(async move {
                     let ret_start = Instant::now();
                     let ret_start_us = now_unix_us();
@@ -1259,7 +1259,7 @@ impl AsyncAgentRuntime {
                 self.record_trace(
                     &mut trace,
                     TraceEvent::Retrieved {
-                        query: redact_identifier(&query),
+                        query: redact_query_identifier(&query),
                         hit_count: hits.len(),
                     },
                 );

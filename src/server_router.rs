@@ -1816,7 +1816,7 @@ where
     let pairs: Vec<(String, String)> = ids
         .into_iter()
         .map(|id| {
-            let fp = crate::observability::redact_identifier(&id);
+            let fp = crate::observability::redact_doc_identifier(&id);
             (id, fp)
         })
         .collect();
@@ -2699,7 +2699,8 @@ fn sanitize_document_query_params(
                         }
                     }
                 }
-                "sensitivity" | "q" | "limit" | "cursor" | "offset"
+                "sensitivity" | "q" | "limit" | "cursor" | "offset" | "space_id" | "folder_id"
+                | "folder_path_prefix" | "include_subfolders" | "source_id"
                     if allow_list_filters && !trimmed.is_empty() =>
                 {
                     forwarded.push((k.to_owned(), trimmed.to_owned()));
@@ -2745,6 +2746,13 @@ fn is_allowed_document_upsert_key(key: &str) -> bool {
         "id" | "title"
             | "content"
             | "data_scope"
+            | "space_id"
+            | "folder_id"
+            | "source_id"
+            | "external_id"
+            | "source_url"
+            | "chunk_max_chars"
+            | "chunk_overlap_chars"
             | "sensitivity"
             | "metadata"
             | "index_version"
@@ -3242,7 +3250,20 @@ fn sanitize_and_rebuild_upload_multipart(
                 }
                 data_scope = Some(val);
             }
-            "id" | "title" | "sensitivity" | "metadata" | "index_version" if !val.is_empty() => {
+            "id"
+            | "title"
+            | "space_id"
+            | "folder_id"
+            | "source_id"
+            | "external_id"
+            | "source_url"
+            | "chunk_max_chars"
+            | "chunk_overlap_chars"
+            | "sensitivity"
+            | "metadata"
+            | "index_version"
+                if !val.is_empty() =>
+            {
                 allowed_fields.push((name, val));
             }
             other if collides_with_security_key(other) => {

@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingest-agent
+  namespace: aginix
+  labels:
+    app.kubernetes.io/name: ingest-agent
+    app.kubernetes.io/component: ingest
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ingest-agent
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http

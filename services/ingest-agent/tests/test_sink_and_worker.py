@@ -176,6 +176,30 @@ class TestSinkAndWorker(unittest.TestCase):
         )
         self.assertEqual(store.list_sync_jobs("t1", "src_lease")[0].status, "completed")
 
+        # After job completion (lease_owner is now None), stale worker must NOT overwrite counts or status.
+        store.finish_job(
+            job.job_id,
+            "failed",
+            added=99,
+            updated=0,
+            skipped=0,
+            deleted=0,
+            failed=99,
+            llm_degraded=0,
+            error_code="zombie_overwrite",
+            lease_owner="w2",
+        )
+        final_job = store.list_sync_jobs("t1", "src_lease")[0]
+        self.assertEqual(final_job.status, "completed")
+        self.assertEqual(final_job.added_docs, 2)
+
+        # Sink rejects traversal space_id and doc_id before issuing any HTTP call.
+        sink = SearchGatewaySink("https://gw.local", "gw-key", transport=httpx.MockTransport(lambda req: httpx.Response(200)))
+        with self.assertRaises(ValueError):
+            sink.ensure_folder_path(tenant_id="t1", space_id="../admin", path="/a")
+        with self.assertRaises(ValueError):
+            sink.delete_document(tenant_id="t1", doc_id="../other?x=1")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,12 +4,22 @@ use crate::{
 };
 
 /// A planned query variant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct QueryPlan {
     /// Query sent to a retriever.
     pub query: String,
     /// Position in the plan, starting at zero.
     pub step: usize,
+}
+
+impl std::fmt::Debug for QueryPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryPlan")
+            .field("query", &"<redacted>")
+            .field("query_bytes", &self.query.len())
+            .field("step", &self.step)
+            .finish()
+    }
 }
 
 /// Produces one or more retrievable query variants from a user request.

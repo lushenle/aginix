@@ -99,6 +99,7 @@ export function TenantsPage() {
   const { t, locale } = useI18n();
   const { identity, hasPermission } = useAuth();
   const canWrite = hasPermission("tenant:write") || hasPermission("policy:write");
+  const canWritePlatform = hasPermission("policy:write");
   const canReadApiKeys = hasPermission("policy:read") || hasPermission("tenant:read");
   const canReadOidc = hasPermission("policy:read") || hasPermission("ops:read");
   const canWriteOidc = hasPermission("policy:write");
@@ -485,7 +486,7 @@ export function TenantsPage() {
 
   const handleCreateTenant = async (e: FormEvent) => {
     e.preventDefault();
-    if (!canWrite || cpUnavailable) return;
+    if (!canWritePlatform || cpUnavailable) return;
     const tid = newTenantId.trim();
     const name = newTenantName.trim() || tid;
     if (!tid) return;
@@ -534,7 +535,7 @@ export function TenantsPage() {
   };
 
   const handleSaveMappings = async () => {
-    if (!canWrite || cpUnavailable) return;
+    if (!canWritePlatform || cpUnavailable) return;
     setSaving(true);
     setBannerMsg(null);
     try {
@@ -858,7 +859,7 @@ export function TenantsPage() {
             <Building2 className="h-4 w-4 text-indigo-600" />
             <span>{t("tenants.listTitle")}</span>
           </div>
-          {canWrite && !cpUnavailable && (
+          {canWritePlatform && !cpUnavailable && (
             <form onSubmit={(e) => void handleCreateTenant(e)} className="flex flex-wrap items-center gap-2">
               <input
                 type="text"
@@ -935,7 +936,7 @@ export function TenantsPage() {
                     </span>
                   </td>
                   <td className="px-3 py-2.5 text-right">
-                    {canWrite && !cpUnavailable && (
+                    {canWritePlatform && !cpUnavailable && (
                       rec.status === "active" ? (
                         <button
                           type="button"
@@ -988,7 +989,7 @@ export function TenantsPage() {
             <Shield className="h-4 w-4 text-indigo-600" />
             <span>{t("tenants.mappingsTitle")}</span>
           </div>
-          {canWrite && !cpUnavailable && (
+          {canWritePlatform && !cpUnavailable && (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -1037,7 +1038,7 @@ export function TenantsPage() {
                   {t("tenants.orgCol")}
                   <input
                     type="text"
-                    disabled={!canWrite || cpUnavailable}
+                    disabled={!canWritePlatform || cpUnavailable}
                     value={m.organization}
                     onChange={(e) =>
                       setMappings((prev) =>
@@ -1053,7 +1054,7 @@ export function TenantsPage() {
                   {t("tenants.tenantId")}
                   <input
                     type="text"
-                    disabled={!canWrite || cpUnavailable}
+                    disabled={!canWritePlatform || cpUnavailable}
                     value={m.tenant_id}
                     onChange={(e) =>
                       setMappings((prev) =>
@@ -1068,7 +1069,7 @@ export function TenantsPage() {
                 <label className="text-[11px] font-medium text-slate-600 md:col-span-2">
                   {t("tenants.rolePreset")}
                   <select
-                    disabled={!canWrite || cpUnavailable}
+                    disabled={!canWritePlatform || cpUnavailable}
                     value={preset}
                     onChange={(e) => {
                       const chosen = ROLE_PRESETS[e.target.value];
@@ -1091,7 +1092,7 @@ export function TenantsPage() {
                   {t("tenants.permissionsCol")}
                   <input
                     type="text"
-                    disabled={!canWrite || cpUnavailable}
+                    disabled={!canWritePlatform || cpUnavailable}
                     value={m.permissions.join(", ")}
                     onChange={(e) =>
                       setMappings((prev) =>
@@ -1115,7 +1116,7 @@ export function TenantsPage() {
                   {t("tenants.scopesCol")}
                   <input
                     type="text"
-                    disabled={!canWrite || cpUnavailable}
+                    disabled={!canWritePlatform || cpUnavailable}
                     value={m.data_scopes.join(", ")}
                     onChange={(e) =>
                       setMappings((prev) =>
@@ -1139,7 +1140,7 @@ export function TenantsPage() {
                   <label className="inline-flex items-center gap-1 text-[11px] text-slate-600">
                     <input
                       type="checkbox"
-                      disabled={!canWrite || cpUnavailable}
+                      disabled={!canWritePlatform || cpUnavailable}
                       checked={m.enabled}
                       onChange={(e) =>
                         setMappings((prev) =>
@@ -1151,7 +1152,7 @@ export function TenantsPage() {
                     />
                     <span>{t("tenants.enabledCol")}</span>
                   </label>
-                  {canWrite && !cpUnavailable && (
+                  {canWritePlatform && !cpUnavailable && (
                     <button
                       type="button"
                       aria-label={t("kb.delete")}

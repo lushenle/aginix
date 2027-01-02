@@ -101,6 +101,7 @@ class SyncWorker:
 
     def execute_job(self, job: SyncJobRecord) -> None:
         stop_hb = threading.Event()
+        lease_lost = threading.Event()
         hb_thread: threading.Thread | None = None
         if job.lease_owner:
             interval = max(1.0, self._lease_ttl_secs / 3.0)
@@ -109,6 +110,7 @@ class SyncWorker:
                 while not stop_hb.wait(interval):
                     try:
                         if not self._store.renew_job_lease(job.job_id, job.lease_owner or "", self._lease_ttl_secs):
+                            lease_lost.set()
                             break
                     except Exception:
                         pass
@@ -163,6 +165,8 @@ class SyncWorker:
             seen_external_ids: set[str] = set()
 
             for item in batch.items:
+                if lease_lost.is_set() or self._stop.is_set():
+                    return
                 seen_external_ids.add(item.external_id)
                 if item.content_type == "unchanged":
                     skipped += 1
@@ -201,6 +205,8 @@ class SyncWorker:
             # Only reconcile deletions when enumeration was complete (not truncated) and zero failures occurred.
             if source.delete_policy == "delete" and not batch.truncated and failed == 0:
                 for ext_id, doc_id in existing_by_ext.items():
+                    if lease_lost.is_set() or self._stop.is_set():
+                        return
                     if ext_id not in seen_external_ids:
                         try:
                             self._sink.delete_document(
@@ -217,6 +223,8 @@ class SyncWorker:
             if failed > 0:
                 status = "failed" if (added + updated + skipped) == 0 else "partial"
                 err_code = "partial_sync_errors"
+            if lease_lost.is_set():
+                return
             self._store.finish_job(
                 job.job_id,
                 status,
@@ -230,6 +238,8 @@ class SyncWorker:
                 lease_owner=job.lease_owner,
             )
         except Exception:
+            if lease_lost.is_set():
+                return
             self._store.finish_job(
                 job.job_id,
                 "failed",

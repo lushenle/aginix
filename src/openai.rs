@@ -2221,7 +2221,9 @@ impl AsyncAnswerSynthesizer for RoutingChatSynthesizer {
             if let Some((_, provider)) = self.catalog.default_provider() {
                 return provider.readiness().await;
             }
-            false
+            // Dynamic-only deployments may boot before any chat provider is registered;
+            // keep /readyz healthy so admins can configure providers via the control plane.
+            true
         })
     }
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import re
 import secrets
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,16 @@ from pydantic import BaseModel, Field
 from app.config import AgentConfig
 from app.connectors import ALLOWED_UPLOAD_EXTENSIONS
 from app.connectors.zip_batch import MAX_BATCH_FILES, MAX_SINGLE_FILE_BYTES, UnsafeArchiveError, unpack_zip_safely
+
+MAX_BATCH_TOTAL_BYTES = 50 * 1024 * 1024
+_SAFE_SPACE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _validate_space_id(raw: str) -> str:
+    cleaned = raw.strip()
+    if not _SAFE_SPACE_ID_RE.match(cleaned) or cleaned in {".", ".."} or ".." in cleaned:
+        raise HTTPException(status_code=400, detail="invalid_space_id")
+    return cleaned
 from app.crypto import SecretBox, build_credential_aad
 from app.models import (
     ALLOWED_DELETE_POLICIES,
@@ -108,6 +119,9 @@ def create_app(
         finally:
             if start_worker:
                 worker.stop()
+            close_fn = getattr(store, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     app = FastAPI(title="Aginix Ingest Agent", version="0.1.0", lifespan=lifespan)
 
@@ -153,6 +167,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="invalid_delete_policy")
         if payload.sync_interval_secs not in ALLOWED_SYNC_INTERVALS:
             raise HTTPException(status_code=400, detail="invalid_sync_interval")
+        clean_space_id = _validate_space_id(payload.space_id)
         if (payload.credentials.strip() or payload.llm_api_key.strip()) and secret_box is None:
             raise HTTPException(status_code=503, detail="secret_key_not_configured")
 
@@ -176,7 +191,7 @@ def create_app(
         rec = IngestSourceRecord(
             source_id=source_id,
             tenant_id=payload.tenant_id.strip(),
-            space_id=payload.space_id.strip(),
+            space_id=clean_space_id,
             data_scope=payload.data_scope.strip(),
             target_folder_id=payload.target_folder_id,
             kind=payload.kind,  # type: ignore[arg-type]
@@ -210,12 +225,13 @@ def create_app(
         existing = store.get_source(payload.tenant_id.strip(), source_id, allowed)
         if existing is None:
             raise HTTPException(status_code=404, detail="source_not_found")
+        validated_space_id = _validate_space_id(payload.space_id) if payload.space_id is not None else None
         if payload.data_scope is not None:
             if allowed is not None and payload.data_scope not in allowed:
                 raise HTTPException(status_code=403, detail="data_scope_forbidden")
             existing.data_scope = payload.data_scope.strip()
-        if payload.space_id is not None:
-            existing.space_id = payload.space_id.strip()
+        if validated_space_id is not None:
+            existing.space_id = validated_space_id
         if payload.target_folder_id is not None:
             existing.target_folder_id = payload.target_folder_id or None
         if payload.name is not None and payload.name.strip():
@@ -345,11 +361,16 @@ def create_app(
             raise HTTPException(status_code=403, detail="data_scope_forbidden")
         if not files or len(files) > MAX_BATCH_FILES:
             raise HTTPException(status_code=400, detail="invalid_batch_file_count")
+        clean_space_id = _validate_space_id(space_id)
 
         uploaded_blobs: list[tuple[str, bytes]] = []
+        total_read_bytes = 0
         for uf in files:
             fname = (uf.filename or "").strip()
             raw = await uf.read(MAX_SINGLE_FILE_BYTES + 1)
+            total_read_bytes += len(raw)
+            if total_read_bytes > MAX_BATCH_TOTAL_BYTES:
+                raise HTTPException(status_code=413, detail="batch_payload_too_large")
             uploaded_blobs.append((fname, raw))
 
         def _process_batch() -> list[dict[str, Any]]:
@@ -362,7 +383,7 @@ def create_app(
                 if rel_folder not in folder_cache:
                     folder_cache[rel_folder] = sink.ensure_folder_path(
                         tenant_id=tenant_id,
-                        space_id=space_id,
+                        space_id=clean_space_id,
                         path=rel_folder,
                         allowed_scopes=allowed or [data_scope],
                     )
@@ -380,7 +401,7 @@ def create_app(
                             res = sink.upload_file(
                                 tenant_id=tenant_id,
                                 data_scope=data_scope,
-                                space_id=space_id,
+                                space_id=clean_space_id,
                                 folder_id=target_fld,
                                 filename=item.filename,
                                 data=item.data,
@@ -404,7 +425,7 @@ def create_app(
                         res = sink.upload_file(
                             tenant_id=tenant_id,
                             data_scope=data_scope,
-                            space_id=space_id,
+                            space_id=clean_space_id,
                             folder_id=folder_id or None,
                             filename=fname,
                             data=raw,

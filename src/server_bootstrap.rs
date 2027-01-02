@@ -483,6 +483,10 @@ impl ServerRuntimeAssembly {
                                 if !rec.enabled
                                     || handler_for_hook.is_static_provider(&rec.provider_id)
                                     || rec.provider_id.eq_ignore_ascii_case("github")
+                                    || rec.allowed_hosts.is_empty()
+                                    || !rec.allowed_hosts.iter().all(|h| {
+                                        crate::http_clients::is_public_dynamic_provider_host(h)
+                                    })
                                 {
                                     continue;
                                 }
@@ -516,7 +520,8 @@ impl ServerRuntimeAssembly {
                                     max_parameter_bytes: 512,
                                     clock_skew: Duration::from_secs(60),
                                 };
-                                let Ok(transport) = ReqwestOidcTransport::new(&cfg) else {
+                                let Ok(transport) = ReqwestOidcTransport::new_public_only(&cfg)
+                                else {
                                     continue;
                                 };
                                 let Ok(flow) = OidcAuthFlow::new(
@@ -864,7 +869,7 @@ fn assemble_core(config: &ServerConfig, secrets: EnvFileSecretProvider) -> Resul
         ))?
         .with_span_sink(Arc::clone(&span_sink) as Arc<dyn SpanSink>)
         .with_operational_metrics(Arc::clone(&metrics));
-    let synthesis_enabled = config.synthesis.is_some();
+    let synthesis_enabled = config.synthesis.is_some() || provider_secrets_aes_key.is_some();
     let mut registered_providers: BTreeMap<String, Arc<dyn DynChatProvider>> = BTreeMap::new();
     if let Some(synthesis) = &config.synthesis {
         for (provider_id, openai) in synthesis.effective_providers() {
@@ -927,6 +932,14 @@ fn assemble_core(config: &ServerConfig, secrets: EnvFileSecretProvider) -> Resul
                     if !rec.enabled || catalog_for_hook.is_static_provider(&rec.provider_id) {
                         continue;
                     }
+                    if rec.allowed_hosts.is_empty()
+                        || !rec
+                            .allowed_hosts
+                            .iter()
+                            .all(|h| crate::http_clients::is_public_dynamic_provider_host(h))
+                    {
+                        continue;
+                    }
                     let Ok(api_key) = open_provider_secret(
                         &aes_key,
                         "model_provider",
@@ -935,9 +948,9 @@ fn assemble_core(config: &ServerConfig, secrets: EnvFileSecretProvider) -> Resul
                     ) else {
                         continue;
                     };
-                    let Ok(sender) =
-                        ReqwestOpenAiHttpSender::new_production(rec.allowed_hosts.clone())
-                    else {
+                    let Ok(sender) = ReqwestOpenAiHttpSender::new_production_public_only(
+                        rec.allowed_hosts.clone(),
+                    ) else {
                         continue;
                     };
                     let sender = assembly_for_hook.openai(sender);
@@ -1412,6 +1425,34 @@ fn sidecar_lock_path(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dynamic_provider_host_filter_blocks_private_loopback_and_metadata_targets() {
+        for blocked in [
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "169.254.169.254",
+            "10.0.0.5",
+            "192.168.1.1",
+            "100.64.0.1",
+            "localhost",
+            "metadata.google.internal",
+            "search-gateway",
+            "api.aginix.svc.cluster.local",
+        ] {
+            assert!(
+                !crate::http_clients::is_public_dynamic_provider_host(blocked),
+                "expected {blocked} to be blocked"
+            );
+        }
+        assert!(crate::http_clients::is_public_dynamic_provider_host(
+            "api.deepseek.com"
+        ));
+        assert!(crate::http_clients::is_public_dynamic_provider_host(
+            "api.openai.com"
+        ));
+    }
+
     use super::*;
 
     use std::{
