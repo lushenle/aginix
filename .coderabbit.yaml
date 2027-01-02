@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "zh-CN"
+early_access: false
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!Cargo.lock"
+    - "!**/go.sum"
+    - "!**/package-lock.json"
+    - "!services/search-gateway/internal/store/db/**"
+    - "!services/web-console/web/dist/**"
+  path_instructions:
+    - path: "src/**"
+      instructions: |
+        遵循 AGENTS.md 中的 Rust 约束：保持三层架构依赖方向，禁止 unsafe，发布模式为 panic = "abort"（不可信输入/配置/网络响应禁止 unwrap/expect/未检查下标或溢出），包含密钥/Token/PII 的类型禁止 #[derive(Debug)] 必须手动脱敏，提前 return/? 路径必须通过 Guard 释放并发槽位/配额/租约。
+    - path: "services/search-gateway/**"
+      instructions: |
+        业务 SQL 必须统一放在 sql/queries/*.sql 并由 sqlc 生成，禁止在业务代码中新增手写 SQL（仅 migrate.go 除外）；事务统一通过 execTx 执行并保持独立超时回滚；检查租户隔离（tenant_id/allowed_scopes）、CAS revision、常量时间 Bearer 鉴权与并发信号量隔离；后台 goroutine 使用 WaitGroup.Go。
+    - path: "services/web-console/bff/**"
+      instructions: |
+        检查常量时间 CSRF/Cookie 校验、安全响应头、脱敏日志、固定错误码（不直接返回内部 err.Error()）、并发信号量释放与 WaitGroup.Go 用法。
+    - path: "services/web-console/web/**"
+      instructions: |
+        检查 TypeScript 严格类型、zh-CN/en-US 双语 i18n 一致性，避免在前端暴露敏感信息或内部实现细节。
+chat:
+  auto_reply: true
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
