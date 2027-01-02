@@ -70,13 +70,22 @@ class SyncWorker:
     def _worker_loop(self, wid: str) -> None:
         while not self._stop.is_set():
             try:
-                job = self._store.claim_next_job(wid, self._lease_ttl_secs)
+                job = self._store.claim_next_job(
+                    wid,
+                    self._lease_ttl_secs,
+                    on_exhausted=self._record_exhausted_failures,
+                )
                 if job is not None:
                     self.execute_job(job)
                     continue
             except Exception:
                 pass
             self._stop.wait(self._poll_secs)
+
+    def _record_exhausted_failures(self, count: int) -> None:
+        if self._metrics is not None:
+            for _ in range(count):
+                self._metrics.record_job_finished("failed")
 
     def _decrypt(self, ciphertext: str, source: IngestSourceRecord, field: str) -> str:
         if not ciphertext or self._secret_box is None:
@@ -108,23 +117,27 @@ class SyncWorker:
         stop_hb = threading.Event()
         lease_lost = threading.Event()
         hb_thread: threading.Thread | None = None
-        if job.lease_owner:
-            interval = max(1.0, self._lease_ttl_secs / 3.0)
-
-            def _heartbeat() -> None:
-                while not stop_hb.wait(interval):
-                    try:
-                        if not self._store.renew_job_lease(job.job_id, job.lease_owner or "", self._lease_ttl_secs):
-                            lease_lost.set()
-                            break
-                    except Exception:
-                        pass
-
-            hb_thread = threading.Thread(target=_heartbeat, daemon=True)
-            hb_thread.start()
-
+        hb_started = False
         added = updated = skipped = deleted = failed = llm_degraded = 0
         try:
+            if job.lease_owner:
+                interval = max(1.0, self._lease_ttl_secs / 3.0)
+
+                def _heartbeat() -> None:
+                    while not stop_hb.wait(interval):
+                        try:
+                            if not self._store.renew_job_lease(
+                                job.job_id, job.lease_owner or "", self._lease_ttl_secs
+                            ):
+                                lease_lost.set()
+                                break
+                        except Exception:
+                            pass
+
+                hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+                hb_thread.start()
+                hb_started = True
+
             source = self._store.get_source(job.tenant_id, job.source_id, None)
             if source is None:
                 accepted = self._store.finish_job(
@@ -278,8 +291,10 @@ class SyncWorker:
                     failed=failed + 1,
                 )
         finally:
-            stop_hb.set()
-            if hb_thread is not None:
-                hb_thread.join(timeout=1.0)
-            if self._metrics is not None:
-                self._metrics.dec_active_jobs()
+            try:
+                stop_hb.set()
+                if hb_started and hb_thread is not None:
+                    hb_thread.join(timeout=1.0)
+            finally:
+                if self._metrics is not None:
+                    self._metrics.dec_active_jobs()
