@@ -271,3 +271,66 @@ allowed_origins = ["http://127.0.0.1:8090"]
 		})
 	}
 }
+
+func TestIngestAgentUpstreamValidation(t *testing.T) {
+	t.Setenv("TEST_COOKIE_KEY", strings.Repeat("a", 64))
+	t.Setenv("TEST_INGEST_KEY", "ingest-secret-key")
+
+	base := `
+env = "local"
+[server]
+bind_addr = "127.0.0.1:8090"
+[upstream.aginix]
+base_url = "http://127.0.0.1:8080"
+allowed_hosts = ["127.0.0.1"]
+[auth]
+cookie_aes_key_ref = "env:TEST_COOKIE_KEY"
+allowed_origins = ["http://localhost:5173"]
+`
+	for _, tc := range []struct {
+		name    string
+		section string
+		wantErr bool
+	}{
+		{
+			name: "valid ingest_agent section",
+			section: `
+[upstream.ingest_agent]
+base_url = "http://ingest-agent:8090"
+allowed_hosts = ["ingest-agent"]
+api_key_ref = "env:TEST_INGEST_KEY"
+timeout_secs = 60
+`,
+			wantErr: false,
+		},
+		{
+			name: "missing api_key_ref rejected",
+			section: `
+[upstream.ingest_agent]
+base_url = "http://ingest-agent:8090"
+allowed_hosts = ["ingest-agent"]
+`,
+			wantErr: true,
+		},
+		{
+			name: "host outside allowed_hosts rejected",
+			section: `
+[upstream.ingest_agent]
+base_url = "http://evil.example.com:8090"
+allowed_hosts = ["ingest-agent"]
+api_key_ref = "env:TEST_INGEST_KEY"
+`,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.LoadFromTOML([]byte(base + tc.section))
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+		})
+	}
+}

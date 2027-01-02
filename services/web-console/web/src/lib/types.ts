@@ -865,3 +865,94 @@ export interface EvalRunRecord {
   created_by_fp?: string;
   created_at?: string;
 }
+
+export type IngestSourceKind = "web_url" | "github";
+export type IngestExtractionMode = "deterministic" | "llm";
+export type IngestDeletePolicy = "keep" | "delete";
+export type IngestSyncStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "partial"
+  | "failed"
+  | "cancelled";
+
+export interface IngestSourceRecord {
+  source_id: string;
+  tenant_id: string;
+  space_id: string;
+  data_scope: string;
+  target_folder_id?: string | null;
+  kind: IngestSourceKind;
+  name: string;
+  config: Record<string, unknown>;
+  secret_configured: boolean;
+  llm_secret_configured: boolean;
+  extraction_mode: IngestExtractionMode;
+  llm_endpoint?: string | null;
+  llm_model?: string | null;
+  sync_interval_secs: number;
+  delete_policy: IngestDeletePolicy;
+  enabled: boolean;
+  next_sync_at?: string | null;
+  last_synced_at?: string | null;
+  last_sync_status?: string | null;
+  last_sync_error?: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IngestSourceCreateInput {
+  space_id: string;
+  data_scope: string;
+  target_folder_id?: string | null;
+  kind: IngestSourceKind;
+  name: string;
+  config: Record<string, unknown>;
+  credentials?: string;
+  extraction_mode: IngestExtractionMode;
+  llm_endpoint?: string | null;
+  llm_model?: string | null;
+  llm_api_key?: string;
+  sync_interval_secs: number;
+  delete_policy: IngestDeletePolicy;
+  enabled?: boolean;
+}
+
+export interface IngestSyncJobRecord {
+  job_id: string;
+  source_id: string;
+  tenant_id: string;
+  trigger: "manual" | "scheduled";
+  status: IngestSyncStatus;
+  added_docs: number;
+  updated_docs: number;
+  skipped_docs: number;
+  deleted_docs: number;
+  failed_docs: number;
+  llm_degraded_docs: number;
+  last_error_code?: string | null;
+  attempt: number;
+  max_attempts: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface IngestProbeResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface BatchUploadItemResult {
+  file: string;
+  status: "uploaded" | "skipped" | "failed";
+  document_id?: string;
+  error?: string;
+}
+
+export interface BatchUploadResponse {
+  results: BatchUploadItemResult[];
+  total: number;
+}

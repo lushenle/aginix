@@ -1,0 +1,172 @@
+import unittest
+
+from fastapi.testclient import TestClient
+
+from app.api import create_app
+from app.config import AgentConfig
+from app.store import InMemoryIngestStore
+
+
+class TestIngestAgentAPI(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = InMemoryIngestStore()
+        self.cfg = AgentConfig(
+            bind_host="127.0.0.1",
+            bind_port=8090,
+            api_key="ingest-secret-key",
+            database_url="",
+            search_gateway_url="https://gw.local",
+            search_gateway_api_key="gw-key",
+            secret_aes_key=b"k" * 32,
+        )
+        self.client = TestClient(create_app(cfg=self.cfg, store=self.store, start_worker=False))
+
+    def test_auth_and_health(self) -> None:
+        self.assertEqual(self.client.get("/healthz").status_code, 200)
+        self.assertEqual(self.client.get("/readyz").status_code, 200)
+        self.assertEqual(self.client.get("/v1/sources?tenant_id=t1").status_code, 401)
+        self.assertEqual(
+            self.client.get("/v1/sources?tenant_id=t1", headers={"Authorization": "Bearer wrong"}).status_code,
+            401,
+        )
+
+    def test_source_crud_secret_redaction_and_scope_guard(self) -> None:
+        hdrs = {"Authorization": "Bearer ingest-secret-key"}
+        # Disallowed scope rejected with 403.
+        r_forbid = self.client.post(
+            "/v1/sources?data_scopes=docs",
+            headers=hdrs,
+            json={
+                "tenant_id": "t1",
+                "space_id": "sp_1",
+                "data_scope": "finance",
+                "kind": "web_url",
+                "name": "Fin",
+                "config": {"mode": "single", "url": "https://example.com"},
+            },
+        )
+        self.assertEqual(r_forbid.status_code, 403)
+
+        # Create with secret returns secret_configured=True and never leaks plaintext.
+        r_create = self.client.post(
+            "/v1/sources?data_scopes=docs",
+            headers=hdrs,
+            json={
+                "tenant_id": "t1",
+                "space_id": "sp_1",
+                "data_scope": "docs",
+                "kind": "github",
+                "name": "Repo",
+                "config": {"owner": "lushenle", "repo": "aginix", "branch": "master"},
+                "credentials": "ghp_secret_123",
+                "sync_interval_secs": 3600,
+            },
+        )
+        self.assertEqual(r_create.status_code, 201)
+        body = r_create.json()
+        self.assertTrue(body["secret_configured"])
+        self.assertNotIn("ghp_secret_123", r_create.text)
+        sid = body["source_id"]
+
+        # Blank credential on update preserves existing secret.
+        r_upd = self.client.patch(
+            f"/v1/sources/{sid}?data_scopes=docs",
+            headers=hdrs,
+            json={"tenant_id": "t1", "name": "Repo Renamed", "credentials": ""},
+        )
+        self.assertEqual(r_upd.status_code, 200)
+        self.assertTrue(r_upd.json()["secret_configured"])
+
+    def test_sync_jobs_enforce_data_scope_isolation_and_lifespan_starts_worker(self) -> None:
+        hdrs = {"Authorization": "Bearer ingest-secret-key"}
+        # Create two sources in different data_scopes under the same tenant.
+        r_docs = self.client.post(
+            "/v1/sources?data_scopes=docs,finance",
+            headers=hdrs,
+            json={
+                "tenant_id": "t1",
+                "space_id": "sp_docs",
+                "data_scope": "docs",
+                "kind": "web_url",
+                "name": "Docs",
+                "config": {"mode": "single", "url": "https://docs.example.com"},
+            },
+        )
+        r_fin = self.client.post(
+            "/v1/sources?data_scopes=docs,finance",
+            headers=hdrs,
+            json={
+                "tenant_id": "t1",
+                "space_id": "sp_fin",
+                "data_scope": "finance",
+                "kind": "web_url",
+                "name": "Finance",
+                "config": {"mode": "single", "url": "https://fin.example.com"},
+            },
+        )
+        sid_docs = r_docs.json()["source_id"]
+        sid_fin = r_fin.json()["source_id"]
+
+        j_docs = self.client.post(f"/v1/sources/{sid_docs}/sync?tenant_id=t1&data_scopes=docs", headers=hdrs).json()["job_id"]
+        j_fin = self.client.post(f"/v1/sources/{sid_fin}/sync?tenant_id=t1&data_scopes=finance", headers=hdrs).json()["job_id"]
+
+        # A docs-only caller must only see docs jobs and cannot cancel finance jobs.
+        r_list = self.client.get("/v1/sync-jobs?tenant_id=t1&data_scopes=docs", headers=hdrs)
+        self.assertEqual(r_list.status_code, 200)
+        job_ids = [j["job_id"] for j in r_list.json()["items"]]
+        self.assertEqual(job_ids, [j_docs])
+
+        r_cancel_forbid = self.client.post(f"/v1/sync-jobs/{j_fin}/cancel?tenant_id=t1&data_scopes=docs", headers=hdrs)
+        self.assertEqual(r_cancel_forbid.status_code, 404)
+
+        r_cancel_ok = self.client.post(f"/v1/sync-jobs/{j_fin}/cancel?tenant_id=t1&data_scopes=finance", headers=hdrs)
+        self.assertEqual(r_cancel_ok.status_code, 200)
+
+    def test_lifespan_starts_worker_by_default(self) -> None:
+        import time
+        from fastapi.testclient import TestClient
+        from app.api import create_app
+        from app.config import AgentConfig
+        from app.store import InMemoryIngestStore
+
+        cfg = AgentConfig(
+            bind_host="127.0.0.1",
+            bind_port=8090,
+            api_key="test-api-key",
+            database_url="",
+            search_gateway_url="https://gw.local",
+            search_gateway_api_key="gw-key",
+            secret_aes_key=b"k" * 32,
+            worker_poll_secs=0.05,
+            scheduler_poll_secs=60.0,
+        )
+        store = InMemoryIngestStore()
+        app = create_app(cfg=cfg, store=store, start_worker=True)
+        hdrs = {"Authorization": "Bearer test-api-key"}
+        with TestClient(app) as client:
+            r_src = client.post(
+                "/v1/sources?data_scopes=docs",
+                headers=hdrs,
+                json={
+                    "tenant_id": "t1",
+                    "space_id": "sp_1",
+                    "data_scope": "docs",
+                    "kind": "web_url",
+                    "name": "AutoRun",
+                    "config": {"mode": "single", "url": "http://invalid-scheme.local"},
+                },
+            )
+            sid = r_src.json()["source_id"]
+            client.post(f"/v1/sources/{sid}/sync?tenant_id=t1&data_scopes=docs", headers=hdrs)
+            deadline = time.time() + 2.0
+            status = "queued"
+            while time.time() < deadline:
+                jobs = store.list_sync_jobs("t1", sid)
+                if jobs and jobs[0].status != "queued":
+                    status = jobs[0].status
+                    break
+                time.sleep(0.05)
+            self.assertNotEqual(status, "queued")
+
+if __name__ == "__main__":
+    unittest.main()

@@ -37,6 +37,19 @@ max_kb_body_bytes = 4194304
 # Maximum multipart body size for unstructured KB uploads (`POST /api/v1/kb/upload`, 1..=32 MiB).
 max_kb_upload_bytes = 12582912
 
+# Optional ingest-agent upstream enabling multi-source sync (Web URL / GitHub) & multi-file/ZIP batch upload.
+# [upstream.ingest_agent]
+# base_url = "http://ingest-agent:8090"
+# allowed_hosts = ["ingest-agent", "127.0.0.1", "localhost"]
+# api_key_ref = "env:INGEST_AGENT_API_KEY"
+# timeout_secs = 60
+
+# Optional Prometheus HTTP Query API for /ops aggregated metrics (when running with `--profile observability`).
+# [upstream.prometheus]
+# base_url = "http://prometheus:9090"
+# allowed_hosts = ["prometheus", "127.0.0.1", "localhost"]
+# timeout_secs = 5
+
 [auth]
 cookie_name = "aginix_console_session"
 csrf_cookie_name = "aginix_console_csrf"

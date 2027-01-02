@@ -78,6 +78,7 @@ type Handler struct {
 	aginix             proxy.AginixClient
 	gateway            proxy.GatewayClient
 	prometheus         metrics.PrometheusClient
+	ingestAgent        proxy.IngestAgentClient
 	telemetry          *telemetry.Runtime
 	protector          *auth.SessionCookieProtector
 	selectionProtector *auth.SessionCookieProtector
@@ -104,6 +105,13 @@ func WithGateway(gateway proxy.GatewayClient) RouterOption {
 func WithPrometheus(prometheus metrics.PrometheusClient) RouterOption {
 	return func(h *Handler) {
 		h.prometheus = prometheus
+	}
+}
+
+// WithIngestAgent attaches an optional standalone Python ingest-agent client to the BFF router.
+func WithIngestAgent(client proxy.IngestAgentClient) RouterOption {
+	return func(h *Handler) {
+		h.ingestAgent = client
 	}
 }
 
@@ -256,6 +264,15 @@ func (h *Handler) registerAPIRoutes(engine *gin.Engine) {
 	kbGroup.PATCH("/spaces/:space_id/folders/:folder_id", h.handleKBRenameFolder)
 	kbGroup.DELETE("/spaces/:space_id/folders/:folder_id", h.handleKBDeleteFolder)
 	kbGroup.POST("/spaces/:space_id/folders/ensure-path", h.handleKBEnsureFolderPath)
+	kbGroup.GET("/sources", h.handleKBListSources)
+	kbGroup.POST("/sources", h.handleKBCreateSource)
+	kbGroup.PATCH("/sources/:source_id", h.handleKBUpdateSource)
+	kbGroup.DELETE("/sources/:source_id", h.handleKBDeleteSource)
+	kbGroup.POST("/sources/:source_id/probe", h.handleKBProbeSource)
+	kbGroup.POST("/sources/:source_id/sync", h.handleKBTriggerSourceSync)
+	kbGroup.GET("/sync-jobs", h.handleKBListSyncJobs)
+	kbGroup.POST("/sync-jobs/:job_id/cancel", h.handleKBCancelSyncJob)
+	kbGroup.POST("/upload-batch", h.handleKBUploadBatch)
 
 	apiGroup.GET("/audit/events", h.handleAuditEvents)
 

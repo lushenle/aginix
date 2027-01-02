@@ -2,6 +2,7 @@ import type {
   APIKeySecretResponse,
   AuditEventPage,
   AuthConfig,
+  BatchUploadResponse,
   ChatModelProbeResult,
   ControlPlaneRevision,
   ControlPlaneSyncResult,
@@ -28,6 +29,10 @@ import type {
   EvalRunSummary,
   EvaluationCaseInput,
   IdentityProjection,
+  IngestProbeResult,
+  IngestSourceCreateInput,
+  IngestSourceRecord,
+  IngestSyncJobRecord,
   ModelPricingRecord,
   ModelsOverviewResponse,
   OpsOverviewResponse,
@@ -1525,4 +1530,111 @@ export async function deleteEvalRun(
   });
   if (!resp.ok) throw await parseError(resp);
   return (await resp.json()) as { deleted: boolean; run_id: string };
+}
+
+export async function fetchKBSources(): Promise<IngestSourceRecord[]> {
+  const resp = await fetch("/api/kb/sources", {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  const data = (await resp.json()) as { items?: IngestSourceRecord[] };
+  return data.items ?? [];
+}
+
+export async function createKBSource(
+  payload: IngestSourceCreateInput,
+): Promise<IngestSourceRecord> {
+  const resp = await fetch("/api/kb/sources", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as IngestSourceRecord;
+}
+
+export async function deleteKBSource(
+  sourceId: string,
+): Promise<{ status: string; source_id: string }> {
+  const resp = await fetch(`/api/kb/sources/${encodeURIComponent(sourceId)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { status: string; source_id: string };
+}
+
+export async function probeKBSource(sourceId: string): Promise<IngestProbeResult> {
+  const resp = await fetch(`/api/kb/sources/${encodeURIComponent(sourceId)}/probe`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as IngestProbeResult;
+}
+
+export async function triggerKBSourceSync(sourceId: string): Promise<IngestSyncJobRecord> {
+  const resp = await fetch(`/api/kb/sources/${encodeURIComponent(sourceId)}/sync`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as IngestSyncJobRecord;
+}
+
+export async function fetchKBSyncJobs(
+  sourceId?: string,
+  limit = 20,
+): Promise<IngestSyncJobRecord[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (sourceId) params.set("source_id", sourceId);
+  const resp = await fetch(`/api/kb/sync-jobs?${params.toString()}`, {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  if (!resp.ok) throw await parseError(resp);
+  const data = (await resp.json()) as { items?: IngestSyncJobRecord[] };
+  return data.items ?? [];
+}
+
+export async function cancelKBSyncJob(
+  jobId: string,
+): Promise<{ status: string; job_id: string }> {
+  const resp = await fetch(`/api/kb/sync-jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as { status: string; job_id: string };
+}
+
+export async function uploadKBBatchFiles(params: {
+  files: File[];
+  dataScope: string;
+  spaceId: string;
+  folderId?: string;
+}): Promise<BatchUploadResponse> {
+  const form = new FormData();
+  for (const file of params.files) {
+    form.append("files", file);
+  }
+  form.append("data_scope", params.dataScope);
+  form.append("space_id", params.spaceId);
+  if (params.folderId?.trim()) {
+    form.append("folder_id", params.folderId.trim());
+  }
+  const resp = await fetch("/api/kb/upload-batch", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: buildMultipartHeaders(),
+    body: form,
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as BatchUploadResponse;
 }

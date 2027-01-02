@@ -55,6 +55,7 @@ import type {
 } from "../../lib/types";
 import { useAuth } from "../auth/AuthContext";
 import { KnowledgeSpacesSidebar } from "./KnowledgeSpacesSidebar";
+import { KnowledgeSourcesPanel } from "./KnowledgeSourcesPanel";
 
 const BATCH_CHUNK_SIZE = 100;
 const DEFAULT_KB_PAGE_SIZE = 20;
@@ -140,6 +141,7 @@ export function KnowledgeBasePage() {
   const [folders, setFolders] = useState<KnowledgeFolderRecord[]>([]);
   const [selectedSpaceId, setSelectedSpaceId] = useState("");
   const [selectedFolderId, setSelectedFolderId] = useState("");
+  const [kbTab, setKbTab] = useState<"documents" | "sources">("documents");
   const [filterSensitivity, setFilterSensitivity] = useState("");
   const [filterKeyword, setFilterKeyword] = useState("");
 
@@ -709,6 +711,46 @@ export function KnowledgeBasePage() {
         </div>
       </div>
 
+      <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100/80 p-1 text-xs font-medium">
+        <button
+          type="button"
+          onClick={() => setKbTab("documents")}
+          className={`rounded-lg px-3 py-1.5 transition-colors ${
+            kbTab === "documents"
+              ? "bg-white text-slate-900 shadow-xs"
+              : "text-slate-600 hover:text-slate-900"
+          }`}
+        >
+          {t("kb.tabDocuments")}
+        </button>
+        <button
+          type="button"
+          onClick={() => setKbTab("sources")}
+          className={`rounded-lg px-3 py-1.5 transition-colors ${
+            kbTab === "sources"
+              ? "bg-white text-slate-900 shadow-xs"
+              : "text-slate-600 hover:text-slate-900"
+          }`}
+        >
+          {t("kb.tabSources")}
+        </button>
+      </div>
+
+      {kbTab === "sources" ? (
+        <KnowledgeSourcesPanel
+          spaces={spaces}
+          scopes={scopes}
+          selectedSpaceId={selectedSpaceId}
+          selectedFolderId={selectedFolderId}
+          canWrite={canWrite}
+          onSynced={() => {
+            void loadData();
+            void loadSpacesAndFolders();
+          }}
+        />
+      ) : (
+        <>
+
       {auditWarning && (
         <div
           role="alert"
@@ -1143,6 +1185,8 @@ export function KnowledgeBasePage() {
             </div>
           </div>
         </div>
+      )}
+      </>
       )}
 
       {pendingDeleteId && (

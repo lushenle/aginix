@@ -42,6 +42,10 @@ jobs:
             context: ./services/web-console
             dockerfile: services/web-console/Dockerfile
             target: runtime
+          - name: aginix-ingest-agent
+            context: ./services/ingest-agent
+            dockerfile: services/ingest-agent/Dockerfile
+            target: runtime
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -143,10 +147,10 @@ jobs:
           export IMAGE_TAG
           COMPOSE="docker compose --env-file deploy/docker/.env -f docker-compose.yml -f docker-compose.observability.yml -f docker-compose.prod.yml"
 
-          $COMPOSE --profile console --profile observability pull
+          $COMPOSE --profile console --profile observability --profile ingest pull
           $COMPOSE up -d --no-build postgres redis
           $COMPOSE run --rm search-gateway migrate --config /etc/search-gateway/gateway.toml
-          $COMPOSE --profile console --profile observability up -d --no-build --remove-orphans
+          $COMPOSE --profile console --profile observability --profile ingest up -d --no-build --remove-orphans
 
           echo "Waiting for web-console /readyz and containerized caddy ..."
           for _ in $(seq 1 30); do
@@ -160,8 +164,8 @@ jobs:
           done
 
           echo "error: service did not become ready in time" >&2
-          $COMPOSE --profile console --profile observability ps >&2
-          $COMPOSE --profile console --profile observability logs --tail=40 aginix web-console caddy grafana >&2
+          $COMPOSE --profile console --profile observability --profile ingest ps >&2
+          $COMPOSE --profile console --profile observability --profile ingest logs --tail=40 aginix web-console ingest-agent caddy grafana >&2
           exit 1
           REMOTE_EOF
           )"
