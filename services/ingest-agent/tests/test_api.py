@@ -77,6 +77,21 @@ class TestIngestAgentAPI(unittest.TestCase):
         self.assertEqual(r_upd.status_code, 200)
         self.assertTrue(r_upd.json()["secret_configured"])
 
+        # Traversal space_id is rejected with 400.
+        r_bad_space = self.client.post(
+            "/v1/sources?data_scopes=docs",
+            headers=hdrs,
+            json={
+                "tenant_id": "t1",
+                "space_id": "../admin",
+                "data_scope": "docs",
+                "kind": "web_url",
+                "name": "BadSpace",
+                "config": {"mode": "single", "url": "https://docs.example.com"},
+            },
+        )
+        self.assertEqual(r_bad_space.status_code, 400)
+
     def test_sync_jobs_enforce_data_scope_isolation_and_lifespan_starts_worker(self) -> None:
         hdrs = {"Authorization": "Bearer ingest-secret-key"}
         # Create two sources in different data_scopes under the same tenant.

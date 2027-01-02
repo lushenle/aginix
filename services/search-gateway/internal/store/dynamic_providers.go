@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -79,6 +80,49 @@ func isValidDynamicProviderID(id string, forbidGitHub bool) bool {
 	return true
 }
 
+var (
+	cgnatPrefix    = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetPrefix  = netip.MustParsePrefix("0.0.0.0/8")
+	reservedPrefix = netip.MustParsePrefix("240.0.0.0/4")
+)
+
+func isBlockedDynamicProviderHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	h = strings.TrimSuffix(h, ".")
+	if h == "" {
+		return true
+	}
+	unwrapped := strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	if addr, err := netip.ParseAddr(unwrapped); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() ||
+			addr.IsPrivate() ||
+			addr.IsLinkLocalUnicast() ||
+			addr.IsLinkLocalMulticast() ||
+			addr.IsMulticast() ||
+			addr.IsUnspecified() {
+			return true
+		}
+		if addr.Is4() && (cgnatPrefix.Contains(addr) || thisNetPrefix.Contains(addr) || reservedPrefix.Contains(addr)) {
+			return true
+		}
+		return false
+	}
+	if h == "localhost" || h == "localhost.localdomain" || h == "metadata.google.internal" || h == "metadata.goog" {
+		return true
+	}
+	for _, suffix := range []string{".local", ".internal", ".localhost", ".svc", ".cluster.local"} {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	// Reject bare single-label internal service names (e.g., search-gateway, postgres, redis).
+	if !strings.Contains(h, ".") {
+		return true
+	}
+	return false
+}
+
 func validateExactAllowedHosts(hosts []string) ([]string, error) {
 	cleaned := dedupTrimmed(hosts)
 	if len(cleaned) == 0 || len(cleaned) > 32 {
@@ -89,6 +133,9 @@ func validateExactAllowedHosts(hosts []string) ([]string, error) {
 		h := strings.ToLower(strings.TrimSpace(raw))
 		if h == "" || len(h) > 253 || strings.ContainsAny(h, "*/\\ \t\r\n?#") || strings.Contains(h, "://") {
 			return nil, fmt.Errorf("%w: invalid allowed_hosts entry %q", ErrInvalidControlPlaneInput, raw)
+		}
+		if isBlockedDynamicProviderHost(h) {
+			return nil, fmt.Errorf("%w: allowed_hosts entry %q targets a blocked internal or private host", ErrInvalidControlPlaneInput, raw)
 		}
 		out = append(out, h)
 	}

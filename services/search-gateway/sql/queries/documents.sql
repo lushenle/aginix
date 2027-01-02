@@ -16,7 +16,7 @@ WITH top_chunks AS (
         d.space_id,
         d.folder_id,
         d.source_url,
-        COALESCE(ts_rank_cd(c.content_tsv, plainto_tsquery('simple', sqlc.arg(ts_query)::text)), 0.0)::double precision AS score
+        COALESCE(ts_rank_cd(c.content_tsv, to_tsquery('simple', sqlc.arg(ts_query)::text)), 0.0)::double precision AS score
     FROM document_chunks c
     JOIN documents d ON d.id = c.document_id AND d.tenant_id = c.tenant_id
     LEFT JOIN knowledge_folders f ON f.folder_id = d.folder_id AND f.tenant_id = d.tenant_id
@@ -28,7 +28,7 @@ WITH top_chunks AS (
           OR f.path = sqlc.narg(folder_path_prefix)::text
           OR f.path LIKE sqlc.narg(folder_path_like)::text || '/%' ESCAPE '\'
       )
-      AND c.content_tsv @@ plainto_tsquery('simple', sqlc.arg(ts_query)::text)
+      AND c.content_tsv @@ to_tsquery('simple', sqlc.arg(ts_query)::text)
     ORDER BY score DESC, c.id ASC
     LIMIT sqlc.arg(top_k)::int
 )

@@ -63,6 +63,31 @@ class TestGitHubConnector(unittest.TestCase):
         ok_bad, _ = conn.probe({"repo": "a/b/c", "branch": "main"})
         self.assertFalse(ok_bad)
 
+    def test_rejects_path_traversal_and_query_injection_in_owner_repo_and_branch(self) -> None:
+        called = False
+
+        def fail_if_called(req: httpx.Request) -> httpx.Response:
+            nonlocal called
+            called = True
+            return httpx.Response(200)
+
+        http = SafeHTTPClient(
+            resolver=lambda h, p: ["140.82.121.6"],
+            transport=httpx.MockTransport(fail_if_called),
+        )
+        conn = GitHubConnector(http)
+        for bad_cfg in [
+            {"owner": "..", "repo": "aginix", "branch": "main"},
+            {"owner": "lushenle", "repo": "aginix?x=1", "branch": "main"},
+            {"owner": "lushenle", "repo": "aginix", "branch": "../../user"},
+            {"owner": "lushenle", "repo": "aginix", "branch": "main?recursive=0#frag"},
+        ]:
+            ok, _ = conn.probe(bad_cfg)
+            self.assertFalse(ok)
+            with self.assertRaises(ValueError):
+                conn.fetch(bad_cfg)
+        self.assertFalse(called)
+
 
 if __name__ == "__main__":
     unittest.main()

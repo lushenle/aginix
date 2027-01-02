@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -41,6 +42,7 @@ def unpack_zip_safely(zip_bytes: bytes) -> list[BatchUploadItem]:
 
         items: list[BatchUploadItem] = []
         total_uncompressed = 0
+        actual_total_uncompressed = 0
         for info in infos:
             if info.is_dir():
                 continue
@@ -71,10 +73,21 @@ def unpack_zip_safely(zip_bytes: bytes) -> list[BatchUploadItem]:
             try:
                 with zf.open(info, "r") as member:
                     data = member.read(MAX_SINGLE_FILE_BYTES + 1)
-            except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+            except (zipfile.BadZipFile, RuntimeError, OSError, zlib.error) as exc:
                 raise UnsafeArchiveError(f"corrupted or unreadable zip entry: {raw_name!r}") from exc
             if len(data) > MAX_SINGLE_FILE_BYTES:
                 raise UnsafeArchiveError(f"zip entry {raw_name!r} actual size exceeds limit")
+            actual_total_uncompressed += len(data)
+            if actual_total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED:
+                raise UnsafeArchiveError(
+                    f"zip actual uncompressed bytes exceeds {MAX_ZIP_TOTAL_UNCOMPRESSED}"
+                )
+            if info.compress_size > 0 and len(data) > 64 * 1024:
+                actual_ratio = len(data) / info.compress_size
+                if actual_ratio > MAX_ZIP_COMPRESSION_RATIO:
+                    raise UnsafeArchiveError(
+                        f"zip actual compression ratio {actual_ratio:.1f}x exceeds limit"
+                    )
             items.append(
                 BatchUploadItem(
                     filename=PurePosixPath(raw_name).name,

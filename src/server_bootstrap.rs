@@ -483,6 +483,11 @@ impl ServerRuntimeAssembly {
                                 if !rec.enabled
                                     || handler_for_hook.is_static_provider(&rec.provider_id)
                                     || rec.provider_id.eq_ignore_ascii_case("github")
+                                    || rec.allowed_hosts.is_empty()
+                                    || !rec
+                                        .allowed_hosts
+                                        .iter()
+                                        .all(|h| is_public_dynamic_provider_host(h))
                                 {
                                     continue;
                                 }
@@ -864,7 +869,7 @@ fn assemble_core(config: &ServerConfig, secrets: EnvFileSecretProvider) -> Resul
         ))?
         .with_span_sink(Arc::clone(&span_sink) as Arc<dyn SpanSink>)
         .with_operational_metrics(Arc::clone(&metrics));
-    let synthesis_enabled = config.synthesis.is_some();
+    let synthesis_enabled = config.synthesis.is_some() || provider_secrets_aes_key.is_some();
     let mut registered_providers: BTreeMap<String, Arc<dyn DynChatProvider>> = BTreeMap::new();
     if let Some(synthesis) = &config.synthesis {
         for (provider_id, openai) in synthesis.effective_providers() {
@@ -925,6 +930,14 @@ fn assemble_core(config: &ServerConfig, secrets: EnvFileSecretProvider) -> Resul
                 let mut built: BTreeMap<String, Arc<dyn DynChatProvider>> = BTreeMap::new();
                 for rec in records {
                     if !rec.enabled || catalog_for_hook.is_static_provider(&rec.provider_id) {
+                        continue;
+                    }
+                    if rec.allowed_hosts.is_empty()
+                        || !rec
+                            .allowed_hosts
+                            .iter()
+                            .all(|h| is_public_dynamic_provider_host(h))
+                    {
                         continue;
                     }
                     let Ok(api_key) = open_provider_secret(
@@ -1410,8 +1423,89 @@ fn sidecar_lock_path(path: &Path) -> PathBuf {
     PathBuf::from(lock)
 }
 
+fn is_public_dynamic_provider_host(raw: &str) -> bool {
+    let h = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    let unwrapped = h.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unwrapped.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+                let is_reserved = octets[0] >= 240 || octets[0] == 0;
+                !(v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || v4.is_unspecified()
+                    || is_cgnat
+                    || is_reserved)
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return is_public_dynamic_provider_host(&mapped.to_string());
+                }
+                let seg0 = v6.segments()[0];
+                let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                !(v6.is_loopback()
+                    || v6.is_multicast()
+                    || v6.is_unspecified()
+                    || is_unique_local
+                    || is_link_local)
+            }
+        };
+    }
+    if matches!(
+        h.as_str(),
+        "localhost" | "localhost.localdomain" | "metadata.google.internal" | "metadata.goog"
+    ) {
+        return false;
+    }
+    if [
+        ".local",
+        ".internal",
+        ".localhost",
+        ".svc",
+        ".cluster.local",
+    ]
+    .iter()
+    .any(|suffix| h.ends_with(suffix))
+    {
+        return false;
+    }
+    h.contains('.')
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dynamic_provider_host_filter_blocks_private_loopback_and_metadata_targets() {
+        for blocked in [
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "169.254.169.254",
+            "10.0.0.5",
+            "192.168.1.1",
+            "100.64.0.1",
+            "localhost",
+            "metadata.google.internal",
+            "search-gateway",
+            "api.aginix.svc.cluster.local",
+        ] {
+            assert!(
+                !super::is_public_dynamic_provider_host(blocked),
+                "expected {blocked} to be blocked"
+            );
+        }
+        assert!(super::is_public_dynamic_provider_host("api.deepseek.com"));
+        assert!(super::is_public_dynamic_provider_host("api.openai.com"));
+    }
+
     use super::*;
 
     use std::{

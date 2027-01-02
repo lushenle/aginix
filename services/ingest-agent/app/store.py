@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import queue
 import secrets
 import threading
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Iterator, Protocol
 
 from app.models import IngestSourceRecord, SyncJobRecord, SyncStatus, SyncTrigger
 
@@ -324,7 +326,7 @@ class InMemoryIngestStore:
             j = self._jobs.get(job_id)
             if j is None:
                 return
-            if lease_owner is not None and j.lease_owner not in {None, lease_owner}:
+            if lease_owner is not None and (j.status != "running" or j.lease_owner != lease_owner):
                 return
             if j.status != "cancelled":
                 j.status = status
@@ -350,17 +352,68 @@ class InMemoryIngestStore:
 class PostgresIngestStore:
     """PostgreSQL store using independent tables and FOR UPDATE SKIP LOCKED job claims."""
 
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str, *, max_pool_size: int = 6) -> None:
         import psycopg
 
         self._dsn = database_url
         self._psycopg = psycopg
+        self._pool: queue.LifoQueue[Any] = queue.LifoQueue(maxsize=max(1, max_pool_size))
         with self._connect() as conn:
             conn.execute(INGEST_SCHEMA_DDL)
             conn.commit()
 
-    def _connect(self) -> Any:
-        return self._psycopg.connect(self._dsn)
+    @contextmanager
+    def _connect(self) -> Iterator[Any]:
+        conn = None
+        try:
+            conn = self._pool.get_nowait()
+            if getattr(conn, "closed", False):
+                conn = None
+        except queue.Empty:
+            conn = None
+        if conn is None:
+            conn = self._psycopg.connect(self._dsn)
+        broken = False
+        try:
+            yield conn
+        except Exception:
+            broken = True
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            if not broken and not getattr(conn, "closed", False):
+                try:
+                    # Ensure read-only SELECTs never return a connection in `idle in transaction` state.
+                    conn.rollback()
+                except Exception:
+                    broken = True
+            if broken or getattr(conn, "closed", False):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            else:
+                try:
+                    self._pool.put_nowait(conn)
+                except queue.Full:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    def close(self) -> None:
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def ping(self) -> bool:
         try:
@@ -725,7 +778,7 @@ class PostgresIngestStore:
                     added_docs=%s, updated_docs=%s, skipped_docs=%s, deleted_docs=%s,
                     failed_docs=%s, llm_degraded_docs=%s, last_error_code=%s,
                     lease_owner=NULL, lease_expires_at=NULL, updated_at=NOW(), finished_at=NOW()
-                WHERE job_id=%s AND (%s::text IS NULL OR lease_owner IS NULL OR lease_owner=%s::text)
+                WHERE job_id=%s AND (%s::text IS NULL OR (status='running' AND lease_owner=%s::text))
                 RETURNING source_id, status
                 """,
                 (

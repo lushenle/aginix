@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import re
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from app.models import ExtractedDocument
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _validate_path_id(value: str, label: str) -> str:
+    cleaned = value.strip()
+    if not _SAFE_ID_RE.match(cleaned) or cleaned in {".", ".."} or ".." in cleaned:
+        raise ValueError(f"invalid {label}")
+    return quote(cleaned, safe="")
 
 
 class SearchGatewaySink:
@@ -48,9 +59,10 @@ class SearchGatewaySink:
         params: dict[str, str] = {}
         if allowed_scopes:
             params["data_scopes"] = ",".join(allowed_scopes)
+        safe_space = _validate_path_id(space_id, "space_id")
         with self._client() as client:
             resp = client.post(
-                f"{self._base_url}/v1/spaces/{space_id}/folders/ensure-path",
+                f"{self._base_url}/v1/spaces/{safe_space}/folders/ensure-path",
                 params=params,
                 headers=self._headers(),
                 json={"tenant_id": tenant_id, "path": path},
@@ -176,9 +188,10 @@ class SearchGatewaySink:
         params: dict[str, str] = {"tenant_id": tenant_id}
         if allowed_scopes:
             params["data_scopes"] = ",".join(allowed_scopes)
+        safe_doc = _validate_path_id(doc_id, "doc_id")
         with self._client() as client:
             resp = client.delete(
-                f"{self._base_url}/v1/documents/{doc_id}",
+                f"{self._base_url}/v1/documents/{safe_doc}",
                 params=params,
                 headers=self._headers(),
             )

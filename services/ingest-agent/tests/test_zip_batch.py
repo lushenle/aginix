@@ -35,6 +35,25 @@ class TestZipBatch(unittest.TestCase):
         with self.assertRaises(UnsafeArchiveError):
             unpack_zip_safely(bomb)
 
+    def test_rejects_actual_uncompressed_total_when_headers_are_spoofed(self) -> None:
+        from unittest import mock
+        from app.connectors import zip_batch
+
+        raw = _make_zip({f"f{i}.txt": b"hello world" * 10 for i in range(4)})
+        with mock.patch.object(zip_batch, "MAX_ZIP_TOTAL_UNCOMPRESSED", 200):
+            # Even if declared file_size were tiny, actual len(data) total (440 > 200) must fail.
+            orig_open = zipfile.ZipFile.infolist
+
+            def spoofed_infolist(self_zf: zipfile.ZipFile):
+                infos = orig_open(self_zf)
+                for info in infos:
+                    info.file_size = 10
+                return infos
+
+            with mock.patch.object(zipfile.ZipFile, "infolist", spoofed_infolist):
+                with self.assertRaises(UnsafeArchiveError):
+                    unpack_zip_safely(raw)
+
 
 if __name__ == "__main__":
     unittest.main()

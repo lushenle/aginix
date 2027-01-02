@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::observability::redact_identifier;
+use crate::observability::redact_query_identifier;
 use crate::resource::estimate_tokens;
 use crate::runtime_common::{
     bound_runtime_output, budget_stop, classify_component_error, effective_budget,
@@ -278,7 +278,7 @@ where
             self.record_trace(
                 &mut trace,
                 TraceEvent::Planned {
-                    query: redact_identifier(&plan.query),
+                    query: redact_query_identifier(&plan.query),
                 },
             );
             let planned_request = SearchRequest {
@@ -353,7 +353,7 @@ where
             self.record_trace(
                 &mut trace,
                 TraceEvent::Retrieved {
-                    query: redact_identifier(&plan.query),
+                    query: redact_query_identifier(&plan.query),
                     hit_count: hits.len(),
                 },
             );

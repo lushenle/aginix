@@ -157,6 +157,7 @@ export function KnowledgeBasePage() {
   const [editingExisting, setEditingExisting] = useState(false);
   const [docId, setDocId] = useState("");
   const [docScope, setDocScope] = useState(scopes[0] ?? "docs");
+  const [docOriginalScope, setDocOriginalScope] = useState("");
   const [docSpaceId, setDocSpaceId] = useState<string | undefined>(undefined);
   const [docFolderId, setDocFolderId] = useState<string | undefined>(undefined);
   const [docSensitivity, setDocSensitivity] = useState<DataSensitivity>("internal");
@@ -368,6 +369,7 @@ export function KnowledgeBasePage() {
     setEditingExisting(false);
     setDocId("");
     setDocScope(scopes[0] ?? "docs");
+    setDocOriginalScope("");
     setDocSpaceId(selectedSpaceId || undefined);
     setDocFolderId(selectedFolderId || undefined);
     setDocSensitivity("internal");
@@ -404,8 +406,9 @@ export function KnowledgeBasePage() {
       setEditingExisting(true);
       setDocId(detail.id);
       setDocScope(detail.data_scope);
+      setDocOriginalScope(detail.data_scope);
       setDocSpaceId(detail.space_id || summary.space_id || undefined);
-      setDocFolderId(detail.folder_id ?? summary.folder_id ?? undefined);
+      setDocFolderId(detail.folder_id ?? undefined);
       setDocSensitivity(detail.sensitivity);
       setDocTitle(detail.title);
       setDocContent(detail.content);
@@ -438,8 +441,16 @@ export function KnowledgeBasePage() {
         {
           id: docId.trim(),
           data_scope: docScope,
-          space_id: editingExisting ? docSpaceId : selectedSpaceId || undefined,
-          folder_id: editingExisting ? docFolderId : selectedFolderId || undefined,
+          space_id: editingExisting
+            ? docScope === docOriginalScope
+              ? docSpaceId
+              : undefined
+            : selectedSpaceId || undefined,
+          folder_id: editingExisting
+            ? docScope === docOriginalScope
+              ? docFolderId
+              : undefined
+            : selectedFolderId || undefined,
           sensitivity: docSensitivity,
           title: docTitle.trim(),
           content: docContent,

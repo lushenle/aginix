@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use crate::{observability::redact_identifier, AginixError, Citation, Document, Result, SearchHit};
+use crate::{
+    observability::{redact_doc_identifier, redact_query_identifier},
+    AginixError, Citation, Document, Result, SearchHit,
+};
 
 /// Non-sensitive chunk provenance metadata keys retained by default in production governance.
 pub(crate) const CHUNK_PROVENANCE_METADATA_KEYS: [&str; 3] =
@@ -97,7 +100,7 @@ impl DataGovernancePolicy {
             .into_iter()
             .map(|mut citation| {
                 if self.redact_source_ids {
-                    citation.document_id = redact_identifier(&citation.document_id);
+                    citation.document_id = redact_doc_identifier(&citation.document_id);
                 }
                 citation
             })
@@ -116,12 +119,12 @@ impl DataGovernancePolicy {
         }
         hit.document = self.project_document(&hit.document);
         if self.redact_query_provenance {
-            hit.matched_query = redact_identifier(&hit.matched_query);
+            hit.matched_query = redact_query_identifier(&hit.matched_query);
             hit.provenance.matched_queries = hit
                 .provenance
                 .matched_queries
                 .iter()
-                .map(|query| redact_identifier(query))
+                .map(|query| redact_query_identifier(query))
                 .collect();
         }
         Ok(hit)
@@ -131,7 +134,7 @@ impl DataGovernancePolicy {
         let mut projected = document.clone();
         projected.source_url = crate::model::sanitize_https_source_url(projected.source_url);
         if self.redact_source_ids {
-            projected.id = redact_identifier(&projected.id);
+            projected.id = redact_doc_identifier(&projected.id);
         }
         if !self.allow_document_content {
             projected.content.clear();
@@ -159,7 +162,7 @@ impl DataGovernancePolicy {
             }
             let candidate_value;
             let effective_value = if self.redact_source_ids && key == "parent_document_id" {
-                candidate_value = redact_identifier(value);
+                candidate_value = redact_doc_identifier(value);
                 candidate_value.as_str()
             } else {
                 value.as_str()

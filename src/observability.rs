@@ -333,7 +333,7 @@ impl TraceContext {
 
     /// Adds a one-way tenant fingerprint without retaining the raw tenant identifier.
     pub(crate) fn with_tenant_id(mut self, tenant_id: &str) -> Self {
-        self.tenant_fingerprint = Some(redact_identifier(tenant_id));
+        self.tenant_fingerprint = Some(redact_tenant_identifier(tenant_id));
         self
     }
 
@@ -419,6 +419,46 @@ fn hmac_sha256_key32(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
 pub(crate) fn redact_identifier_with_key(value: &str, key: &[u8; 32]) -> String {
     let digest = hmac_sha256_key32(key, value.as_bytes());
     format!("h:{}", audit_hex_encode(&digest[..16]))
+}
+
+/// Produces a domain-separated keyed `HMAC-SHA256` fingerprint (`h:<32-hex>`).
+///
+/// Domain separation ensures an oracle for one identifier class (such as `/v1/admin/fingerprint-ids`
+/// for document IDs) cannot be used to de-anonymize audit subjects, tenants, or search queries.
+pub(crate) fn redact_identifier_in_domain_with_key(
+    domain: &str,
+    value: &str,
+    key: &[u8; 32],
+) -> String {
+    let mut input = Vec::with_capacity(domain.len() + 1 + value.len());
+    input.extend_from_slice(domain.as_bytes());
+    input.push(0x00);
+    input.extend_from_slice(value.as_bytes());
+    let digest = hmac_sha256_key32(key, &input);
+    format!("h:{}", audit_hex_encode(&digest[..16]))
+}
+
+pub(crate) fn redact_identifier_in_domain(domain: &str, value: &str) -> String {
+    let key = *REDACTION_KEY
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    redact_identifier_in_domain_with_key(domain, value, &key)
+}
+
+pub(crate) fn redact_doc_identifier(value: &str) -> String {
+    redact_identifier_in_domain("doc", value)
+}
+
+pub(crate) fn redact_subject_identifier(value: &str) -> String {
+    redact_identifier_in_domain("subject", value)
+}
+
+pub(crate) fn redact_tenant_identifier(value: &str) -> String {
+    redact_identifier_in_domain("tenant", value)
+}
+
+pub(crate) fn redact_query_identifier(value: &str) -> String {
+    redact_identifier_in_domain("query", value)
 }
 
 /// Produces a cluster-consistent, non-content trace identifier for sensitive strings.
@@ -543,9 +583,9 @@ impl AuditEvent {
             trace_id: context.trace_id().to_owned(),
             tenant_fingerprint: decision
                 .tenant_id
-                .map(redact_identifier)
+                .map(redact_tenant_identifier)
                 .or_else(|| context.tenant_fingerprint().map(str::to_owned)),
-            subject_fingerprint: decision.subject_id.map(redact_identifier),
+            subject_fingerprint: decision.subject_id.map(redact_subject_identifier),
             policy_version: decision
                 .policy_version
                 .map(str::to_owned)
@@ -2250,6 +2290,22 @@ mod tests {
         assert_ne!(redacted, value);
         assert!(!redacted.contains(value));
         assert_eq!(redacted, redact_identifier(value));
+    }
+
+    #[test]
+    fn domain_separated_redaction_isolates_doc_subject_tenant_and_query_domains() {
+        let _key_guard = super::test_redaction_key_lock().blocking_read();
+        let plain = "alice@example.com";
+        let doc_fp = super::redact_doc_identifier(plain);
+        let subj_fp = super::redact_subject_identifier(plain);
+        let tenant_fp = super::redact_tenant_identifier(plain);
+        let query_fp = super::redact_query_identifier(plain);
+        assert_ne!(doc_fp, subj_fp);
+        assert_ne!(doc_fp, tenant_fp);
+        assert_ne!(doc_fp, query_fp);
+        assert_ne!(subj_fp, tenant_fp);
+        assert_ne!(subj_fp, query_fp);
+        assert_ne!(tenant_fp, query_fp);
     }
 
     #[test]

@@ -98,7 +98,7 @@ impl Document {
 }
 
 /// Input accepted by the agent runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SearchRequest {
     /// The natural-language user query.
     pub query: String,
@@ -118,6 +118,23 @@ pub struct SearchRequest {
     pub deadline: Option<Instant>,
     /// Request and trace identifiers supplied by the delivery boundary.
     pub trace_context: TraceContext,
+}
+
+impl std::fmt::Debug for SearchRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchRequest")
+            .field("query", &"<redacted>")
+            .field("query_bytes", &self.query.len())
+            .field("limit", &self.limit)
+            .field("answer_mode", &self.answer_mode)
+            .field("space_id", &self.space_id)
+            .field("folder_path_prefix", &self.folder_path_prefix)
+            .field("context", &self.context)
+            .field("budget", &self.budget)
+            .field("deadline", &self.deadline)
+            .field("trace_context", &self.trace_context)
+            .finish()
+    }
 }
 
 impl SearchRequest {

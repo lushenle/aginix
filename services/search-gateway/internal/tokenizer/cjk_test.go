@@ -118,6 +118,31 @@ func TestBuildTSQueryLongCJKPreservesBigrams(t *testing.T) {
 	}
 }
 
+func TestBuildORSearchTSQueryNaturalLanguageChineseAndInjectionSafety(t *testing.T) {
+	got := tokenizer.BuildORSearchTSQuery("退款对账失败怎么排查？")
+	if !strings.Contains(got, " | ") {
+		t.Fatalf("expected OR-joined tsquery, got %q", got)
+	}
+	for _, want := range []string{"退款", "对账", "失败", "排查"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected bigram %q in OR tsquery %q", want, got)
+		}
+	}
+	if strings.Contains(got, "怎么") {
+		t.Fatalf("expected question stopword '怎么' stripped from OR tsquery %q", got)
+	}
+	// Special tsquery operators are stripped safely.
+	safe := tokenizer.BuildORSearchTSQuery("pgvector & !foo | (bar:*)'baz'")
+	for _, bad := range []string{"&", "!", "(", ")", ":", "*", "'"} {
+		if strings.Contains(safe, bad) {
+			t.Fatalf("unexpected operator %q in %q", bad, safe)
+		}
+	}
+	if empty := tokenizer.BuildORSearchTSQuery("!!! &&& ||| \x00"); empty != "" {
+		t.Fatalf("expected empty tsquery for punctuation-only input, got %q", empty)
+	}
+}
+
 func containsToken(spaceSeparated, target string) bool {
 	for _, tok := range strings.Fields(spaceSeparated) {
 		if tok == target {

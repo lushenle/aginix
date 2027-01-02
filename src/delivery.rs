@@ -11,8 +11,9 @@ use std::{
 use crate::{
     async_runtime::StreamSynthesisOutcome,
     observability::{
-        current_trace_context, generate_w3c_span_id, now_unix_us, redact_identifier,
-        with_active_trace_context, ActiveTraceContext, SpanAttrValue, SpanSink, TraceSpanRecord,
+        current_trace_context, generate_w3c_span_id, now_unix_us, redact_subject_identifier,
+        redact_tenant_identifier, with_active_trace_context, ActiveTraceContext, SpanAttrValue,
+        SpanSink, TraceSpanRecord,
     },
     AdapterError, AdapterErrorKind, AginixError, AsyncAgentRuntime, BoxFuture, Budget,
     CancellationToken, Citation, DataGovernancePolicy, GroundingStatus, OperationalMetrics,
@@ -291,8 +292,8 @@ impl PublicIdentityProjection {
                 .map(|duration| duration.as_secs())
         });
         Self {
-            subject_fingerprint: crate::observability::redact_identifier(identity.subject_id()),
-            tenant_fingerprint: crate::observability::redact_identifier(identity.tenant_id()),
+            subject_fingerprint: redact_subject_identifier(identity.subject_id()),
+            tenant_fingerprint: redact_tenant_identifier(identity.tenant_id()),
             tenant_id: identity.tenant_id().to_owned(),
             permissions: identity.permissions().to_vec(),
             data_scopes: identity.data_scopes().to_vec(),
@@ -849,7 +850,7 @@ where
             }
         };
         let tenant_id = verified.tenant_id().to_owned();
-        let tenant_fp = redact_identifier(&tenant_id);
+        let tenant_fp = redact_tenant_identifier(&tenant_id);
         let auth_denied_reason = if !verified.has_permission(&self.policy.required_permission) {
             Some("permission_denied")
         } else if self
@@ -1064,7 +1065,7 @@ where
             }
         };
         let tenant_id = verified.tenant_id().to_owned();
-        let tenant_fp = redact_identifier(&tenant_id);
+        let tenant_fp = redact_tenant_identifier(&tenant_id);
         let auth_denied_reason = if !verified.has_permission(&self.policy.required_permission) {
             Some("permission_denied")
         } else if self
@@ -3757,11 +3758,11 @@ mod tests {
         // Identifiers must be redacted exactly once so they match `/v1/admin/fingerprint-ids`.
         assert_eq!(
             response.hits[0].document.id,
-            crate::observability::redact_identifier("doc")
+            crate::observability::redact_doc_identifier("doc")
         );
         assert_eq!(
             response.hits[0].matched_query,
-            crate::observability::redact_identifier("rust")
+            crate::observability::redact_query_identifier("rust")
         );
         assert_eq!(service.readiness().await, Readiness::Ready);
 
@@ -4267,7 +4268,7 @@ mod tests {
             span_id: generate_w3c_span_id(),
             parent_span_id: None,
             trace_flags: 1,
-            tenant_fp: Some(redact_identifier("tenant-a")),
+            tenant_fp: Some(redact_tenant_identifier("tenant-a")),
         };
         let outcome = run_delivery_stream_producer(
             runtime,
@@ -4280,7 +4281,7 @@ mod tests {
             Some("gpt-test".into()),
             None,
             ctx,
-            redact_identifier("tenant-a"),
+            redact_tenant_identifier("tenant-a"),
             Arc::new(OperationalMetrics::default()),
             None,
             StreamBudgetContext {
@@ -4309,7 +4310,7 @@ mod tests {
                 _ => {}
             }
         }
-        let expected_single_hash = redact_identifier("doc-secret-1");
+        let expected_single_hash = crate::observability::redact_doc_identifier("doc-secret-1");
         assert_eq!(hit_doc_id.as_deref(), Some(expected_single_hash.as_str()));
         assert_eq!(
             citation_doc_id, hit_doc_id,

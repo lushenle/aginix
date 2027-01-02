@@ -17,9 +17,11 @@ resources:
   - deployment-aginix-server.yaml
   - deployment-search-gateway.yaml
   - deployment-web-console.yaml
+  - deployment-ingest-agent.yaml
   - service-aginix-server.yaml
   - service-search-gateway.yaml
   - service-web-console.yaml
+  - service-ingest-agent.yaml
   - ingress.yaml
   - hpa.yaml
   - pdb.yaml

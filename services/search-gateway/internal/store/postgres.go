@@ -734,7 +734,7 @@ func (s *PostgresStore) Query(ctx context.Context, params QueryParams) (Retrieva
 	}
 
 	var ftsCandidates []RankedChunk
-	if tsQuery := tokenizer.BuildTSQuery(params.Query); tsQuery != "" {
+	if tsQuery := tokenizer.BuildORSearchTSQuery(params.Query); tsQuery != "" {
 		ftsRows, err := s.queries.SearchChunksFTS(ctx, db.SearchChunksFTSParams{
 			TsQuery:          tsQuery,
 			TenantID:         params.TenantID,

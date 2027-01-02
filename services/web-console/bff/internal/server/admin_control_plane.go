@@ -106,8 +106,11 @@ func (h *Handler) handleAdminListTenants(c *gin.Context) {
 }
 
 func (h *Handler) handleAdminUpsertTenant(c *gin.Context) {
-	token, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"tenant:write", "policy:write"})
+	token, proj, ok := h.requireIdentityAndPermission(c, "policy:write")
 	if !ok {
+		return
+	}
+	if rejectAPIKeyAuth(c, proj) {
 		return
 	}
 	cp, ok := h.controlPlaneClient(c)
@@ -172,8 +175,11 @@ func (h *Handler) handleAdminListOrgMappings(c *gin.Context) {
 }
 
 func (h *Handler) handleAdminReplaceOrgMappings(c *gin.Context) {
-	token, proj, ok := h.requireIdentityAndAnyPermission(c, []string{"tenant:write", "policy:write"})
+	token, proj, ok := h.requireIdentityAndPermission(c, "policy:write")
 	if !ok {
+		return
+	}
+	if rejectAPIKeyAuth(c, proj) {
 		return
 	}
 	cp, ok := h.controlPlaneClient(c)
@@ -199,7 +205,7 @@ func (h *Handler) handleAdminReplaceOrgMappings(c *gin.Context) {
 	retainsAdmin := false
 	for _, item := range parsed.Items {
 		if item.Enabled && item.TenantID == proj.TenantID &&
-			(hasPermission(item.Permissions, "tenant:write") || hasPermission(item.Permissions, "policy:write")) {
+			hasPermission(item.Permissions, "policy:write") {
 			retainsAdmin = true
 			break
 		}
