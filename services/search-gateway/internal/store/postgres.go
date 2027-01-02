@@ -857,120 +857,6 @@ func BuildChunksForDocument(title, content string, limits config.IngestConfig, d
 	return out, nil
 }
 
-const (
-	selectDocumentForUpdateSQL = `
-SELECT tenant_id, data_scope, content_hash, ingest_status, chunk_count
-FROM documents
-WHERE id = $1::text
-FOR UPDATE`
-
-	selectDocumentContentHashSQL = `
-SELECT content_hash, ingest_status
-FROM documents
-WHERE id = $1::text
-  AND tenant_id = $2::text
-  AND data_scope = $3::text
-  AND chunk_count > 0
-  AND ($4::text[] IS NULL OR data_scope = ANY($4::text[]))`
-
-	updateDocumentMetadataOnHashHitSQL = `
-UPDATE documents
-SET sensitivity = $4::text,
-    metadata = $5::text::jsonb,
-    index_version = $6::text,
-    updated_at = NOW()
-WHERE id = $1::text
-  AND tenant_id = $2::text
-  AND data_scope = $3::text
-  AND ($7::text[] IS NULL OR data_scope = ANY($7::text[]))`
-
-	upsertParentDocumentSQL = `
-INSERT INTO documents (
-    id,
-    tenant_id,
-    data_scope,
-    title,
-    content,
-    sensitivity,
-    metadata,
-    index_version,
-    content_hash,
-    source_format,
-    chunk_count,
-    ingest_status,
-    embedding,
-    updated_at
-)
-VALUES (
-    $1::text,
-    $2::text,
-    $3::text,
-    $4::text,
-    $5::text,
-    $6::text,
-    $7::text::jsonb,
-    $8::text,
-    $9::text,
-    $10::text,
-    $11::int,
-    'ready',
-    $12::text::vector,
-    NOW()
-)
-ON CONFLICT (id) DO UPDATE SET
-    data_scope = EXCLUDED.data_scope,
-    title = EXCLUDED.title,
-    content = EXCLUDED.content,
-    sensitivity = EXCLUDED.sensitivity,
-    metadata = EXCLUDED.metadata,
-    index_version = EXCLUDED.index_version,
-    content_hash = EXCLUDED.content_hash,
-    source_format = EXCLUDED.source_format,
-    chunk_count = EXCLUDED.chunk_count,
-    ingest_status = 'ready',
-    embedding = CASE
-        WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embedding
-        WHEN documents.content_hash IS DISTINCT FROM EXCLUDED.content_hash THEN NULL
-        ELSE documents.embedding
-    END,
-    updated_at = NOW()
-WHERE documents.tenant_id = EXCLUDED.tenant_id
-  AND (
-      $13::text[] IS NULL
-      OR documents.data_scope = ANY($13::text[])
-  )`
-
-	deleteDocumentChunksSQL = `DELETE FROM document_chunks WHERE document_id = $1::text`
-
-	insertDocumentChunkSQL = `
-INSERT INTO document_chunks (
-    id,
-    document_id,
-    tenant_id,
-    data_scope,
-    chunk_index,
-    heading_path,
-    content,
-    content_tsv,
-    embedding,
-    created_at,
-    updated_at
-)
-VALUES (
-    $1::text,
-    $2::text,
-    $3::text,
-    $4::text,
-    $5::int,
-    $6::text,
-    $7::text,
-    to_tsvector('simple', $8::text),
-    $9::text::vector,
-    NOW(),
-    NOW()
-)`
-)
-
 // GetDocumentContentHash returns the stored content_hash and ingest_status for an existing
 // tenant-owned document when visible under allowedScopes.
 func (s *PostgresStore) GetDocumentContentHash(
@@ -978,15 +864,19 @@ func (s *PostgresStore) GetDocumentContentHash(
 	docID, tenantID, dataScope string,
 	allowedScopes []string,
 ) (string, string, bool, error) {
-	var hash, status string
-	err := s.pool.QueryRow(ctx, selectDocumentContentHashSQL, docID, tenantID, dataScope, allowedScopes).Scan(&hash, &status)
+	row, err := s.queries.SelectDocumentContentHash(ctx, db.SelectDocumentContentHashParams{
+		ID:            docID,
+		TenantID:      tenantID,
+		DataScope:     dataScope,
+		AllowedScopes: allowedScopes,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", "", false, nil
 		}
 		return "", "", false, err
 	}
-	return hash, status, true, nil
+	return row.ContentHash, row.IngestStatus, true, nil
 }
 
 func (s *PostgresStore) expectedEmbeddingDims() int {
@@ -1048,136 +938,107 @@ func (s *PostgresStore) UpsertDocumentWithChunks(
 		indexVersion = s.indexVersion
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return UploadResult{}, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			rbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_ = tx.Rollback(rbCtx)
-		}
-	}()
-
-	var existingTenant, existingScope, existingHash, existingStatus string
-	var existingChunkCount int
-	err = tx.QueryRow(ctx, selectDocumentForUpdateSQL, doc.ID).Scan(
-		&existingTenant,
-		&existingScope,
-		&existingHash,
-		&existingStatus,
-		&existingChunkCount,
-	)
-	if err == nil {
-		if existingTenant != doc.TenantID {
-			return UploadResult{}, ErrTenantConflict
-		}
-		if allowedScopes != nil && !containsString(allowedScopes, existingScope) {
-			return UploadResult{}, ErrTenantConflict
-		}
-		if existingScope == doc.DataScope && existingHash != "" && existingHash == contentHash && existingStatus == "ready" && existingChunkCount > 0 {
-			tag, err := tx.Exec(
-				ctx,
-				updateDocumentMetadataOnHashHitSQL,
-				doc.ID,
-				doc.TenantID,
-				doc.DataScope,
-				sensitivity,
-				metadataJSON,
-				indexVersion,
-				allowedScopes,
-			)
-			if err != nil {
-				return UploadResult{}, err
+	var result UploadResult
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		existing, err := qtx.SelectDocumentForUpdate(ctx, doc.ID)
+		if err == nil {
+			if existing.TenantID != doc.TenantID {
+				return ErrTenantConflict
 			}
-			if tag.RowsAffected() == 0 {
-				return UploadResult{}, ErrTenantConflict
+			if allowedScopes != nil && !containsString(allowedScopes, existing.DataScope) {
+				return ErrTenantConflict
 			}
-			if err := tx.Commit(ctx); err != nil {
-				return UploadResult{}, err
+			if existing.DataScope == doc.DataScope && existing.ContentHash != "" && existing.ContentHash == contentHash && existing.IngestStatus == "ready" && existing.ChunkCount > 0 {
+				affected, err := qtx.UpdateDocumentMetadataOnHashHit(ctx, db.UpdateDocumentMetadataOnHashHitParams{
+					ID:            doc.ID,
+					TenantID:      doc.TenantID,
+					DataScope:     doc.DataScope,
+					Sensitivity:   sensitivity,
+					Metadata:      metadataJSON,
+					IndexVersion:  indexVersion,
+					AllowedScopes: allowedScopes,
+				})
+				if err != nil {
+					return err
+				}
+				if affected == 0 {
+					return ErrTenantConflict
+				}
+				result = UploadResult{
+					DocumentID:  doc.ID,
+					ChunkCount:  int(existing.ChunkCount),
+					Skipped:     true,
+					ContentHash: contentHash,
+				}
+				return nil
 			}
-			committed = true
-			return UploadResult{
-				DocumentID:  doc.ID,
-				ChunkCount:  existingChunkCount,
-				Skipped:     true,
-				ContentHash: contentHash,
-			}, nil
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
 		}
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return UploadResult{}, err
-	}
 
-	var parentVec pgtype.Text
-	if doc.VectorLiteral != nil {
-		parentVec = pgtype.Text{String: *doc.VectorLiteral, Valid: true}
-	}
-	tag, err := tx.Exec(
-		ctx,
-		upsertParentDocumentSQL,
-		doc.ID,
-		doc.TenantID,
-		doc.DataScope,
-		doc.Title,
-		doc.Content,
-		sensitivity,
-		metadataJSON,
-		indexVersion,
-		contentHash,
-		sourceFormat,
-		len(chunks),
-		parentVec,
-		allowedScopes,
-	)
-	if err != nil {
+		var parentVec pgtype.Text
+		if doc.VectorLiteral != nil {
+			parentVec = pgtype.Text{String: *doc.VectorLiteral, Valid: true}
+		}
+		affected, err := qtx.UpsertParentDocument(ctx, db.UpsertParentDocumentParams{
+			ID:            doc.ID,
+			TenantID:      doc.TenantID,
+			DataScope:     doc.DataScope,
+			Title:         doc.Title,
+			Content:       doc.Content,
+			Sensitivity:   sensitivity,
+			Metadata:      metadataJSON,
+			IndexVersion:  indexVersion,
+			ContentHash:   contentHash,
+			SourceFormat:  sourceFormat,
+			ChunkCount:    int32(len(chunks)),
+			Embedding:     parentVec,
+			AllowedScopes: allowedScopes,
+		})
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrTenantConflict
+		}
+		if err := qtx.DeleteDocumentChunks(ctx, doc.ID); err != nil {
+			return err
+		}
+		for _, ch := range chunks {
+			tokenized := strings.TrimSpace(ch.TokenizedText)
+			if tokenized == "" {
+				tokenized = tokenizer.TokenizeForIndex(doc.Title + " " + ch.HeadingPath + " " + ch.Content)
+			}
+			var chunkVec pgtype.Text
+			if ch.VectorLiteral != nil {
+				chunkVec = pgtype.Text{String: *ch.VectorLiteral, Valid: true}
+			}
+			chunkID := fmt.Sprintf("%s#%d", doc.ID, ch.ChunkIndex)
+			if err := qtx.InsertDocumentChunk(ctx, db.InsertDocumentChunkParams{
+				ID:            chunkID,
+				DocumentID:    doc.ID,
+				TenantID:      doc.TenantID,
+				DataScope:     doc.DataScope,
+				ChunkIndex:    int32(ch.ChunkIndex),
+				HeadingPath:   ch.HeadingPath,
+				Content:       ch.Content,
+				TokenizedText: tokenized,
+				Embedding:     chunkVec,
+			}); err != nil {
+				return err
+			}
+		}
+		result = UploadResult{
+			DocumentID:  doc.ID,
+			ChunkCount:  len(chunks),
+			Skipped:     false,
+			ContentHash: contentHash,
+		}
+		return nil
+	}); err != nil {
 		return UploadResult{}, err
 	}
-	if tag.RowsAffected() == 0 {
-		return UploadResult{}, ErrTenantConflict
-	}
-
-	if _, err := tx.Exec(ctx, deleteDocumentChunksSQL, doc.ID); err != nil {
-		return UploadResult{}, err
-	}
-	for _, ch := range chunks {
-		tokenized := strings.TrimSpace(ch.TokenizedText)
-		if tokenized == "" {
-			tokenized = tokenizer.TokenizeForIndex(doc.Title + " " + ch.HeadingPath + " " + ch.Content)
-		}
-		var chunkVec pgtype.Text
-		if ch.VectorLiteral != nil {
-			chunkVec = pgtype.Text{String: *ch.VectorLiteral, Valid: true}
-		}
-		chunkID := fmt.Sprintf("%s#%d", doc.ID, ch.ChunkIndex)
-		if _, err := tx.Exec(
-			ctx,
-			insertDocumentChunkSQL,
-			chunkID,
-			doc.ID,
-			doc.TenantID,
-			doc.DataScope,
-			ch.ChunkIndex,
-			ch.HeadingPath,
-			ch.Content,
-			tokenized,
-			chunkVec,
-		); err != nil {
-			return UploadResult{}, err
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return UploadResult{}, err
-	}
-	committed = true
-	return UploadResult{
-		DocumentID:  doc.ID,
-		ChunkCount:  len(chunks),
-		Skipped:     false,
-		ContentHash: contentHash,
-	}, nil
+	return result, nil
 }
 
 // UpsertBatch atomically inserts or updates a batch of validated documents in one transaction.
@@ -1195,84 +1056,68 @@ func (s *PostgresStore) UpsertBatch(ctx context.Context, docs []UpsertDocument, 
 		}
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			rbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_ = tx.Rollback(rbCtx)
-		}
-	}()
-
 	ids := make([]string, 0, len(ordered))
-	for _, doc := range ordered {
-		chunks, err := BuildChunksForDocument(doc.Title, doc.Content, s.ingestLimits, doc.VectorLiteral, expectedDims)
-		if err != nil {
-			return nil, err
-		}
-		contentHash := ingest.ComputeContentHash(doc.Title, doc.Content)
-		var vec pgtype.Text
-		if doc.VectorLiteral != nil {
-			vec = pgtype.Text{String: *doc.VectorLiteral, Valid: true}
-		}
-		tag, err := tx.Exec(
-			ctx,
-			upsertParentDocumentSQL,
-			doc.ID,
-			doc.TenantID,
-			doc.DataScope,
-			doc.Title,
-			doc.Content,
-			doc.Sensitivity,
-			doc.MetadataJSON,
-			doc.IndexVersion,
-			contentHash,
-			"json",
-			len(chunks),
-			vec,
-			allowedScopes,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if tag.RowsAffected() == 0 {
-			return nil, ErrTenantConflict
-		}
-		if _, err := tx.Exec(ctx, deleteDocumentChunksSQL, doc.ID); err != nil {
-			return nil, err
-		}
-		for _, ch := range chunks {
-			var chunkVec pgtype.Text
-			if ch.VectorLiteral != nil {
-				chunkVec = pgtype.Text{String: *ch.VectorLiteral, Valid: true}
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		for _, doc := range ordered {
+			chunks, err := BuildChunksForDocument(doc.Title, doc.Content, s.ingestLimits, doc.VectorLiteral, expectedDims)
+			if err != nil {
+				return err
 			}
-			chunkID := fmt.Sprintf("%s#%d", doc.ID, ch.ChunkIndex)
-			if _, err := tx.Exec(
-				ctx,
-				insertDocumentChunkSQL,
-				chunkID,
-				doc.ID,
-				doc.TenantID,
-				doc.DataScope,
-				ch.ChunkIndex,
-				ch.HeadingPath,
-				ch.Content,
-				ch.TokenizedText,
-				chunkVec,
-			); err != nil {
-				return nil, err
+			contentHash := ingest.ComputeContentHash(doc.Title, doc.Content)
+			var vec pgtype.Text
+			if doc.VectorLiteral != nil {
+				vec = pgtype.Text{String: *doc.VectorLiteral, Valid: true}
 			}
+			affected, err := qtx.UpsertParentDocument(ctx, db.UpsertParentDocumentParams{
+				ID:            doc.ID,
+				TenantID:      doc.TenantID,
+				DataScope:     doc.DataScope,
+				Title:         doc.Title,
+				Content:       doc.Content,
+				Sensitivity:   doc.Sensitivity,
+				Metadata:      doc.MetadataJSON,
+				IndexVersion:  doc.IndexVersion,
+				ContentHash:   contentHash,
+				SourceFormat:  "json",
+				ChunkCount:    int32(len(chunks)),
+				Embedding:     vec,
+				AllowedScopes: allowedScopes,
+			})
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return ErrTenantConflict
+			}
+			if err := qtx.DeleteDocumentChunks(ctx, doc.ID); err != nil {
+				return err
+			}
+			for _, ch := range chunks {
+				var chunkVec pgtype.Text
+				if ch.VectorLiteral != nil {
+					chunkVec = pgtype.Text{String: *ch.VectorLiteral, Valid: true}
+				}
+				chunkID := fmt.Sprintf("%s#%d", doc.ID, ch.ChunkIndex)
+				if err := qtx.InsertDocumentChunk(ctx, db.InsertDocumentChunkParams{
+					ID:            chunkID,
+					DocumentID:    doc.ID,
+					TenantID:      doc.TenantID,
+					DataScope:     doc.DataScope,
+					ChunkIndex:    int32(ch.ChunkIndex),
+					HeadingPath:   ch.HeadingPath,
+					Content:       ch.Content,
+					TokenizedText: ch.TokenizedText,
+					Embedding:     chunkVec,
+				}); err != nil {
+					return err
+				}
+			}
+			ids = append(ids, doc.ID)
 		}
-		ids = append(ids, doc.ID)
-	}
-	if err := tx.Commit(ctx); err != nil {
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	committed = true
 	return ids, nil
 }
 
@@ -1366,14 +1211,15 @@ func (s *PostgresStore) ListDocuments(ctx context.Context, params DocumentListPa
 				IndexVersion:   row.IndexVersion,
 				HasEmbedding:   row.HasEmbedding,
 				EmbeddingDims:  row.EmbeddingDims,
-				CreatedAt:      row.CreatedAt.Time.UTC(),
-				UpdatedAt:      row.UpdatedAt.Time.UTC(),
+				CreatedAt:      row.CreatedAt.UTC(),
+				UpdatedAt:      row.UpdatedAt.UTC(),
 			})
 		}
 	} else {
-		var cursorTS pgtype.Timestamptz
+		var cursorTS *time.Time
 		if params.CursorUpdatedAt != nil {
-			cursorTS = pgtype.Timestamptz{Time: params.CursorUpdatedAt.UTC(), Valid: true}
+			t := params.CursorUpdatedAt.UTC()
+			cursorTS = &t
 		}
 		rows, err := s.queries.ListDocumentsByTenant(ctx, db.ListDocumentsByTenantParams{
 			TenantID:        params.TenantID,
@@ -1405,8 +1251,8 @@ func (s *PostgresStore) ListDocuments(ctx context.Context, params DocumentListPa
 				IndexVersion:   row.IndexVersion,
 				HasEmbedding:   row.HasEmbedding,
 				EmbeddingDims:  row.EmbeddingDims,
-				CreatedAt:      row.CreatedAt.Time.UTC(),
-				UpdatedAt:      row.UpdatedAt.Time.UTC(),
+				CreatedAt:      row.CreatedAt.UTC(),
+				UpdatedAt:      row.UpdatedAt.UTC(),
 			})
 		}
 	}
@@ -1443,8 +1289,8 @@ func (s *PostgresStore) GetDocument(ctx context.Context, docID, tenantID string,
 		IndexVersion:  row.IndexVersion,
 		HasEmbedding:  row.HasEmbedding,
 		EmbeddingDims: row.EmbeddingDims,
-		CreatedAt:     row.CreatedAt.Time.UTC(),
-		UpdatedAt:     row.UpdatedAt.Time.UTC(),
+		CreatedAt:     row.CreatedAt.UTC(),
+		UpdatedAt:     row.UpdatedAt.UTC(),
 	}, nil
 }
 
@@ -1641,8 +1487,8 @@ func (s *PostgresAuditStore) ListAuditEvents(ctx context.Context, params AuditLi
 	if params.Outcome != "" {
 		outcome = pgtype.Text{String: params.Outcome, Valid: true}
 	}
-	fromTs := pgtype.Timestamptz{Time: params.From.UTC(), Valid: true}
-	toTs := pgtype.Timestamptz{Time: params.To.UTC(), Valid: true}
+	fromTs := params.From.UTC()
+	toTs := params.To.UTC()
 
 	var totalPtr *int64
 	var rows []db.AuditEvent
@@ -1677,9 +1523,10 @@ func (s *PostgresAuditStore) ListAuditEvents(ctx context.Context, params AuditLi
 			PageOffset:        int32(offset),
 		})
 	} else {
-		var cursorTS pgtype.Timestamptz
+		var cursorTS *time.Time
 		if params.CursorCreatedAt != nil {
-			cursorTS = pgtype.Timestamptz{Time: params.CursorCreatedAt.UTC(), Valid: true}
+			t := params.CursorCreatedAt.UTC()
+			cursorTS = &t
 		}
 		rows, err = s.queries.ListAuditEvents(ctx, db.ListAuditEventsParams{
 			FromTs:            fromTs,
@@ -1715,7 +1562,7 @@ func (s *PostgresAuditStore) ListAuditEvents(ctx context.Context, params AuditLi
 			Operation:          row.Operation,
 			Reason:             row.Reason,
 			RelatedEventID:     textPtr(row.RelatedEventID),
-			CreatedAt:          row.CreatedAt.Time.UTC(),
+			CreatedAt:          row.CreatedAt.UTC(),
 		})
 	}
 	var nextCursor *string

@@ -540,15 +540,14 @@ func runBounded(ctx context.Context, limit int, tasks []func()) {
 			break
 		}
 		sem <- struct{}{}
-		wg.Add(1)
-		go func(fn func()) {
-			defer wg.Done()
+		fn := task
+		wg.Go(func() {
 			defer func() { <-sem }()
 			if ctx.Err() != nil {
 				return
 			}
 			fn()
-		}(task)
+		})
 	}
 	wg.Wait()
 }

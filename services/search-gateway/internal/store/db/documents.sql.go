@@ -7,6 +7,7 @@ package db
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -21,13 +22,13 @@ WHERE document_id = $1::text
 `
 
 type CountDocumentChunksByDocumentParams struct {
-	DocumentID string
-	TenantID   string
+	DocumentID string `json:"document_id"`
+	TenantID   string `json:"tenant_id"`
 }
 
 type CountDocumentChunksByDocumentRow struct {
-	TotalCount    int32
-	EmbeddedCount int32
+	TotalCount    int32 `json:"total_count"`
+	EmbeddedCount int32 `json:"embedded_count"`
 }
 
 func (q *Queries) CountDocumentChunksByDocument(ctx context.Context, arg CountDocumentChunksByDocumentParams) (CountDocumentChunksByDocumentRow, error) {
@@ -53,14 +54,14 @@ ORDER BY data_scope ASC
 `
 
 type CountDocumentsByScopeParams struct {
-	TenantID      string
-	AllowedScopes []string
+	TenantID      string   `json:"tenant_id"`
+	AllowedScopes []string `json:"allowed_scopes"`
 }
 
 type CountDocumentsByScopeRow struct {
-	DataScope     string
-	TotalCount    int64
-	EmbeddedCount int64
+	DataScope     string `json:"data_scope"`
+	TotalCount    int64  `json:"total_count"`
+	EmbeddedCount int64  `json:"embedded_count"`
 }
 
 func (q *Queries) CountDocumentsByScope(ctx context.Context, arg CountDocumentsByScopeParams) ([]CountDocumentsByScopeRow, error) {
@@ -98,13 +99,13 @@ ORDER BY sensitivity ASC
 `
 
 type CountDocumentsBySensitivityParams struct {
-	TenantID      string
-	AllowedScopes []string
+	TenantID      string   `json:"tenant_id"`
+	AllowedScopes []string `json:"allowed_scopes"`
 }
 
 type CountDocumentsBySensitivityRow struct {
-	Sensitivity string
-	TotalCount  int64
+	Sensitivity string `json:"sensitivity"`
+	TotalCount  int64  `json:"total_count"`
 }
 
 func (q *Queries) CountDocumentsBySensitivity(ctx context.Context, arg CountDocumentsBySensitivityParams) ([]CountDocumentsBySensitivityRow, error) {
@@ -146,11 +147,11 @@ WHERE tenant_id = $1::text
 `
 
 type CountDocumentsByTenantParams struct {
-	TenantID      string
-	AllowedScopes []string
-	DataScope     pgtype.Text
-	Sensitivity   pgtype.Text
-	LikePattern   pgtype.Text
+	TenantID      string      `json:"tenant_id"`
+	AllowedScopes []string    `json:"allowed_scopes"`
+	DataScope     pgtype.Text `json:"data_scope"`
+	Sensitivity   pgtype.Text `json:"sensitivity"`
+	LikePattern   pgtype.Text `json:"like_pattern"`
 }
 
 func (q *Queries) CountDocumentsByTenant(ctx context.Context, arg CountDocumentsByTenantParams) (int64, error) {
@@ -177,9 +178,9 @@ WHERE id = $1::text
 `
 
 type DeleteDocumentParams struct {
-	ID            string
-	TenantID      string
-	AllowedScopes []string
+	ID            string   `json:"id"`
+	TenantID      string   `json:"tenant_id"`
+	AllowedScopes []string `json:"allowed_scopes"`
 }
 
 func (q *Queries) DeleteDocument(ctx context.Context, arg DeleteDocumentParams) (int64, error) {
@@ -188,6 +189,16 @@ func (q *Queries) DeleteDocument(ctx context.Context, arg DeleteDocumentParams) 
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const deleteDocumentChunks = `-- name: DeleteDocumentChunks :exec
+DELETE FROM document_chunks
+WHERE document_id = $1::text
+`
+
+func (q *Queries) DeleteDocumentChunks(ctx context.Context, documentID string) error {
+	_, err := q.db.Exec(ctx, deleteDocumentChunks, documentID)
+	return err
 }
 
 const getDocumentByTenant = `-- name: GetDocumentByTenant :one
@@ -214,24 +225,24 @@ WHERE id = $1::text
 `
 
 type GetDocumentByTenantParams struct {
-	ID            string
-	TenantID      string
-	AllowedScopes []string
+	ID            string   `json:"id"`
+	TenantID      string   `json:"tenant_id"`
+	AllowedScopes []string `json:"allowed_scopes"`
 }
 
 type GetDocumentByTenantRow struct {
-	ID            string
-	TenantID      string
-	DataScope     string
-	Title         string
-	Content       string
-	Sensitivity   string
-	Metadata      []byte
-	IndexVersion  string
-	HasEmbedding  bool
-	EmbeddingDims int32
-	CreatedAt     pgtype.Timestamptz
-	UpdatedAt     pgtype.Timestamptz
+	ID            string    `json:"id"`
+	TenantID      string    `json:"tenant_id"`
+	DataScope     string    `json:"data_scope"`
+	Title         string    `json:"title"`
+	Content       string    `json:"content"`
+	Sensitivity   string    `json:"sensitivity"`
+	Metadata      []byte    `json:"metadata"`
+	IndexVersion  string    `json:"index_version"`
+	HasEmbedding  bool      `json:"has_embedding"`
+	EmbeddingDims int32     `json:"embedding_dims"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 func (q *Queries) GetDocumentByTenant(ctx context.Context, arg GetDocumentByTenantParams) (GetDocumentByTenantRow, error) {
@@ -265,6 +276,62 @@ func (q *Queries) HealthCheck(ctx context.Context) (int32, error) {
 	return ok, err
 }
 
+const insertDocumentChunk = `-- name: InsertDocumentChunk :exec
+INSERT INTO document_chunks (
+    id,
+    document_id,
+    tenant_id,
+    data_scope,
+    chunk_index,
+    heading_path,
+    content,
+    content_tsv,
+    embedding,
+    created_at,
+    updated_at
+)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text,
+    $5::int,
+    $6::text,
+    $7::text,
+    to_tsvector('simple', $8::text),
+    $9::text::vector,
+    NOW(),
+    NOW()
+)
+`
+
+type InsertDocumentChunkParams struct {
+	ID            string      `json:"id"`
+	DocumentID    string      `json:"document_id"`
+	TenantID      string      `json:"tenant_id"`
+	DataScope     string      `json:"data_scope"`
+	ChunkIndex    int32       `json:"chunk_index"`
+	HeadingPath   string      `json:"heading_path"`
+	Content       string      `json:"content"`
+	TokenizedText string      `json:"tokenized_text"`
+	Embedding     pgtype.Text `json:"embedding"`
+}
+
+func (q *Queries) InsertDocumentChunk(ctx context.Context, arg InsertDocumentChunkParams) error {
+	_, err := q.db.Exec(ctx, insertDocumentChunk,
+		arg.ID,
+		arg.DocumentID,
+		arg.TenantID,
+		arg.DataScope,
+		arg.ChunkIndex,
+		arg.HeadingPath,
+		arg.Content,
+		arg.TokenizedText,
+		arg.Embedding,
+	)
+	return err
+}
+
 const listDocumentChunksByDocument = `-- name: ListDocumentChunksByDocument :many
 SELECT
     id,
@@ -281,19 +348,19 @@ LIMIT $3::int OFFSET $4::int
 `
 
 type ListDocumentChunksByDocumentParams struct {
-	DocumentID string
-	TenantID   string
-	PageLimit  int32
-	PageOffset int32
+	DocumentID string `json:"document_id"`
+	TenantID   string `json:"tenant_id"`
+	PageLimit  int32  `json:"page_limit"`
+	PageOffset int32  `json:"page_offset"`
 }
 
 type ListDocumentChunksByDocumentRow struct {
-	ID           string
-	ChunkIndex   int32
-	HeadingPath  string
-	Content      string
-	CharCount    int32
-	HasEmbedding bool
+	ID           string `json:"id"`
+	ChunkIndex   int32  `json:"chunk_index"`
+	HeadingPath  string `json:"heading_path"`
+	Content      string `json:"content"`
+	CharCount    int32  `json:"char_count"`
+	HasEmbedding bool   `json:"has_embedding"`
 }
 
 func (q *Queries) ListDocumentChunksByDocument(ctx context.Context, arg ListDocumentChunksByDocumentParams) ([]ListDocumentChunksByDocumentRow, error) {
@@ -369,29 +436,29 @@ LIMIT $8::int
 `
 
 type ListDocumentsByTenantParams struct {
-	TenantID        string
-	AllowedScopes   []string
-	DataScope       pgtype.Text
-	Sensitivity     pgtype.Text
-	LikePattern     pgtype.Text
-	CursorUpdatedAt pgtype.Timestamptz
-	CursorID        string
-	PageLimit       int32
+	TenantID        string      `json:"tenant_id"`
+	AllowedScopes   []string    `json:"allowed_scopes"`
+	DataScope       pgtype.Text `json:"data_scope"`
+	Sensitivity     pgtype.Text `json:"sensitivity"`
+	LikePattern     pgtype.Text `json:"like_pattern"`
+	CursorUpdatedAt *time.Time  `json:"cursor_updated_at"`
+	CursorID        string      `json:"cursor_id"`
+	PageLimit       int32       `json:"page_limit"`
 }
 
 type ListDocumentsByTenantRow struct {
-	ID             string
-	TenantID       string
-	DataScope      string
-	Title          string
-	ContentPreview string
-	Sensitivity    string
-	Metadata       []byte
-	IndexVersion   string
-	HasEmbedding   bool
-	EmbeddingDims  int32
-	CreatedAt      pgtype.Timestamptz
-	UpdatedAt      pgtype.Timestamptz
+	ID             string    `json:"id"`
+	TenantID       string    `json:"tenant_id"`
+	DataScope      string    `json:"data_scope"`
+	Title          string    `json:"title"`
+	ContentPreview string    `json:"content_preview"`
+	Sensitivity    string    `json:"sensitivity"`
+	Metadata       []byte    `json:"metadata"`
+	IndexVersion   string    `json:"index_version"`
+	HasEmbedding   bool      `json:"has_embedding"`
+	EmbeddingDims  int32     `json:"embedding_dims"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 func (q *Queries) ListDocumentsByTenant(ctx context.Context, arg ListDocumentsByTenantParams) ([]ListDocumentsByTenantRow, error) {
@@ -469,28 +536,28 @@ LIMIT $6::int OFFSET $7::int
 `
 
 type ListDocumentsByTenantOffsetParams struct {
-	TenantID      string
-	AllowedScopes []string
-	DataScope     pgtype.Text
-	Sensitivity   pgtype.Text
-	LikePattern   pgtype.Text
-	PageLimit     int32
-	PageOffset    int32
+	TenantID      string      `json:"tenant_id"`
+	AllowedScopes []string    `json:"allowed_scopes"`
+	DataScope     pgtype.Text `json:"data_scope"`
+	Sensitivity   pgtype.Text `json:"sensitivity"`
+	LikePattern   pgtype.Text `json:"like_pattern"`
+	PageLimit     int32       `json:"page_limit"`
+	PageOffset    int32       `json:"page_offset"`
 }
 
 type ListDocumentsByTenantOffsetRow struct {
-	ID             string
-	TenantID       string
-	DataScope      string
-	Title          string
-	ContentPreview string
-	Sensitivity    string
-	Metadata       []byte
-	IndexVersion   string
-	HasEmbedding   bool
-	EmbeddingDims  int32
-	CreatedAt      pgtype.Timestamptz
-	UpdatedAt      pgtype.Timestamptz
+	ID             string    `json:"id"`
+	TenantID       string    `json:"tenant_id"`
+	DataScope      string    `json:"data_scope"`
+	Title          string    `json:"title"`
+	ContentPreview string    `json:"content_preview"`
+	Sensitivity    string    `json:"sensitivity"`
+	Metadata       []byte    `json:"metadata"`
+	IndexVersion   string    `json:"index_version"`
+	HasEmbedding   bool      `json:"has_embedding"`
+	EmbeddingDims  int32     `json:"embedding_dims"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 func (q *Queries) ListDocumentsByTenantOffset(ctx context.Context, arg ListDocumentsByTenantOffsetParams) ([]ListDocumentsByTenantOffsetRow, error) {
@@ -567,23 +634,23 @@ ORDER BY tc.score DESC, tc.chunk_id ASC
 `
 
 type SearchChunksFTSParams struct {
-	TsQuery    string
-	TenantID   string
-	DataScopes []string
-	TopK       int32
+	TsQuery    string   `json:"ts_query"`
+	TenantID   string   `json:"tenant_id"`
+	DataScopes []string `json:"data_scopes"`
+	TopK       int32    `json:"top_k"`
 }
 
 type SearchChunksFTSRow struct {
-	ChunkID      string
-	DocumentID   string
-	ChunkIndex   int32
-	HeadingPath  string
-	Content      string
-	Title        string
-	Sensitivity  string
-	Metadata     []byte
-	IndexVersion string
-	Score        float64
+	ChunkID      string  `json:"chunk_id"`
+	DocumentID   string  `json:"document_id"`
+	ChunkIndex   int32   `json:"chunk_index"`
+	HeadingPath  string  `json:"heading_path"`
+	Content      string  `json:"content"`
+	Title        string  `json:"title"`
+	Sensitivity  string  `json:"sensitivity"`
+	Metadata     []byte  `json:"metadata"`
+	IndexVersion string  `json:"index_version"`
+	Score        float64 `json:"score"`
 }
 
 func (q *Queries) SearchChunksFTS(ctx context.Context, arg SearchChunksFTSParams) ([]SearchChunksFTSRow, error) {
@@ -655,23 +722,23 @@ ORDER BY tc.distance ASC, tc.chunk_id ASC
 `
 
 type SearchChunksVectorParams struct {
-	QueryVector string
-	TenantID    string
-	DataScopes  []string
-	TopK        int32
+	QueryVector string   `json:"query_vector"`
+	TenantID    string   `json:"tenant_id"`
+	DataScopes  []string `json:"data_scopes"`
+	TopK        int32    `json:"top_k"`
 }
 
 type SearchChunksVectorRow struct {
-	ChunkID      string
-	DocumentID   string
-	ChunkIndex   int32
-	HeadingPath  string
-	Content      string
-	Title        string
-	Sensitivity  string
-	Metadata     []byte
-	IndexVersion string
-	Distance     float64
+	ChunkID      string  `json:"chunk_id"`
+	DocumentID   string  `json:"document_id"`
+	ChunkIndex   int32   `json:"chunk_index"`
+	HeadingPath  string  `json:"heading_path"`
+	Content      string  `json:"content"`
+	Title        string  `json:"title"`
+	Sensitivity  string  `json:"sensitivity"`
+	Metadata     []byte  `json:"metadata"`
+	IndexVersion string  `json:"index_version"`
+	Distance     float64 `json:"distance"`
 }
 
 func (q *Queries) SearchChunksVector(ctx context.Context, arg SearchChunksVectorParams) ([]SearchChunksVectorRow, error) {
@@ -708,6 +775,106 @@ func (q *Queries) SearchChunksVector(ctx context.Context, arg SearchChunksVector
 		return nil, err
 	}
 	return items, nil
+}
+
+const selectDocumentContentHash = `-- name: SelectDocumentContentHash :one
+SELECT content_hash, ingest_status
+FROM documents
+WHERE id = $1::text
+  AND tenant_id = $2::text
+  AND data_scope = $3::text
+  AND chunk_count > 0
+  AND ($4::text[] IS NULL OR data_scope = ANY($4::text[]))
+`
+
+type SelectDocumentContentHashParams struct {
+	ID            string   `json:"id"`
+	TenantID      string   `json:"tenant_id"`
+	DataScope     string   `json:"data_scope"`
+	AllowedScopes []string `json:"allowed_scopes"`
+}
+
+type SelectDocumentContentHashRow struct {
+	ContentHash  string `json:"content_hash"`
+	IngestStatus string `json:"ingest_status"`
+}
+
+func (q *Queries) SelectDocumentContentHash(ctx context.Context, arg SelectDocumentContentHashParams) (SelectDocumentContentHashRow, error) {
+	row := q.db.QueryRow(ctx, selectDocumentContentHash,
+		arg.ID,
+		arg.TenantID,
+		arg.DataScope,
+		arg.AllowedScopes,
+	)
+	var i SelectDocumentContentHashRow
+	err := row.Scan(&i.ContentHash, &i.IngestStatus)
+	return i, err
+}
+
+const selectDocumentForUpdate = `-- name: SelectDocumentForUpdate :one
+SELECT tenant_id, data_scope, content_hash, ingest_status, chunk_count
+FROM documents
+WHERE id = $1::text
+FOR UPDATE
+`
+
+type SelectDocumentForUpdateRow struct {
+	TenantID     string `json:"tenant_id"`
+	DataScope    string `json:"data_scope"`
+	ContentHash  string `json:"content_hash"`
+	IngestStatus string `json:"ingest_status"`
+	ChunkCount   int32  `json:"chunk_count"`
+}
+
+func (q *Queries) SelectDocumentForUpdate(ctx context.Context, id string) (SelectDocumentForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, selectDocumentForUpdate, id)
+	var i SelectDocumentForUpdateRow
+	err := row.Scan(
+		&i.TenantID,
+		&i.DataScope,
+		&i.ContentHash,
+		&i.IngestStatus,
+		&i.ChunkCount,
+	)
+	return i, err
+}
+
+const updateDocumentMetadataOnHashHit = `-- name: UpdateDocumentMetadataOnHashHit :execrows
+UPDATE documents
+SET sensitivity = $1::text,
+    metadata = $2::text::jsonb,
+    index_version = $3::text,
+    updated_at = NOW()
+WHERE id = $4::text
+  AND tenant_id = $5::text
+  AND data_scope = $6::text
+  AND ($7::text[] IS NULL OR data_scope = ANY($7::text[]))
+`
+
+type UpdateDocumentMetadataOnHashHitParams struct {
+	Sensitivity   string   `json:"sensitivity"`
+	Metadata      string   `json:"metadata"`
+	IndexVersion  string   `json:"index_version"`
+	ID            string   `json:"id"`
+	TenantID      string   `json:"tenant_id"`
+	DataScope     string   `json:"data_scope"`
+	AllowedScopes []string `json:"allowed_scopes"`
+}
+
+func (q *Queries) UpdateDocumentMetadataOnHashHit(ctx context.Context, arg UpdateDocumentMetadataOnHashHitParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateDocumentMetadataOnHashHit,
+		arg.Sensitivity,
+		arg.Metadata,
+		arg.IndexVersion,
+		arg.ID,
+		arg.TenantID,
+		arg.DataScope,
+		arg.AllowedScopes,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const upsertDocument = `-- name: UpsertDocument :execrows
@@ -752,16 +919,16 @@ WHERE documents.tenant_id = EXCLUDED.tenant_id
 `
 
 type UpsertDocumentParams struct {
-	ID            string
-	TenantID      string
-	DataScope     string
-	Title         string
-	Content       string
-	Sensitivity   string
-	MetadataJson  string
-	IndexVersion  string
-	Embedding     pgtype.Text
-	AllowedScopes []string
+	ID            string      `json:"id"`
+	TenantID      string      `json:"tenant_id"`
+	DataScope     string      `json:"data_scope"`
+	Title         string      `json:"title"`
+	Content       string      `json:"content"`
+	Sensitivity   string      `json:"sensitivity"`
+	MetadataJson  string      `json:"metadata_json"`
+	IndexVersion  string      `json:"index_version"`
+	Embedding     pgtype.Text `json:"embedding"`
+	AllowedScopes []string    `json:"allowed_scopes"`
 }
 
 func (q *Queries) UpsertDocument(ctx context.Context, arg UpsertDocumentParams) (int64, error) {
@@ -774,6 +941,101 @@ func (q *Queries) UpsertDocument(ctx context.Context, arg UpsertDocumentParams) 
 		arg.Sensitivity,
 		arg.MetadataJson,
 		arg.IndexVersion,
+		arg.Embedding,
+		arg.AllowedScopes,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const upsertParentDocument = `-- name: UpsertParentDocument :execrows
+INSERT INTO documents (
+    id,
+    tenant_id,
+    data_scope,
+    title,
+    content,
+    sensitivity,
+    metadata,
+    index_version,
+    content_hash,
+    source_format,
+    chunk_count,
+    ingest_status,
+    embedding,
+    updated_at
+)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text,
+    $5::text,
+    $6::text,
+    $7::text::jsonb,
+    $8::text,
+    $9::text,
+    $10::text,
+    $11::int,
+    'ready',
+    $12::text::vector,
+    NOW()
+)
+ON CONFLICT (id) DO UPDATE SET
+    data_scope = EXCLUDED.data_scope,
+    title = EXCLUDED.title,
+    content = EXCLUDED.content,
+    sensitivity = EXCLUDED.sensitivity,
+    metadata = EXCLUDED.metadata,
+    index_version = EXCLUDED.index_version,
+    content_hash = EXCLUDED.content_hash,
+    source_format = EXCLUDED.source_format,
+    chunk_count = EXCLUDED.chunk_count,
+    ingest_status = 'ready',
+    embedding = CASE
+        WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embedding
+        WHEN documents.content_hash IS DISTINCT FROM EXCLUDED.content_hash THEN NULL
+        ELSE documents.embedding
+    END,
+    updated_at = NOW()
+WHERE documents.tenant_id = EXCLUDED.tenant_id
+  AND (
+      $13::text[] IS NULL
+      OR documents.data_scope = ANY($13::text[])
+  )
+`
+
+type UpsertParentDocumentParams struct {
+	ID            string      `json:"id"`
+	TenantID      string      `json:"tenant_id"`
+	DataScope     string      `json:"data_scope"`
+	Title         string      `json:"title"`
+	Content       string      `json:"content"`
+	Sensitivity   string      `json:"sensitivity"`
+	Metadata      string      `json:"metadata"`
+	IndexVersion  string      `json:"index_version"`
+	ContentHash   string      `json:"content_hash"`
+	SourceFormat  string      `json:"source_format"`
+	ChunkCount    int32       `json:"chunk_count"`
+	Embedding     pgtype.Text `json:"embedding"`
+	AllowedScopes []string    `json:"allowed_scopes"`
+}
+
+func (q *Queries) UpsertParentDocument(ctx context.Context, arg UpsertParentDocumentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, upsertParentDocument,
+		arg.ID,
+		arg.TenantID,
+		arg.DataScope,
+		arg.Title,
+		arg.Content,
+		arg.Sensitivity,
+		arg.Metadata,
+		arg.IndexVersion,
+		arg.ContentHash,
+		arg.SourceFormat,
+		arg.ChunkCount,
 		arg.Embedding,
 		arg.AllowedScopes,
 	)

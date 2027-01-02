@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -190,7 +189,6 @@ func NewRouterController(
 		ingestCap = 1
 	}
 
-	engine := gin.New()
 	cpStore, _ := st.(store.ControlPlaneStore)
 	evalStore, _ := st.(store.EvalStore)
 	traceStore, _ := st.(store.TraceStore)
@@ -222,6 +220,14 @@ func NewRouterController(
 		ingestSem:      make(chan struct{}, ingestCap),
 	}
 
+	return &RouterController{
+		Engine:  h.setupRouter(),
+		handler: h,
+	}
+}
+
+func (h *Handler) setupRouter() *gin.Engine {
+	engine := gin.New()
 	engine.Use(h.connectionAgeMiddleware())
 	engine.Use(h.accessLogMiddleware())
 	engine.Use(gin.CustomRecovery(func(c *gin.Context, _ any) {
@@ -233,6 +239,16 @@ func NewRouterController(
 	engine.GET("/readyz", h.handleReadyz)
 	engine.GET("/metrics", h.handleMetrics)
 
+	h.registerSearchRoutes(engine)
+	h.registerAuditRoutes(engine)
+	h.registerControlPlaneRoutes(engine)
+	h.registerEvalRoutes(engine)
+	h.registerUsageRoutes(engine)
+	h.registerTraceRoutes(engine)
+	return engine
+}
+
+func (h *Handler) registerSearchRoutes(engine *gin.Engine) {
 	api := engine.Group("/v1")
 	api.Use(h.bearerAuthMiddleware(h.cfg.SearchAPIKey))
 	api.Use(h.concurrencyLimitMiddleware())
@@ -250,260 +266,108 @@ func NewRouterController(
 	ingestAPI.Use(h.bearerAuthMiddleware(h.cfg.SearchAPIKey))
 	ingestAPI.Use(h.ingestConcurrencyMiddleware())
 	ingestAPI.POST("/documents/upload", h.handleUploadDocument)
+}
 
-	if cfg.Audit.Enabled() && auditStore != nil {
-		internalAPI := engine.Group("/internal/v1")
-		internalAPI.Use(h.bearerAuthMiddleware(h.cfg.Audit.APIKey))
-		internalAPI.Use(h.auditConcurrencyLimitMiddleware())
-		internalAPI.POST("/audit", h.handleInternalAudit)
-		internalAPI.GET("/audit/events", h.handleListAuditEvents)
+func (h *Handler) registerAuditRoutes(engine *gin.Engine) {
+	if !h.cfg.Audit.Enabled() || h.auditStore == nil {
+		return
 	}
+	internalAPI := engine.Group("/internal/v1")
+	internalAPI.Use(h.bearerAuthMiddleware(h.cfg.Audit.APIKey))
+	internalAPI.Use(h.auditConcurrencyLimitMiddleware())
+	internalAPI.POST("/audit", h.handleInternalAudit)
+	internalAPI.GET("/audit/events", h.handleListAuditEvents)
+}
 
-	if cfg.ControlPlane.Enabled() && cpStore != nil {
-		cpAPI := engine.Group("/internal/v1/control-plane")
-		cpAPI.Use(h.bearerAuthMiddleware(h.cfg.ControlPlane.APIKey))
-		cpAPI.Use(h.concurrencyLimitMiddleware())
-		cpAPI.GET("/snapshot", h.handleControlPlaneSnapshot)
-		cpAPI.GET("/tenants", h.handleListTenants)
-		cpAPI.POST("/tenants", h.handleUpsertTenant)
-		cpAPI.PATCH("/tenants/:tenant_id", h.handleUpsertTenant)
-		cpAPI.GET("/org-mappings", h.handleListOrgMappings)
-		cpAPI.PUT("/org-mappings", h.handleReplaceOrgMappings)
-		cpAPI.GET("/policies/:tenant_id", h.handleGetTenantPolicy)
-		cpAPI.PUT("/policies/:tenant_id", h.handleUpsertTenantPolicy)
-		cpAPI.GET("/prompt-profiles", h.handleListPromptProfiles)
-		cpAPI.PUT("/prompt-profiles/:profile_id", h.handleUpsertPromptProfile)
-		cpAPI.DELETE("/prompt-profiles/:profile_id", h.handleDeletePromptProfile)
-		cpAPI.GET("/model-pricing", h.handleListModelPricing)
-		cpAPI.PUT("/model-pricing", h.handleUpsertModelPricing)
-		cpAPI.GET("/observability", h.handleGetObservabilitySettings)
-		cpAPI.PUT("/observability", h.handleUpsertObservabilitySettings)
-		cpAPI.GET("/model-providers", h.handleListDynamicModelProviders)
-		cpAPI.PUT("/model-providers/:provider_id", h.handleUpsertDynamicModelProvider)
-		cpAPI.DELETE("/model-providers/:provider_id", h.handleDeleteDynamicModelProvider)
-		cpAPI.GET("/oidc-providers", h.handleListDynamicOidcProviders)
-		cpAPI.PUT("/oidc-providers/:provider_id", h.handleUpsertDynamicOidcProvider)
-		cpAPI.DELETE("/oidc-providers/:provider_id", h.handleDeleteDynamicOidcProvider)
-		cpAPI.GET("/api-keys", h.handleListAPIKeys)
-		cpAPI.POST("/api-keys", h.handleCreateAPIKey)
-		cpAPI.POST("/api-keys/:key_id/rotate", h.handleRotateAPIKey)
-		cpAPI.POST("/api-keys/:key_id/revoke", h.handleRevokeAPIKey)
-		cpAPI.GET("/revisions", h.handleListRevisions)
-		cpAPI.GET("/revisions/:revision", h.handleGetRevision)
-		cpAPI.POST("/revisions/:revision/rollback", h.handleRollbackRevision)
-
-		embAPI := engine.Group("/internal/v1/embedding")
-		embAPI.Use(h.bearerAuthMiddleware(h.cfg.ControlPlane.APIKey))
-		embAPI.Use(h.concurrencyLimitMiddleware())
-		embAPI.GET("/status", h.handleEmbeddingStatus)
-		embAPI.POST("/probe", h.handleEmbeddingProbe)
-		embAPI.GET("/jobs", h.handleListEmbeddingJobs)
-		embAPI.POST("/jobs", h.handleCreateEmbeddingJob)
-		embAPI.POST("/jobs/:job_id/cancel", h.handleCancelEmbeddingJob)
+func (h *Handler) registerControlPlaneRoutes(engine *gin.Engine) {
+	if !h.cfg.ControlPlane.Enabled() || h.cpStore == nil {
+		return
 	}
+	cpAPI := engine.Group("/internal/v1/control-plane")
+	cpAPI.Use(h.bearerAuthMiddleware(h.cfg.ControlPlane.APIKey))
+	cpAPI.Use(h.concurrencyLimitMiddleware())
+	cpAPI.GET("/snapshot", h.handleControlPlaneSnapshot)
+	cpAPI.GET("/tenants", h.handleListTenants)
+	cpAPI.POST("/tenants", h.handleUpsertTenant)
+	cpAPI.PATCH("/tenants/:tenant_id", h.handleUpsertTenant)
+	cpAPI.GET("/org-mappings", h.handleListOrgMappings)
+	cpAPI.PUT("/org-mappings", h.handleReplaceOrgMappings)
+	cpAPI.GET("/policies/:tenant_id", h.handleGetTenantPolicy)
+	cpAPI.PUT("/policies/:tenant_id", h.handleUpsertTenantPolicy)
+	cpAPI.GET("/prompt-profiles", h.handleListPromptProfiles)
+	cpAPI.PUT("/prompt-profiles/:profile_id", h.handleUpsertPromptProfile)
+	cpAPI.DELETE("/prompt-profiles/:profile_id", h.handleDeletePromptProfile)
+	cpAPI.GET("/model-pricing", h.handleListModelPricing)
+	cpAPI.PUT("/model-pricing", h.handleUpsertModelPricing)
+	cpAPI.GET("/observability", h.handleGetObservabilitySettings)
+	cpAPI.PUT("/observability", h.handleUpsertObservabilitySettings)
+	cpAPI.GET("/model-providers", h.handleListDynamicModelProviders)
+	cpAPI.PUT("/model-providers/:provider_id", h.handleUpsertDynamicModelProvider)
+	cpAPI.DELETE("/model-providers/:provider_id", h.handleDeleteDynamicModelProvider)
+	cpAPI.GET("/oidc-providers", h.handleListDynamicOidcProviders)
+	cpAPI.PUT("/oidc-providers/:provider_id", h.handleUpsertDynamicOidcProvider)
+	cpAPI.DELETE("/oidc-providers/:provider_id", h.handleDeleteDynamicOidcProvider)
+	cpAPI.GET("/api-keys", h.handleListAPIKeys)
+	cpAPI.POST("/api-keys", h.handleCreateAPIKey)
+	cpAPI.POST("/api-keys/:key_id/rotate", h.handleRotateAPIKey)
+	cpAPI.POST("/api-keys/:key_id/revoke", h.handleRevokeAPIKey)
+	cpAPI.GET("/revisions", h.handleListRevisions)
+	cpAPI.GET("/revisions/:revision", h.handleGetRevision)
+	cpAPI.POST("/revisions/:revision/rollback", h.handleRollbackRevision)
 
-	if cfg.ControlPlane.Enabled() && evalStore != nil {
-		evalAPI := engine.Group("/internal/v1/eval")
-		evalAPI.Use(h.bearerAuthMiddleware(h.cfg.ControlPlane.APIKey))
-		evalAPI.Use(h.concurrencyLimitMiddleware())
-		evalAPI.GET("/datasets", h.handleListEvalDatasets)
-		evalAPI.PUT("/datasets/:dataset_id", h.handleUpsertEvalDataset)
-		evalAPI.DELETE("/datasets/:dataset_id", h.handleDeleteEvalDataset)
-		evalAPI.GET("/runs", h.handleListEvalRuns)
-		evalAPI.GET("/runs/:run_id", h.handleGetEvalRun)
-		evalAPI.POST("/runs", h.handleCreateEvalRun)
-		evalAPI.DELETE("/runs/:run_id", h.handleDeleteEvalRun)
+	embAPI := engine.Group("/internal/v1/embedding")
+	embAPI.Use(h.bearerAuthMiddleware(h.cfg.ControlPlane.APIKey))
+	embAPI.Use(h.concurrencyLimitMiddleware())
+	embAPI.GET("/status", h.handleEmbeddingStatus)
+	embAPI.POST("/probe", h.handleEmbeddingProbe)
+	embAPI.GET("/jobs", h.handleListEmbeddingJobs)
+	embAPI.POST("/jobs", h.handleCreateEmbeddingJob)
+	embAPI.POST("/jobs/:job_id/cancel", h.handleCancelEmbeddingJob)
+}
+
+func (h *Handler) registerEvalRoutes(engine *gin.Engine) {
+	if !h.cfg.ControlPlane.Enabled() || h.evalStore == nil {
+		return
 	}
+	evalAPI := engine.Group("/internal/v1/eval")
+	evalAPI.Use(h.bearerAuthMiddleware(h.cfg.ControlPlane.APIKey))
+	evalAPI.Use(h.concurrencyLimitMiddleware())
+	evalAPI.GET("/datasets", h.handleListEvalDatasets)
+	evalAPI.PUT("/datasets/:dataset_id", h.handleUpsertEvalDataset)
+	evalAPI.DELETE("/datasets/:dataset_id", h.handleDeleteEvalDataset)
+	evalAPI.GET("/runs", h.handleListEvalRuns)
+	evalAPI.GET("/runs/:run_id", h.handleGetEvalRun)
+	evalAPI.POST("/runs", h.handleCreateEvalRun)
+	evalAPI.DELETE("/runs/:run_id", h.handleDeleteEvalRun)
+}
 
-	if cfg.ControlPlane.Enabled() && usageStore != nil {
-		usageAPI := engine.Group("/internal/v1/usage")
-		usageAPI.Use(h.bearerAuthMiddleware(h.cfg.ControlPlane.APIKey))
-		usageAPI.Use(h.concurrencyLimitMiddleware())
-		usageAPI.POST("/batch", h.handleIngestUsageBatch)
-		usageAPI.GET("/summary", h.handleGetUsageSummary)
+func (h *Handler) registerUsageRoutes(engine *gin.Engine) {
+	if !h.cfg.ControlPlane.Enabled() || h.usageStore == nil {
+		return
 	}
+	usageAPI := engine.Group("/internal/v1/usage")
+	usageAPI.Use(h.bearerAuthMiddleware(h.cfg.ControlPlane.APIKey))
+	usageAPI.Use(h.concurrencyLimitMiddleware())
+	usageAPI.POST("/batch", h.handleIngestUsageBatch)
+	usageAPI.GET("/summary", h.handleGetUsageSummary)
+}
 
+func (h *Handler) registerTraceRoutes(engine *gin.Engine) {
 	traceAPIKey := ""
-	if cfg.ControlPlane.Enabled() {
-		traceAPIKey = cfg.ControlPlane.APIKey
-	} else if cfg.Audit.Enabled() {
-		traceAPIKey = cfg.Audit.APIKey
+	if h.cfg.ControlPlane.Enabled() {
+		traceAPIKey = h.cfg.ControlPlane.APIKey
+	} else if h.cfg.Audit.Enabled() {
+		traceAPIKey = h.cfg.Audit.APIKey
 	}
-	if traceAPIKey != "" && traceStore != nil {
-		traceAPI := engine.Group("/internal/v1/traces")
-		traceAPI.Use(h.bearerAuthMiddleware(traceAPIKey))
-		traceAPI.Use(h.concurrencyLimitMiddleware())
-		traceAPI.POST("/batch", h.handleIngestTraceBatch)
-		traceAPI.GET("", h.handleListTraces)
-		traceAPI.GET("/:trace_id", h.handleGetTrace)
+	if traceAPIKey == "" || h.traceStore == nil {
+		return
 	}
-
-	return &RouterController{
-		Engine:  engine,
-		handler: h,
-	}
-}
-
-func (h *Handler) connectionAgeMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if h.cfg.MaxConnectionAge > 0 {
-			if started, ok := ConnStartTime(c.Request.Context()); ok && time.Since(started) >= h.cfg.MaxConnectionAge {
-				c.Header("Connection", "close")
-			}
-		}
-		c.Next()
-	}
-}
-
-func (h *Handler) accessLogMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		started := time.Now()
-		routeName := classifyRoute(c)
-		ctx, reqID, invalidTP := telemetry.ExtractRequestContext(c.Request.Context(), c.Request.Header)
-		if h.telemetry != nil {
-			var span trace.Span
-			ctx, span = h.telemetry.Tracer().Start(
-				ctx,
-				"search-gateway.http."+routeName,
-				trace.WithSpanKind(trace.SpanKindServer),
-				trace.WithAttributes(
-					attribute.String("http.method", c.Request.Method),
-					attribute.String("http.route", routeName),
-					attribute.String("aginix.request_id", reqID),
-				),
-			)
-			if invalidTP {
-				span.SetAttributes(attribute.Bool("aginix.invalid_traceparent", true))
-			}
-			defer func() {
-				status := c.Writer.Status()
-				span.SetAttributes(attribute.Int("http.status_code", status))
-				if status >= 400 {
-					span.SetStatus(codes.Error, http.StatusText(status))
-				}
-				span.End()
-			}()
-		}
-		c.Request = c.Request.WithContext(ctx)
-		telemetry.InjectResponseHeaders(ctx, c.Writer.Header(), reqID)
-
-		c.Next()
-		elapsed := time.Since(started)
-		status := c.Writer.Status()
-		h.metrics.ObserveHTTPRequest(routeName, status, elapsed)
-		reqLogger := telemetry.LoggerWithContext(c.Request.Context(), h.logger)
-		reqLogger.Info(
-			"http_request",
-			"method", c.Request.Method,
-			"path", c.Request.URL.Path,
-			"status", status,
-			"latency_ms", elapsed.Milliseconds(),
-		)
-	}
-}
-
-func classifyRoute(c *gin.Context) string {
-	switch c.FullPath() {
-	case "/healthz":
-		return routeHealthz
-	case "/readyz":
-		return routeReadyz
-	case "/metrics":
-		return routeMetrics
-	case "/v1/query":
-		return routeQuery
-	case "/v1/documents":
-		if c.Request.Method == http.MethodGet {
-			return routeDocumentsList
-		}
-		return routeDocumentsUpsert
-	case "/v1/documents/upload":
-		return routeDocumentsUpload
-	case "/v1/documents/:id":
-		if c.Request.Method == http.MethodGet {
-			return routeDocumentsGet
-		}
-		return routeDocumentsDelete
-	case "/v1/documents/:id/chunks":
-		return routeDocumentsGet
-	case "/v1/document-stats":
-		return routeDocumentsStats
-	case "/internal/v1/audit":
-		return routeInternalAudit
-	case "/internal/v1/audit/events":
-		return routeInternalAuditList
-	case "/internal/v1/traces/batch", "/internal/v1/traces", "/internal/v1/traces/:trace_id":
-		return routeInternalTraces
-	case "/internal/v1/control-plane/snapshot":
-		return routeInternalCPSnap
-	case "/internal/v1/usage/batch", "/internal/v1/usage/summary":
-		return routeInternalUsage
-	default:
-		if strings.HasPrefix(c.FullPath(), "/internal/v1/control-plane/") || strings.HasPrefix(c.FullPath(), "/internal/v1/embedding/") || strings.HasPrefix(c.FullPath(), "/internal/v1/eval/") {
-			return routeInternalCP
-		}
-		return routeOther
-	}
-}
-
-func (h *Handler) concurrencyLimitMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		select {
-		case h.semaphore <- struct{}{}:
-			h.metrics.IncInFlightSearch()
-			defer func() {
-				h.metrics.DecInFlightSearch()
-				<-h.semaphore
-			}()
-			c.Next()
-		default:
-			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "service_busy"})
-		}
-	}
-}
-
-func (h *Handler) auditConcurrencyLimitMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		select {
-		case h.auditSemaphore <- struct{}{}:
-			h.metrics.IncInFlightAudit()
-			defer func() {
-				h.metrics.DecInFlightAudit()
-				<-h.auditSemaphore
-			}()
-			c.Next()
-		default:
-			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "service_busy"})
-		}
-	}
-}
-
-func (h *Handler) ingestConcurrencyMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		select {
-		case h.ingestSem <- struct{}{}:
-			h.metrics.IncInFlightIngest()
-			defer func() {
-				h.metrics.DecInFlightIngest()
-				<-h.ingestSem
-			}()
-			c.Next()
-		default:
-			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "service_busy"})
-		}
-	}
-}
-
-func (h *Handler) bearerAuthMiddleware(apiKey string) gin.HandlerFunc {
-	expected := []byte("Bearer " + apiKey)
-	return func(c *gin.Context) {
-		provided := []byte(c.GetHeader("Authorization"))
-		if subtle.ConstantTimeCompare(provided, expected) != 1 {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
-			return
-		}
-		c.Next()
-	}
+	traceAPI := engine.Group("/internal/v1/traces")
+	traceAPI.Use(h.bearerAuthMiddleware(traceAPIKey))
+	traceAPI.Use(h.concurrencyLimitMiddleware())
+	traceAPI.POST("/batch", h.handleIngestTraceBatch)
+	traceAPI.GET("", h.handleListTraces)
+	traceAPI.GET("/:trace_id", h.handleGetTrace)
 }
 
 func (h *Handler) handleHealthz(c *gin.Context) {

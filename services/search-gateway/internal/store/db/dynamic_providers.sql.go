@@ -143,8 +143,8 @@ FOR UPDATE
 `
 
 type LockDynamicModelProviderRow struct {
-	Revision         int64
-	ApiKeyCiphertext string
+	Revision         int64  `json:"revision"`
+	ApiKeyCiphertext string `json:"api_key_ciphertext"`
 }
 
 func (q *Queries) LockDynamicModelProvider(ctx context.Context, providerID string) (LockDynamicModelProviderRow, error) {
@@ -162,8 +162,8 @@ FOR UPDATE
 `
 
 type LockDynamicOidcProviderRow struct {
-	Revision               int64
-	ClientSecretCiphertext string
+	Revision               int64  `json:"revision"`
+	ClientSecretCiphertext string `json:"client_secret_ciphertext"`
 }
 
 func (q *Queries) LockDynamicOidcProvider(ctx context.Context, providerID string) (LockDynamicOidcProviderRow, error) {
@@ -215,16 +215,16 @@ RETURNING provider_id, display_name, endpoint, allowed_hosts, default_model, all
 `
 
 type UpsertDynamicModelProviderParams struct {
-	ProviderID       string
-	DisplayName      string
-	Endpoint         string
-	AllowedHosts     []string
-	DefaultModel     string
-	AllowedModels    []string
-	TimeoutSecs      int32
-	ApiKeyCiphertext string
-	Enabled          bool
-	Revision         int64
+	ProviderID       string   `json:"provider_id"`
+	DisplayName      string   `json:"display_name"`
+	Endpoint         string   `json:"endpoint"`
+	AllowedHosts     []string `json:"allowed_hosts"`
+	DefaultModel     string   `json:"default_model"`
+	AllowedModels    []string `json:"allowed_models"`
+	TimeoutSecs      int32    `json:"timeout_secs"`
+	ApiKeyCiphertext string   `json:"api_key_ciphertext"`
+	Enabled          bool     `json:"enabled"`
+	Revision         int64    `json:"revision"`
 }
 
 func (q *Queries) UpsertDynamicModelProvider(ctx context.Context, arg UpsertDynamicModelProviderParams) (DynamicModelProvider, error) {
@@ -302,17 +302,17 @@ RETURNING provider_id, display_name, issuer, client_id, client_secret_ciphertext
 `
 
 type UpsertDynamicOidcProviderParams struct {
-	ProviderID             string
-	DisplayName            string
-	Issuer                 string
-	ClientID               string
-	ClientSecretCiphertext string
-	RedirectUri            string
-	AllowedHosts           []string
-	Scopes                 []string
-	GroupsClaim            string
-	Enabled                bool
-	Revision               int64
+	ProviderID             string   `json:"provider_id"`
+	DisplayName            string   `json:"display_name"`
+	Issuer                 string   `json:"issuer"`
+	ClientID               string   `json:"client_id"`
+	ClientSecretCiphertext string   `json:"client_secret_ciphertext"`
+	RedirectUri            string   `json:"redirect_uri"`
+	AllowedHosts           []string `json:"allowed_hosts"`
+	Scopes                 []string `json:"scopes"`
+	GroupsClaim            string   `json:"groups_claim"`
+	Enabled                bool     `json:"enabled"`
+	Revision               int64    `json:"revision"`
 }
 
 func (q *Queries) UpsertDynamicOidcProvider(ctx context.Context, arg UpsertDynamicOidcProviderParams) (DynamicOidcProvider, error) {

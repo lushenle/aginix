@@ -63,9 +63,7 @@ func (h *Handler) handleOpsOverview(c *gin.Context) {
 	}
 
 	// 1. Probe aginix-server liveness, readiness, and structured /v1/admin/status.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		live := h.aginix.Healthz(ctx)
 		ready := h.aginix.Readyz(ctx)
 		statusResp, err := h.aginix.AdminStatus(ctx, token, reqID, traceID)
@@ -78,26 +76,22 @@ func (h *Handler) handleOpsOverview(c *gin.Context) {
 			resp.Errors["aginix_status"] = "aginix_status_unavailable"
 		}
 		mu.Unlock()
-	}()
+	})
 
 	// 2. Probe search-gateway liveness & readiness when configured.
 	if h.gateway != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			live := h.gateway.Healthz(ctx)
 			ready := h.gateway.Readyz(ctx)
 			mu.Lock()
 			resp.GatewayHealth.Live = live
 			resp.GatewayHealth.Ready = ready
 			mu.Unlock()
-		}()
+		})
 	}
 
 	// 3. Collect operational metrics from cluster Prometheus (multi-replica) or direct /metrics scrape.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		if h.prometheus != nil {
 			snap, err := h.prometheus.QueryAginix(ctx)
 			if err != nil {
@@ -117,12 +111,10 @@ func (h *Handler) handleOpsOverview(c *gin.Context) {
 		mu.Lock()
 		resp.AginixMetrics = &snap
 		mu.Unlock()
-	}()
+	})
 
 	if h.gateway != nil || h.prometheus != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if h.prometheus != nil {
 				snap, err := h.prometheus.QueryGateway(ctx)
 				if err != nil {
@@ -145,7 +137,7 @@ func (h *Handler) handleOpsOverview(c *gin.Context) {
 			mu.Lock()
 			resp.GatewayMetrics = &snap
 			mu.Unlock()
-		}()
+		})
 	}
 
 	wg.Wait()

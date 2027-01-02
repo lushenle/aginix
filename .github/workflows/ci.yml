@@ -2,7 +2,9 @@ name: ci
 
 on:
   push:
+    branches: [master]
   pull_request:
+    branches: [master]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -34,6 +36,11 @@ jobs:
         with:
           go-version-file: services/search-gateway/go.mod
           cache-dependency-path: services/search-gateway/go.sum
+      - name: verify sqlc generated code is up to date
+        run: |
+          go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.32.0
+          sqlc generate
+          test -z "$(git status --porcelain internal/store/db)"
       - name: formatting
         run: test -z "$(gofmt -l .)"
       - name: static analysis

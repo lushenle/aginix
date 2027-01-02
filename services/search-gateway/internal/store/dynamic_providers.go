@@ -237,7 +237,7 @@ func (s *PostgresStore) ListDynamicModelProviders(ctx context.Context, includeSe
 			SecretConfigured: strings.TrimSpace(row.ApiKeyCiphertext) != "",
 			Enabled:          row.Enabled,
 			Revision:         row.Revision,
-			UpdatedAt:        row.UpdatedAt.Time,
+			UpdatedAt:        row.UpdatedAt,
 		}
 		if !includeSecrets {
 			r.APIKeyCiphertext = ""
@@ -259,85 +259,85 @@ func (s *PostgresStore) UpsertDynamicModelProvider(
 	if err != nil {
 		return DynamicModelProviderRecord{}, 0, err
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return DynamicModelProviderRecord{}, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	var (
+		saved     DynamicModelProviderRecord
+		globalRev int64
+	)
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		locked, err := qtx.LockDynamicModelProvider(ctx, rec.ProviderID)
+		exists := err == nil
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		currentRev := locked.Revision
+		existingCipher := locked.ApiKeyCiphertext
+		if expectedRevision != nil {
+			if !exists && *expectedRevision != 0 {
+				return ErrRevisionConflict
+			}
+			if exists && currentRev != *expectedRevision {
+				return ErrRevisionConflict
+			}
+		}
+		cipherToStore := strings.TrimSpace(rec.APIKeyCiphertext)
+		if cipherToStore == "" {
+			if !exists || strings.TrimSpace(existingCipher) == "" {
+				return fmt.Errorf("%w: api_key is required when creating a dynamic model provider", ErrInvalidControlPlaneInput)
+			}
+			cipherToStore = existingCipher
+		}
+		nextRev := int64(1)
+		if exists {
+			nextRev = currentRev + 1
+		}
 
-	qtx := s.queries.WithTx(tx)
-	locked, err := qtx.LockDynamicModelProvider(ctx, rec.ProviderID)
-	exists := err == nil
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return DynamicModelProviderRecord{}, 0, err
-	}
-	currentRev := locked.Revision
-	existingCipher := locked.ApiKeyCiphertext
-	if expectedRevision != nil {
-		if !exists && *expectedRevision != 0 {
-			return DynamicModelProviderRecord{}, 0, ErrRevisionConflict
+		savedRow, err := qtx.UpsertDynamicModelProvider(ctx, db.UpsertDynamicModelProviderParams{
+			ProviderID:       rec.ProviderID,
+			DisplayName:      rec.DisplayName,
+			Endpoint:         rec.Endpoint,
+			AllowedHosts:     rec.AllowedHosts,
+			DefaultModel:     rec.DefaultModel,
+			AllowedModels:    rec.AllowedModels,
+			TimeoutSecs:      int32(rec.TimeoutSecs),
+			ApiKeyCiphertext: cipherToStore,
+			Enabled:          rec.Enabled,
+			Revision:         nextRev,
+		})
+		if err != nil {
+			return fmt.Errorf("upsert dynamic model provider: %w", err)
 		}
-		if exists && currentRev != *expectedRevision {
-			return DynamicModelProviderRecord{}, 0, ErrRevisionConflict
+		saved = DynamicModelProviderRecord{
+			ProviderID:       savedRow.ProviderID,
+			DisplayName:      savedRow.DisplayName,
+			Endpoint:         savedRow.Endpoint,
+			AllowedHosts:     savedRow.AllowedHosts,
+			DefaultModel:     savedRow.DefaultModel,
+			AllowedModels:    savedRow.AllowedModels,
+			TimeoutSecs:      int(savedRow.TimeoutSecs),
+			SecretConfigured: true,
+			Enabled:          savedRow.Enabled,
+			Revision:         savedRow.Revision,
+			UpdatedAt:        savedRow.UpdatedAt,
 		}
-	}
-	cipherToStore := strings.TrimSpace(rec.APIKeyCiphertext)
-	if cipherToStore == "" {
-		if !exists || strings.TrimSpace(existingCipher) == "" {
-			return DynamicModelProviderRecord{}, 0, fmt.Errorf("%w: api_key is required when creating a dynamic model provider", ErrInvalidControlPlaneInput)
+		revisionPayload := map[string]any{
+			"provider_id":    saved.ProviderID,
+			"display_name":   saved.DisplayName,
+			"endpoint":       saved.Endpoint,
+			"allowed_hosts":  saved.AllowedHosts,
+			"default_model":  saved.DefaultModel,
+			"allowed_models": saved.AllowedModels,
+			"timeout_secs":   saved.TimeoutSecs,
+			"api_key":        "[REDACTED]",
+			"enabled":        saved.Enabled,
+			"revision":       saved.Revision,
 		}
-		cipherToStore = existingCipher
-	}
-	nextRev := int64(1)
-	if exists {
-		nextRev = currentRev + 1
-	}
-
-	savedRow, err := qtx.UpsertDynamicModelProvider(ctx, db.UpsertDynamicModelProviderParams{
-		ProviderID:       rec.ProviderID,
-		DisplayName:      rec.DisplayName,
-		Endpoint:         rec.Endpoint,
-		AllowedHosts:     rec.AllowedHosts,
-		DefaultModel:     rec.DefaultModel,
-		AllowedModels:    rec.AllowedModels,
-		TimeoutSecs:      int32(rec.TimeoutSecs),
-		ApiKeyCiphertext: cipherToStore,
-		Enabled:          rec.Enabled,
-		Revision:         nextRev,
-	})
-	if err != nil {
-		return DynamicModelProviderRecord{}, 0, fmt.Errorf("upsert dynamic model provider: %w", err)
-	}
-	saved := DynamicModelProviderRecord{
-		ProviderID:       savedRow.ProviderID,
-		DisplayName:      savedRow.DisplayName,
-		Endpoint:         savedRow.Endpoint,
-		AllowedHosts:     savedRow.AllowedHosts,
-		DefaultModel:     savedRow.DefaultModel,
-		AllowedModels:    savedRow.AllowedModels,
-		TimeoutSecs:      int(savedRow.TimeoutSecs),
-		SecretConfigured: true,
-		Enabled:          savedRow.Enabled,
-		Revision:         savedRow.Revision,
-		UpdatedAt:        savedRow.UpdatedAt.Time,
-	}
-	revisionPayload := map[string]any{
-		"provider_id":    saved.ProviderID,
-		"display_name":   saved.DisplayName,
-		"endpoint":       saved.Endpoint,
-		"allowed_hosts":  saved.AllowedHosts,
-		"default_model":  saved.DefaultModel,
-		"allowed_models": saved.AllowedModels,
-		"timeout_secs":   saved.TimeoutSecs,
-		"api_key":        "[REDACTED]",
-		"enabled":        saved.Enabled,
-		"revision":       saved.Revision,
-	}
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "model_provider", saved.ProviderID, "control_plane.model_provider.upsert", revisionPayload, actor)
-	if err != nil {
-		return DynamicModelProviderRecord{}, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "model_provider", saved.ProviderID, "control_plane.model_provider.upsert", revisionPayload, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return DynamicModelProviderRecord{}, 0, err
 	}
 	return saved, globalRev, nil
@@ -349,24 +349,22 @@ func (s *PostgresStore) DeleteDynamicModelProvider(ctx context.Context, provider
 	if !isValidDynamicProviderID(providerID, false) {
 		return 0, fmt.Errorf("%w: invalid provider_id", ErrInvalidControlPlaneInput)
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	qtx := s.queries.WithTx(tx)
-	affected, err := qtx.DeleteDynamicModelProvider(ctx, providerID)
-	if err != nil {
-		return 0, err
-	}
-	if affected == 0 {
-		return 0, ErrControlPlaneNotFound
-	}
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "model_provider", providerID, "control_plane.model_provider.delete", map[string]any{"deleted": true, "provider_id": providerID}, actor)
-	if err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+	var globalRev int64
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		affected, err := qtx.DeleteDynamicModelProvider(ctx, providerID)
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrControlPlaneNotFound
+		}
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "model_provider", providerID, "control_plane.model_provider.delete", map[string]any{"deleted": true, "provider_id": providerID}, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return 0, err
 	}
 	return globalRev, nil
@@ -393,7 +391,7 @@ func (s *PostgresStore) ListDynamicOidcProviders(ctx context.Context, includeSec
 			GroupsClaim:            row.GroupsClaim,
 			Enabled:                row.Enabled,
 			Revision:               row.Revision,
-			UpdatedAt:              row.UpdatedAt.Time,
+			UpdatedAt:              row.UpdatedAt,
 		}
 		if !includeSecrets {
 			r.ClientSecretCiphertext = ""
@@ -414,88 +412,88 @@ func (s *PostgresStore) UpsertDynamicOidcProvider(
 	if err != nil {
 		return DynamicOidcProviderRecord{}, 0, err
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return DynamicOidcProviderRecord{}, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	var (
+		saved     DynamicOidcProviderRecord
+		globalRev int64
+	)
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		locked, err := qtx.LockDynamicOidcProvider(ctx, rec.ProviderID)
+		exists := err == nil
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		currentRev := locked.Revision
+		existingCipher := locked.ClientSecretCiphertext
+		if expectedRevision != nil {
+			if !exists && *expectedRevision != 0 {
+				return ErrRevisionConflict
+			}
+			if exists && currentRev != *expectedRevision {
+				return ErrRevisionConflict
+			}
+		}
+		cipherToStore := strings.TrimSpace(rec.ClientSecretCiphertext)
+		if cipherToStore == "" {
+			if !exists || strings.TrimSpace(existingCipher) == "" {
+				return fmt.Errorf("%w: client_secret is required when creating a dynamic oidc provider", ErrInvalidControlPlaneInput)
+			}
+			cipherToStore = existingCipher
+		}
+		nextRev := int64(1)
+		if exists {
+			nextRev = currentRev + 1
+		}
 
-	qtx := s.queries.WithTx(tx)
-	locked, err := qtx.LockDynamicOidcProvider(ctx, rec.ProviderID)
-	exists := err == nil
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return DynamicOidcProviderRecord{}, 0, err
-	}
-	currentRev := locked.Revision
-	existingCipher := locked.ClientSecretCiphertext
-	if expectedRevision != nil {
-		if !exists && *expectedRevision != 0 {
-			return DynamicOidcProviderRecord{}, 0, ErrRevisionConflict
+		savedRow, err := qtx.UpsertDynamicOidcProvider(ctx, db.UpsertDynamicOidcProviderParams{
+			ProviderID:             rec.ProviderID,
+			DisplayName:            rec.DisplayName,
+			Issuer:                 rec.Issuer,
+			ClientID:               rec.ClientID,
+			ClientSecretCiphertext: cipherToStore,
+			RedirectUri:            rec.RedirectURI,
+			AllowedHosts:           rec.AllowedHosts,
+			Scopes:                 rec.Scopes,
+			GroupsClaim:            rec.GroupsClaim,
+			Enabled:                rec.Enabled,
+			Revision:               nextRev,
+		})
+		if err != nil {
+			return fmt.Errorf("upsert dynamic oidc provider: %w", err)
 		}
-		if exists && currentRev != *expectedRevision {
-			return DynamicOidcProviderRecord{}, 0, ErrRevisionConflict
+		saved = DynamicOidcProviderRecord{
+			ProviderID:       savedRow.ProviderID,
+			DisplayName:      savedRow.DisplayName,
+			Issuer:           savedRow.Issuer,
+			ClientID:         savedRow.ClientID,
+			SecretConfigured: true,
+			RedirectURI:      savedRow.RedirectUri,
+			AllowedHosts:     savedRow.AllowedHosts,
+			Scopes:           savedRow.Scopes,
+			GroupsClaim:      savedRow.GroupsClaim,
+			Enabled:          savedRow.Enabled,
+			Revision:         savedRow.Revision,
+			UpdatedAt:        savedRow.UpdatedAt,
 		}
-	}
-	cipherToStore := strings.TrimSpace(rec.ClientSecretCiphertext)
-	if cipherToStore == "" {
-		if !exists || strings.TrimSpace(existingCipher) == "" {
-			return DynamicOidcProviderRecord{}, 0, fmt.Errorf("%w: client_secret is required when creating a dynamic oidc provider", ErrInvalidControlPlaneInput)
+		revisionPayload := map[string]any{
+			"provider_id":   saved.ProviderID,
+			"display_name":  saved.DisplayName,
+			"issuer":        saved.Issuer,
+			"client_id":     saved.ClientID,
+			"client_secret": "[REDACTED]",
+			"redirect_uri":  saved.RedirectURI,
+			"allowed_hosts": saved.AllowedHosts,
+			"scopes":        saved.Scopes,
+			"groups_claim":  saved.GroupsClaim,
+			"enabled":       saved.Enabled,
+			"revision":      saved.Revision,
 		}
-		cipherToStore = existingCipher
-	}
-	nextRev := int64(1)
-	if exists {
-		nextRev = currentRev + 1
-	}
-
-	savedRow, err := qtx.UpsertDynamicOidcProvider(ctx, db.UpsertDynamicOidcProviderParams{
-		ProviderID:             rec.ProviderID,
-		DisplayName:            rec.DisplayName,
-		Issuer:                 rec.Issuer,
-		ClientID:               rec.ClientID,
-		ClientSecretCiphertext: cipherToStore,
-		RedirectUri:            rec.RedirectURI,
-		AllowedHosts:           rec.AllowedHosts,
-		Scopes:                 rec.Scopes,
-		GroupsClaim:            rec.GroupsClaim,
-		Enabled:                rec.Enabled,
-		Revision:               nextRev,
-	})
-	if err != nil {
-		return DynamicOidcProviderRecord{}, 0, fmt.Errorf("upsert dynamic oidc provider: %w", err)
-	}
-	saved := DynamicOidcProviderRecord{
-		ProviderID:       savedRow.ProviderID,
-		DisplayName:      savedRow.DisplayName,
-		Issuer:           savedRow.Issuer,
-		ClientID:         savedRow.ClientID,
-		SecretConfigured: true,
-		RedirectURI:      savedRow.RedirectUri,
-		AllowedHosts:     savedRow.AllowedHosts,
-		Scopes:           savedRow.Scopes,
-		GroupsClaim:      savedRow.GroupsClaim,
-		Enabled:          savedRow.Enabled,
-		Revision:         savedRow.Revision,
-		UpdatedAt:        savedRow.UpdatedAt.Time,
-	}
-	revisionPayload := map[string]any{
-		"provider_id":   saved.ProviderID,
-		"display_name":  saved.DisplayName,
-		"issuer":        saved.Issuer,
-		"client_id":     saved.ClientID,
-		"client_secret": "[REDACTED]",
-		"redirect_uri":  saved.RedirectURI,
-		"allowed_hosts": saved.AllowedHosts,
-		"scopes":        saved.Scopes,
-		"groups_claim":  saved.GroupsClaim,
-		"enabled":       saved.Enabled,
-		"revision":      saved.Revision,
-	}
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "oidc_provider", saved.ProviderID, "control_plane.oidc_provider.upsert", revisionPayload, actor)
-	if err != nil {
-		return DynamicOidcProviderRecord{}, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "oidc_provider", saved.ProviderID, "control_plane.oidc_provider.upsert", revisionPayload, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return DynamicOidcProviderRecord{}, 0, err
 	}
 	return saved, globalRev, nil
@@ -507,24 +505,22 @@ func (s *PostgresStore) DeleteDynamicOidcProvider(ctx context.Context, providerI
 	if !isValidDynamicProviderID(providerID, true) {
 		return 0, fmt.Errorf("%w: invalid provider_id", ErrInvalidControlPlaneInput)
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	qtx := s.queries.WithTx(tx)
-	affected, err := qtx.DeleteDynamicOidcProvider(ctx, providerID)
-	if err != nil {
-		return 0, err
-	}
-	if affected == 0 {
-		return 0, ErrControlPlaneNotFound
-	}
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "oidc_provider", providerID, "control_plane.oidc_provider.delete", map[string]any{"deleted": true, "provider_id": providerID}, actor)
-	if err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+	var globalRev int64
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		affected, err := qtx.DeleteDynamicOidcProvider(ctx, providerID)
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrControlPlaneNotFound
+		}
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "oidc_provider", providerID, "control_plane.oidc_provider.delete", map[string]any{"deleted": true, "provider_id": providerID}, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return 0, err
 	}
 	return globalRev, nil

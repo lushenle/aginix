@@ -242,8 +242,7 @@ func newHTTPBatchProcessor(serviceName string, ingestor BatchIngestor, logger *s
 		ch:          make(chan SpanRecord, internalQueueCap),
 		stopCh:      make(chan struct{}),
 	}
-	p.wg.Add(1)
-	go p.loop()
+	p.wg.Go(p.loop)
 	return p
 }
 
@@ -285,7 +284,6 @@ func (p *httpBatchProcessor) Shutdown(ctx context.Context) error {
 func (p *httpBatchProcessor) ForceFlush(_ context.Context) error { return nil }
 
 func (p *httpBatchProcessor) loop() {
-	defer p.wg.Done()
 	ticker := time.NewTicker(internalFlushPeriod)
 	defer ticker.Stop()
 

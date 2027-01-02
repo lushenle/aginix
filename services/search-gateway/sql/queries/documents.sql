@@ -269,3 +269,117 @@ WHERE document_id = sqlc.arg(document_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
 ORDER BY chunk_index ASC
 LIMIT sqlc.arg(page_limit)::int OFFSET sqlc.arg(page_offset)::int;
+
+-- name: SelectDocumentForUpdate :one
+SELECT tenant_id, data_scope, content_hash, ingest_status, chunk_count
+FROM documents
+WHERE id = sqlc.arg(id)::text
+FOR UPDATE;
+
+-- name: SelectDocumentContentHash :one
+SELECT content_hash, ingest_status
+FROM documents
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND data_scope = sqlc.arg(data_scope)::text
+  AND chunk_count > 0
+  AND (sqlc.narg(allowed_scopes)::text[] IS NULL OR data_scope = ANY(sqlc.narg(allowed_scopes)::text[]));
+
+-- name: UpdateDocumentMetadataOnHashHit :execrows
+UPDATE documents
+SET sensitivity = sqlc.arg(sensitivity)::text,
+    metadata = sqlc.arg(metadata)::text::jsonb,
+    index_version = sqlc.arg(index_version)::text,
+    updated_at = NOW()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND data_scope = sqlc.arg(data_scope)::text
+  AND (sqlc.narg(allowed_scopes)::text[] IS NULL OR data_scope = ANY(sqlc.narg(allowed_scopes)::text[]));
+
+-- name: UpsertParentDocument :execrows
+INSERT INTO documents (
+    id,
+    tenant_id,
+    data_scope,
+    title,
+    content,
+    sensitivity,
+    metadata,
+    index_version,
+    content_hash,
+    source_format,
+    chunk_count,
+    ingest_status,
+    embedding,
+    updated_at
+)
+VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(data_scope)::text,
+    sqlc.arg(title)::text,
+    sqlc.arg(content)::text,
+    sqlc.arg(sensitivity)::text,
+    sqlc.arg(metadata)::text::jsonb,
+    sqlc.arg(index_version)::text,
+    sqlc.arg(content_hash)::text,
+    sqlc.arg(source_format)::text,
+    sqlc.arg(chunk_count)::int,
+    'ready',
+    sqlc.narg(embedding)::text::vector,
+    NOW()
+)
+ON CONFLICT (id) DO UPDATE SET
+    data_scope = EXCLUDED.data_scope,
+    title = EXCLUDED.title,
+    content = EXCLUDED.content,
+    sensitivity = EXCLUDED.sensitivity,
+    metadata = EXCLUDED.metadata,
+    index_version = EXCLUDED.index_version,
+    content_hash = EXCLUDED.content_hash,
+    source_format = EXCLUDED.source_format,
+    chunk_count = EXCLUDED.chunk_count,
+    ingest_status = 'ready',
+    embedding = CASE
+        WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embedding
+        WHEN documents.content_hash IS DISTINCT FROM EXCLUDED.content_hash THEN NULL
+        ELSE documents.embedding
+    END,
+    updated_at = NOW()
+WHERE documents.tenant_id = EXCLUDED.tenant_id
+  AND (
+      sqlc.narg(allowed_scopes)::text[] IS NULL
+      OR documents.data_scope = ANY(sqlc.narg(allowed_scopes)::text[])
+  );
+
+-- name: DeleteDocumentChunks :exec
+DELETE FROM document_chunks
+WHERE document_id = sqlc.arg(document_id)::text;
+
+-- name: InsertDocumentChunk :exec
+INSERT INTO document_chunks (
+    id,
+    document_id,
+    tenant_id,
+    data_scope,
+    chunk_index,
+    heading_path,
+    content,
+    content_tsv,
+    embedding,
+    created_at,
+    updated_at
+)
+VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(document_id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(data_scope)::text,
+    sqlc.arg(chunk_index)::int,
+    sqlc.arg(heading_path)::text,
+    sqlc.arg(content)::text,
+    to_tsvector('simple', sqlc.arg(tokenized_text)::text),
+    sqlc.narg(embedding)::text::vector,
+    NOW(),
+    NOW()
+);

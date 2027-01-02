@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"aginix/search-gateway/internal/store/db"
 )
 
 const (
@@ -172,43 +175,45 @@ func (s *PostgresStore) InsertTokenUsageBatch(ctx context.Context, records []Tok
 	}
 
 	now := time.Now().UTC()
-	batch := &pgx.Batch{}
+	params := make([]db.InsertTokenUsageBatchParams, 0, len(records))
 	for _, raw := range records {
 		rec, err := ValidateTokenUsageRecord(raw, now)
 		if err != nil {
 			return 0, err
 		}
-		batch.Queue(`
-			INSERT INTO token_usage_ledger (
-				request_id, tenant_id, provider_id, model,
-				input_tokens, output_tokens, cost_micros, estimated, usage_date
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::date)
-			ON CONFLICT (request_id) DO NOTHING
-		`,
-			rec.RequestID,
-			rec.TenantID,
-			rec.ProviderID,
-			rec.Model,
-			rec.InputTokens,
-			rec.OutputTokens,
-			rec.CostMicros,
-			rec.Estimated,
-			rec.UsageDate,
-		)
+		params = append(params, db.InsertTokenUsageBatchParams{
+			RequestID:    rec.RequestID,
+			TenantID:     rec.TenantID,
+			ProviderID:   rec.ProviderID,
+			Model:        rec.Model,
+			InputTokens:  rec.InputTokens,
+			OutputTokens: rec.OutputTokens,
+			CostMicros:   rec.CostMicros,
+			Estimated:    rec.Estimated,
+			UsageDate:    rec.UsageDate,
+		})
 	}
 
-	br := s.pool.SendBatch(ctx, batch)
+	var batchErr error
 	inserted := 0
-	for i := 0; i < len(records); i++ {
-		tag, err := br.Exec()
-		if err != nil {
-			_ = br.Close()
-			return 0, fmt.Errorf("insert token usage batch: %w", err)
+	results := s.queries.InsertTokenUsageBatch(ctx, params)
+	results.QueryRow(func(_ int, _ string, err error) {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return
 		}
-		inserted += int(tag.RowsAffected())
-	}
-	if err := br.Close(); err != nil {
+		if err != nil {
+			if batchErr == nil {
+				batchErr = fmt.Errorf("insert token usage batch: %w", err)
+			}
+			return
+		}
+		inserted++
+	})
+	if err := results.Close(); err != nil && batchErr == nil {
 		return 0, fmt.Errorf("close token usage batch: %w", err)
+	}
+	if batchErr != nil {
+		return 0, batchErr
 	}
 	return inserted, nil
 }
@@ -226,38 +231,31 @@ func (s *PostgresStore) QueryTokenUsageSummary(ctx context.Context, filter Token
 	fromDate := filter.From.UTC().Format("2006-01-02")
 	toDate := filter.To.UTC().Format("2006-01-02")
 
-	dateRows, err := s.pool.Query(ctx, `
-		SELECT
-			TO_CHAR(usage_date, 'YYYY-MM-DD') AS day,
-			COALESCE(SUM(input_tokens), 0)::bigint,
-			COALESCE(SUM(output_tokens), 0)::bigint,
-			COALESCE(SUM(cost_micros), 0)::bigint,
-			COUNT(*)::bigint
-		FROM token_usage_ledger
-		WHERE ($1 = '' OR tenant_id = $1)
-		  AND usage_date >= $2::date
-		  AND usage_date <= $3::date
-		GROUP BY usage_date
-		ORDER BY usage_date ASC
-	`, tenantID, fromDate, toDate)
+	dateRows, err := s.queries.AggregateTokenUsageByDate(ctx, db.AggregateTokenUsageByDateParams{
+		TenantID: tenantID,
+		FromDate: fromDate,
+		ToDate:   toDate,
+	})
 	if err != nil {
 		return TokenUsageSummary{}, fmt.Errorf("query token usage by date: %w", err)
 	}
-	defer dateRows.Close()
 
 	summary := TokenUsageSummary{
 		TenantID: tenantID,
 		From:     fromDate,
 		To:       toDate,
-		ByDate:   make([]TokenUsageDateBreakdown, 0),
+		ByDate:   make([]TokenUsageDateBreakdown, 0, len(dateRows)),
 		ByModel:  make([]TokenUsageModelBreakdown, 0),
 	}
-	for dateRows.Next() {
-		var row TokenUsageDateBreakdown
-		if err := dateRows.Scan(&row.Date, &row.InputTokens, &row.OutputTokens, &row.CostMicros, &row.RequestCount); err != nil {
-			return TokenUsageSummary{}, fmt.Errorf("scan token usage date row: %w", err)
+	for _, r := range dateRows {
+		row := TokenUsageDateBreakdown{
+			Date:         r.Day,
+			InputTokens:  r.InputTokens,
+			OutputTokens: r.OutputTokens,
+			TotalTokens:  r.InputTokens + r.OutputTokens,
+			CostMicros:   r.CostMicros,
+			RequestCount: r.RequestCount,
 		}
-		row.TotalTokens = row.InputTokens + row.OutputTokens
 		summary.InputTokens += row.InputTokens
 		summary.OutputTokens += row.OutputTokens
 		summary.TotalTokens += row.TotalTokens
@@ -265,39 +263,26 @@ func (s *PostgresStore) QueryTokenUsageSummary(ctx context.Context, filter Token
 		summary.RequestCount += row.RequestCount
 		summary.ByDate = append(summary.ByDate, row)
 	}
-	if err := dateRows.Err(); err != nil {
-		return TokenUsageSummary{}, err
-	}
 
-	modelRows, err := s.pool.Query(ctx, `
-		SELECT
-			provider_id,
-			model,
-			COALESCE(SUM(input_tokens), 0)::bigint,
-			COALESCE(SUM(output_tokens), 0)::bigint,
-			COALESCE(SUM(cost_micros), 0)::bigint,
-			COUNT(*)::bigint
-		FROM token_usage_ledger
-		WHERE ($1 = '' OR tenant_id = $1)
-		  AND usage_date >= $2::date
-		  AND usage_date <= $3::date
-		GROUP BY provider_id, model
-		ORDER BY SUM(cost_micros) DESC, (SUM(input_tokens) + SUM(output_tokens)) DESC, provider_id ASC, model ASC
-	`, tenantID, fromDate, toDate)
+	modelRows, err := s.queries.AggregateTokenUsageByModel(ctx, db.AggregateTokenUsageByModelParams{
+		TenantID: tenantID,
+		FromDate: fromDate,
+		ToDate:   toDate,
+	})
 	if err != nil {
 		return TokenUsageSummary{}, fmt.Errorf("query token usage by model: %w", err)
 	}
-	defer modelRows.Close()
-	for modelRows.Next() {
-		var row TokenUsageModelBreakdown
-		if err := modelRows.Scan(&row.ProviderID, &row.Model, &row.InputTokens, &row.OutputTokens, &row.CostMicros, &row.RequestCount); err != nil {
-			return TokenUsageSummary{}, fmt.Errorf("scan token usage model row: %w", err)
+	for _, r := range modelRows {
+		row := TokenUsageModelBreakdown{
+			ProviderID:   r.ProviderID,
+			Model:        r.Model,
+			InputTokens:  r.InputTokens,
+			OutputTokens: r.OutputTokens,
+			TotalTokens:  r.InputTokens + r.OutputTokens,
+			CostMicros:   r.CostMicros,
+			RequestCount: r.RequestCount,
 		}
-		row.TotalTokens = row.InputTokens + row.OutputTokens
 		summary.ByModel = append(summary.ByModel, row)
-	}
-	if err := modelRows.Err(); err != nil {
-		return TokenUsageSummary{}, err
 	}
 	return summary, nil
 }

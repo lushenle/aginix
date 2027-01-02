@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,9 +17,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 
 	"aginix/web-console/internal/auth"
 	"aginix/web-console/internal/config"
@@ -94,35 +90,30 @@ type Handler struct {
 	originAllow        map[string]struct{}
 }
 
-// NewRouterController builds the hardened Web Console BFF Gin router.
+// RouterOption configures optional upstream dependencies on the Web Console BFF router.
+type RouterOption func(*Handler)
+
+// WithGateway attaches an optional search-gateway client to the BFF router.
+func WithGateway(gateway proxy.GatewayClient) RouterOption {
+	return func(h *Handler) {
+		h.gateway = gateway
+	}
+}
+
+// WithPrometheus attaches an optional cluster Prometheus client to the BFF router.
+func WithPrometheus(prometheus metrics.PrometheusClient) RouterOption {
+	return func(h *Handler) {
+		h.prometheus = prometheus
+	}
+}
+
+// NewRouterController builds the hardened Web Console BFF Gin router with optional upstream clients.
 func NewRouterController(
 	cfg config.Config,
 	aginix proxy.AginixClient,
 	logger *slog.Logger,
 	webFS fs.FS,
-) (*RouterController, error) {
-	return NewRouterControllerWithGateway(cfg, aginix, nil, logger, webFS)
-}
-
-// NewRouterControllerWithGateway builds the Web Console BFF router with an optional search-gateway client.
-func NewRouterControllerWithGateway(
-	cfg config.Config,
-	aginix proxy.AginixClient,
-	gateway proxy.GatewayClient,
-	logger *slog.Logger,
-	webFS fs.FS,
-) (*RouterController, error) {
-	return NewRouterControllerWithUpstreams(cfg, aginix, gateway, nil, logger, webFS)
-}
-
-// NewRouterControllerWithUpstreams builds the Web Console BFF router with optional gateway and Prometheus clients.
-func NewRouterControllerWithUpstreams(
-	cfg config.Config,
-	aginix proxy.AginixClient,
-	gateway proxy.GatewayClient,
-	prometheus metrics.PrometheusClient,
-	logger *slog.Logger,
-	webFS fs.FS,
+	opts ...RouterOption,
 ) (*RouterController, error) {
 	gin.SetMode(gin.ReleaseMode)
 	if logger == nil {
@@ -151,8 +142,6 @@ func NewRouterControllerWithUpstreams(
 	h := &Handler{
 		cfg:                cfg,
 		aginix:             aginix,
-		gateway:            gateway,
-		prometheus:         prometheus,
 		protector:          protector,
 		selectionProtector: selectionProtector,
 		logger:             logger,
@@ -162,7 +151,39 @@ func NewRouterControllerWithUpstreams(
 		nowFunc:            time.Now,
 		originAllow:        originAllow,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
 
+	return &RouterController{Engine: h.setupRouter(), handler: h}, nil
+}
+
+// NewRouterControllerWithGateway builds the Web Console BFF router with an optional search-gateway client.
+func NewRouterControllerWithGateway(
+	cfg config.Config,
+	aginix proxy.AginixClient,
+	gateway proxy.GatewayClient,
+	logger *slog.Logger,
+	webFS fs.FS,
+) (*RouterController, error) {
+	return NewRouterController(cfg, aginix, logger, webFS, WithGateway(gateway))
+}
+
+// NewRouterControllerWithUpstreams builds the Web Console BFF router with optional gateway and Prometheus clients.
+func NewRouterControllerWithUpstreams(
+	cfg config.Config,
+	aginix proxy.AginixClient,
+	gateway proxy.GatewayClient,
+	prometheus metrics.PrometheusClient,
+	logger *slog.Logger,
+	webFS fs.FS,
+) (*RouterController, error) {
+	return NewRouterController(cfg, aginix, logger, webFS, WithGateway(gateway), WithPrometheus(prometheus))
+}
+
+func (h *Handler) setupRouter() *gin.Engine {
 	engine := gin.New()
 	engine.Use(h.securityHeadersMiddleware())
 	engine.Use(h.accessLogMiddleware())
@@ -175,6 +196,16 @@ func NewRouterControllerWithUpstreams(
 	engine.GET("/readyz", h.handleReadyz)
 	engine.GET("/metrics", h.handleMetrics)
 
+	h.registerOAuthRoutes(engine)
+	h.registerAPIRoutes(engine)
+	h.registerAPIV1AliasRoutes(engine)
+
+	// SPA static assets and client-side routing fallback.
+	engine.NoRoute(h.handleSPA)
+	return engine
+}
+
+func (h *Handler) registerOAuthRoutes(engine *gin.Engine) {
 	// Shared-domain OAuth routes (preserving aginix_oauth_binding Path=/auth/github/callback).
 	oauthGroup := engine.Group("/auth/github")
 	oauthGroup.Use(h.concurrencyMiddleware())
@@ -186,84 +217,107 @@ func NewRouterControllerWithUpstreams(
 	oidcGroup.Use(h.concurrencyMiddleware())
 	oidcGroup.GET("/:provider/start", h.handleOidcStart)
 	oidcGroup.GET("/:provider/callback", h.handleOidcCallback)
+}
 
+func (h *Handler) registerAPIRoutes(engine *gin.Engine) {
 	// Console BFF API routes.
 	apiGroup := engine.Group("/api")
 	apiGroup.Use(h.concurrencyMiddleware())
 	apiGroup.Use(h.csrfMiddleware())
-	apiGroup.GET("/auth/config", h.handleAuthConfig)
-	apiGroup.GET("/auth/me", h.handleAuthMe)
-	apiGroup.GET("/auth/tenant-selection", h.handleGetTenantSelection)
-	apiGroup.POST("/auth/select-tenant", h.handleSelectTenant)
-	apiGroup.POST("/auth/switch-tenant", h.handleSwitchTenant)
-	apiGroup.POST("/auth/dev-session", h.handleDevSessionLogin)
-	apiGroup.POST("/auth/logout", h.handleLogout)
-	apiGroup.POST("/search", h.handleSearch)
-	apiGroup.POST("/search/stream", h.handleSearchStream)
-	apiGroup.GET("/kb/documents", h.handleKBListDocuments)
-	apiGroup.GET("/kb/documents/:id", h.handleKBGetDocument)
-	apiGroup.GET("/kb/documents/:id/chunks", h.handleKBListDocumentChunks)
-	apiGroup.POST("/kb/documents", h.handleKBUpsertDocuments)
-	apiGroup.POST("/kb/upload", h.handleKBUploadDocument)
-	apiGroup.DELETE("/kb/documents/:id", h.handleKBDeleteDocument)
-	apiGroup.GET("/kb/stats", h.handleKBStats)
+
+	authGroup := apiGroup.Group("/auth")
+	authGroup.GET("/config", h.handleAuthConfig)
+	authGroup.GET("/me", h.handleAuthMe)
+	authGroup.GET("/tenant-selection", h.handleGetTenantSelection)
+	authGroup.POST("/select-tenant", h.handleSelectTenant)
+	authGroup.POST("/switch-tenant", h.handleSwitchTenant)
+	authGroup.POST("/dev-session", h.handleDevSessionLogin)
+	authGroup.POST("/logout", h.handleLogout)
+
+	searchGroup := apiGroup.Group("/search")
+	searchGroup.POST("", h.handleSearch)
+	searchGroup.POST("/stream", h.handleSearchStream)
+
+	kbGroup := apiGroup.Group("/kb")
+	kbGroup.GET("/documents", h.handleKBListDocuments)
+	kbGroup.GET("/documents/:id", h.handleKBGetDocument)
+	kbGroup.GET("/documents/:id/chunks", h.handleKBListDocumentChunks)
+	kbGroup.POST("/documents", h.handleKBUpsertDocuments)
+	kbGroup.POST("/upload", h.handleKBUploadDocument)
+	kbGroup.DELETE("/documents/:id", h.handleKBDeleteDocument)
+	kbGroup.GET("/stats", h.handleKBStats)
+
 	apiGroup.GET("/audit/events", h.handleAuditEvents)
-	apiGroup.GET("/quota/status", h.handleQuotaStatus)
-	apiGroup.GET("/quota/usage", h.handleQuotaUsage)
-	apiGroup.GET("/ops/overview", h.handleOpsOverview)
-	apiGroup.GET("/ops/config", h.handleOpsConfig)
-	apiGroup.GET("/ops/revoke-dead-letters", h.handleOpsListRevokeDeadLetters)
-	apiGroup.POST("/ops/revoke-dead-letters/:record_id/replay", h.handleOpsReplayRevokeDeadLetter)
-	apiGroup.DELETE("/ops/revoke-dead-letters/:record_id", h.handleOpsPurgeRevokeDeadLetter)
-	apiGroup.POST("/eval/fingerprints", h.handleEvalFingerprints)
-	apiGroup.POST("/eval/compare", h.handleEvalCompare)
-	apiGroup.GET("/eval/datasets", h.handleListEvalDatasets)
-	apiGroup.PUT("/eval/datasets/:dataset_id", h.handleUpsertEvalDataset)
-	apiGroup.DELETE("/eval/datasets/:dataset_id", h.handleDeleteEvalDataset)
-	apiGroup.GET("/eval/runs", h.handleListEvalRuns)
-	apiGroup.GET("/eval/runs/:run_id", h.handleGetEvalRun)
-	apiGroup.POST("/eval/runs", h.handleCreateEvalRun)
-	apiGroup.DELETE("/eval/runs/:run_id", h.handleDeleteEvalRun)
-	apiGroup.GET("/traces", h.handleListTraces)
-	apiGroup.GET("/traces/:trace_id", h.handleGetTrace)
 
+	quotaGroup := apiGroup.Group("/quota")
+	quotaGroup.GET("/status", h.handleQuotaStatus)
+	quotaGroup.GET("/usage", h.handleQuotaUsage)
+
+	opsGroup := apiGroup.Group("/ops")
+	opsGroup.GET("/overview", h.handleOpsOverview)
+	opsGroup.GET("/config", h.handleOpsConfig)
+	opsGroup.GET("/revoke-dead-letters", h.handleOpsListRevokeDeadLetters)
+	opsGroup.POST("/revoke-dead-letters/:record_id/replay", h.handleOpsReplayRevokeDeadLetter)
+	opsGroup.DELETE("/revoke-dead-letters/:record_id", h.handleOpsPurgeRevokeDeadLetter)
+
+	evalGroup := apiGroup.Group("/eval")
+	evalGroup.POST("/fingerprints", h.handleEvalFingerprints)
+	evalGroup.POST("/compare", h.handleEvalCompare)
+	evalGroup.GET("/datasets", h.handleListEvalDatasets)
+	evalGroup.PUT("/datasets/:dataset_id", h.handleUpsertEvalDataset)
+	evalGroup.DELETE("/datasets/:dataset_id", h.handleDeleteEvalDataset)
+	evalGroup.GET("/runs", h.handleListEvalRuns)
+	evalGroup.GET("/runs/:run_id", h.handleGetEvalRun)
+	evalGroup.POST("/runs", h.handleCreateEvalRun)
+	evalGroup.DELETE("/runs/:run_id", h.handleDeleteEvalRun)
+
+	tracesGroup := apiGroup.Group("/traces")
+	tracesGroup.GET("", h.handleListTraces)
+	tracesGroup.GET("/:trace_id", h.handleGetTrace)
+
+	h.registerAdminRoutes(apiGroup.Group("/admin"))
+}
+
+func (h *Handler) registerAdminRoutes(adminGroup *gin.RouterGroup) {
 	// Control-plane tenant, policy, prompt-profile, model-probe, and embedding-job admin APIs.
-	apiGroup.GET("/admin/tenants", h.handleAdminListTenants)
-	apiGroup.POST("/admin/tenants", h.handleAdminUpsertTenant)
-	apiGroup.PATCH("/admin/tenants/:tenant_id", h.handleAdminUpsertTenant)
-	apiGroup.GET("/admin/org-mappings", h.handleAdminListOrgMappings)
-	apiGroup.PUT("/admin/org-mappings", h.handleAdminReplaceOrgMappings)
-	apiGroup.GET("/admin/policies/:tenant_id", h.handleAdminGetTenantPolicy)
-	apiGroup.PUT("/admin/policies/:tenant_id", h.handleAdminUpsertTenantPolicy)
-	apiGroup.GET("/admin/revisions", h.handleAdminListRevisions)
-	apiGroup.GET("/admin/revisions/:revision", h.handleAdminGetRevision)
-	apiGroup.POST("/admin/revisions/:revision/rollback", h.handleAdminRollbackRevision)
-	apiGroup.POST("/admin/control-plane/sync", h.handleAdminControlPlaneSync)
-	apiGroup.GET("/admin/models", h.handleAdminModels)
-	apiGroup.GET("/admin/model-pricing", h.handleAdminListModelPricing)
-	apiGroup.PUT("/admin/model-pricing", h.handleAdminUpsertModelPricing)
-	apiGroup.GET("/admin/model-providers", h.handleAdminListDynamicModelProviders)
-	apiGroup.PUT("/admin/model-providers/:provider_id", h.handleAdminUpsertDynamicModelProvider)
-	apiGroup.DELETE("/admin/model-providers/:provider_id", h.handleAdminDeleteDynamicModelProvider)
-	apiGroup.GET("/admin/oidc-providers", h.handleAdminListDynamicOidcProviders)
-	apiGroup.PUT("/admin/oidc-providers/:provider_id", h.handleAdminUpsertDynamicOidcProvider)
-	apiGroup.DELETE("/admin/oidc-providers/:provider_id", h.handleAdminDeleteDynamicOidcProvider)
-	apiGroup.GET("/admin/observability", h.handleAdminGetObservability)
-	apiGroup.PUT("/admin/observability", h.handleAdminUpsertObservability)
-	apiGroup.POST("/admin/models/chat/:provider_id/probe", h.handleAdminChatModelProbe)
-	apiGroup.POST("/admin/models/embedding/probe", h.handleAdminEmbeddingProbe)
-	apiGroup.POST("/admin/reranker/probe", h.handleAdminRerankerProbe)
-	apiGroup.GET("/admin/prompt-profiles", h.handleAdminListPromptProfiles)
-	apiGroup.PUT("/admin/prompt-profiles/:profile_id", h.handleAdminUpsertPromptProfile)
-	apiGroup.DELETE("/admin/prompt-profiles/:profile_id", h.handleAdminDeletePromptProfile)
-	apiGroup.GET("/admin/embeddings/jobs", h.handleAdminListEmbeddingJobs)
-	apiGroup.POST("/admin/embeddings/jobs", h.handleAdminCreateEmbeddingJob)
-	apiGroup.POST("/admin/embeddings/jobs/:job_id/cancel", h.handleAdminCancelEmbeddingJob)
-	apiGroup.GET("/admin/api-keys", h.handleAdminListAPIKeys)
-	apiGroup.POST("/admin/api-keys", h.handleAdminCreateAPIKey)
-	apiGroup.POST("/admin/api-keys/:key_id/rotate", h.handleAdminRotateAPIKey)
-	apiGroup.POST("/admin/api-keys/:key_id/revoke", h.handleAdminRevokeAPIKey)
+	adminGroup.GET("/tenants", h.handleAdminListTenants)
+	adminGroup.POST("/tenants", h.handleAdminUpsertTenant)
+	adminGroup.PATCH("/tenants/:tenant_id", h.handleAdminUpsertTenant)
+	adminGroup.GET("/org-mappings", h.handleAdminListOrgMappings)
+	adminGroup.PUT("/org-mappings", h.handleAdminReplaceOrgMappings)
+	adminGroup.GET("/policies/:tenant_id", h.handleAdminGetTenantPolicy)
+	adminGroup.PUT("/policies/:tenant_id", h.handleAdminUpsertTenantPolicy)
+	adminGroup.GET("/revisions", h.handleAdminListRevisions)
+	adminGroup.GET("/revisions/:revision", h.handleAdminGetRevision)
+	adminGroup.POST("/revisions/:revision/rollback", h.handleAdminRollbackRevision)
+	adminGroup.POST("/control-plane/sync", h.handleAdminControlPlaneSync)
+	adminGroup.GET("/models", h.handleAdminModels)
+	adminGroup.GET("/model-pricing", h.handleAdminListModelPricing)
+	adminGroup.PUT("/model-pricing", h.handleAdminUpsertModelPricing)
+	adminGroup.GET("/model-providers", h.handleAdminListDynamicModelProviders)
+	adminGroup.PUT("/model-providers/:provider_id", h.handleAdminUpsertDynamicModelProvider)
+	adminGroup.DELETE("/model-providers/:provider_id", h.handleAdminDeleteDynamicModelProvider)
+	adminGroup.GET("/oidc-providers", h.handleAdminListDynamicOidcProviders)
+	adminGroup.PUT("/oidc-providers/:provider_id", h.handleAdminUpsertDynamicOidcProvider)
+	adminGroup.DELETE("/oidc-providers/:provider_id", h.handleAdminDeleteDynamicOidcProvider)
+	adminGroup.GET("/observability", h.handleAdminGetObservability)
+	adminGroup.PUT("/observability", h.handleAdminUpsertObservability)
+	adminGroup.POST("/models/chat/:provider_id/probe", h.handleAdminChatModelProbe)
+	adminGroup.POST("/models/embedding/probe", h.handleAdminEmbeddingProbe)
+	adminGroup.POST("/reranker/probe", h.handleAdminRerankerProbe)
+	adminGroup.GET("/prompt-profiles", h.handleAdminListPromptProfiles)
+	adminGroup.PUT("/prompt-profiles/:profile_id", h.handleAdminUpsertPromptProfile)
+	adminGroup.DELETE("/prompt-profiles/:profile_id", h.handleAdminDeletePromptProfile)
+	adminGroup.GET("/embeddings/jobs", h.handleAdminListEmbeddingJobs)
+	adminGroup.POST("/embeddings/jobs", h.handleAdminCreateEmbeddingJob)
+	adminGroup.POST("/embeddings/jobs/:job_id/cancel", h.handleAdminCancelEmbeddingJob)
+	adminGroup.GET("/api-keys", h.handleAdminListAPIKeys)
+	adminGroup.POST("/api-keys", h.handleAdminCreateAPIKey)
+	adminGroup.POST("/api-keys/:key_id/rotate", h.handleAdminRotateAPIKey)
+	adminGroup.POST("/api-keys/:key_id/revoke", h.handleAdminRevokeAPIKey)
+}
 
+func (h *Handler) registerAPIV1AliasRoutes(engine *gin.Engine) {
 	// Versioned /api/v1 aliases for M1/M2/M3 contract compatibility.
 	apiV1Group := engine.Group("/api/v1")
 	apiV1Group.Use(h.concurrencyMiddleware())
@@ -278,183 +332,6 @@ func NewRouterControllerWithUpstreams(
 	apiV1Group.POST("/admin/api-keys", h.handleAdminCreateAPIKey)
 	apiV1Group.POST("/admin/api-keys/:key_id/rotate", h.handleAdminRotateAPIKey)
 	apiV1Group.POST("/admin/api-keys/:key_id/revoke", h.handleAdminRevokeAPIKey)
-
-	// SPA static assets and client-side routing fallback.
-	engine.NoRoute(h.handleSPA)
-
-	return &RouterController{Engine: engine, handler: h}, nil
-}
-
-func (h *Handler) securityHeadersMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		c.Header("X-Content-Type-Options", "nosniff")
-		c.Header("X-Frame-Options", "DENY")
-		c.Header("Referrer-Policy", "no-referrer")
-		c.Header(
-			"Content-Security-Policy",
-			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-		)
-		c.Next()
-	}
-}
-
-func (h *Handler) accessLogMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		started := time.Now()
-		reqID := resolveCorrelationID(c.GetHeader("X-Request-Id"), "req")
-		ctx, invalidTP := telemetry.ExtractW3CContext(c.Request.Context(), c.Request.Header)
-		routeGroup := classifySpanRoute(c.FullPath(), c.Request.URL.Path)
-		var span trace.Span
-		if h.telemetry != nil {
-			ctx, span = h.telemetry.Tracer().Start(
-				ctx,
-				"web-console.http."+routeGroup,
-				trace.WithSpanKind(trace.SpanKindServer),
-				trace.WithAttributes(
-					attribute.String("http.method", c.Request.Method),
-					attribute.String("http.route", routeGroup),
-					attribute.String("aginix.request_id", reqID),
-				),
-			)
-			if invalidTP {
-				span.SetAttributes(attribute.Bool("aginix.invalid_traceparent", true))
-			}
-			defer func() {
-				st := c.Writer.Status()
-				span.SetAttributes(attribute.Int("http.status_code", st))
-				if tfp, exists := c.Get("tenant_fp"); exists {
-					if s, ok := tfp.(string); ok && s != "" {
-						span.SetAttributes(attribute.String("aginix.tenant_fp", s))
-					}
-				}
-				if st >= 400 {
-					span.SetStatus(codes.Error, http.StatusText(st))
-				}
-				span.End()
-			}()
-		}
-		c.Request = c.Request.WithContext(ctx)
-		traceID := ""
-		spanID := ""
-		if sc := trace.SpanFromContext(ctx).SpanContext(); sc.IsValid() {
-			traceID = sc.TraceID().String()
-			spanID = sc.SpanID().String()
-		}
-		if traceID == "" {
-			if rawTID := strings.ToLower(strings.TrimSpace(c.GetHeader("X-Trace-Id"))); telemetry.IsValidW3CHexID(rawTID, 32) {
-				traceID = rawTID
-			} else {
-				traceID = telemetry.GenerateW3CTraceID()
-			}
-		}
-		c.Set("request_id", reqID)
-		c.Set("trace_id", traceID)
-		c.Header("X-Request-Id", reqID)
-		c.Header("X-Trace-Id", traceID)
-		telemetry.InjectHeaders(ctx, c.Writer.Header())
-		h.bffMetrics.IncRequest()
-
-		c.Next()
-
-		elapsed := time.Since(started)
-		h.bffMetrics.ObserveHTTPRequestWithTrace(c.FullPath(), c.Request.URL.Path, c.Writer.Status(), elapsed, traceID)
-		h.logger.Info(
-			"http_request",
-			"method", c.Request.Method,
-			"path", c.Request.URL.Path,
-			"status", c.Writer.Status(),
-			"latency_ms", elapsed.Milliseconds(),
-			"request_id", reqID,
-			"trace_id", traceID,
-			"span_id", spanID,
-		)
-	}
-}
-
-func classifySpanRoute(fullPath, rawPath string) string {
-	switch {
-	case fullPath == "/healthz":
-		return "healthz"
-	case fullPath == "/readyz":
-		return "readyz"
-	case fullPath == "/metrics":
-		return "metrics"
-	case strings.HasPrefix(fullPath, "/api/auth/") || strings.HasPrefix(fullPath, "/api/v1/auth/") || strings.HasPrefix(fullPath, "/auth/"):
-		return "auth"
-	case strings.HasPrefix(fullPath, "/api/search") || strings.HasPrefix(fullPath, "/api/v1/search"):
-		return "search"
-	case strings.HasPrefix(fullPath, "/api/kb") || strings.HasPrefix(fullPath, "/api/v1/kb"):
-		return "kb"
-	case strings.HasPrefix(fullPath, "/api/audit"):
-		return "audit"
-	case strings.HasPrefix(fullPath, "/api/quota") || strings.HasPrefix(fullPath, "/api/v1/quota"):
-		return "quota"
-	case strings.HasPrefix(fullPath, "/api/ops"):
-		return "ops"
-	case strings.HasPrefix(fullPath, "/api/eval"):
-		return "eval"
-	case strings.HasPrefix(fullPath, "/api/admin") || strings.HasPrefix(fullPath, "/api/v1/admin"):
-		return "admin"
-	case strings.HasPrefix(fullPath, "/api/traces"):
-		return "traces"
-	case fullPath == "" && !strings.HasPrefix(rawPath, "/api/") && !strings.HasPrefix(rawPath, "/auth/"):
-		return "spa"
-	default:
-		return "other"
-	}
-}
-
-func (h *Handler) concurrencyMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		select {
-		case h.semaphore <- struct{}{}:
-			h.bffMetrics.IncInFlight()
-			defer func() {
-				h.bffMetrics.DecInFlight()
-				<-h.semaphore
-			}()
-			c.Next()
-		default:
-			c.Header("Cache-Control", "no-store")
-			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "service_busy"})
-		}
-	}
-}
-
-func (h *Handler) csrfMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		switch c.Request.Method {
-		case http.MethodGet, http.MethodHead, http.MethodOptions:
-			c.Next()
-			return
-		}
-		origin := strings.TrimSpace(c.GetHeader("Origin"))
-		if origin == "" {
-			c.Header("Cache-Control", "no-store")
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "csrf_origin_required"})
-			return
-		}
-		if _, ok := h.originAllow[origin]; !ok {
-			c.Header("Cache-Control", "no-store")
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "csrf_origin_forbidden"})
-			return
-		}
-		if secFetch := strings.TrimSpace(c.GetHeader("Sec-Fetch-Site")); secFetch != "" &&
-			secFetch != "same-origin" && secFetch != "none" {
-			c.Header("Cache-Control", "no-store")
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "csrf_cross_site_forbidden"})
-			return
-		}
-		cookieToken, err := c.Cookie(h.cfg.Auth.CSRFCookieName)
-		headerToken := strings.TrimSpace(c.GetHeader(csrfHeaderName))
-		if err != nil || cookieToken == "" || headerToken == "" ||
-			subtle.ConstantTimeCompare([]byte(cookieToken), []byte(headerToken)) != 1 {
-			c.Header("Cache-Control", "no-store")
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "csrf_token_mismatch"})
-			return
-		}
-		c.Next()
-	}
 }
 
 func (h *Handler) handleHealthz(c *gin.Context) {

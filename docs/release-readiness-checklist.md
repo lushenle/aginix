@@ -21,6 +21,7 @@ gate and must pass all of the following on the exact revision proposed for revie
 | Static analysis | Clippy has no denied warning | `CARGO_NET_OFFLINE=true cargo clippy --all-targets --all-features -- -D warnings` |
 | Release compilation | Optimized artifact compiles from the locked graph | `CARGO_NET_OFFLINE=true cargo build --release` |
 | Diff hygiene | No whitespace or patch corruption | `git diff --check` |
+| Go Search Gateway `sqlc` drift check | `sqlc@v1.32.0` regeneration produces zero modified, deleted, or untracked files under `internal/store/db` | `cd services/search-gateway && sqlc generate && test -z "$(git status --porcelain internal/store/db)"` |
 | Go Search Gateway & deploy checks | Formatting, `go vet`, race tests, build, `--check-config`, and `bash -n deploy/docker/*.sh` pass | `cd services/search-gateway && gofmt -l . && go vet ./... && go test -race ./... && go build ./cmd/search-gateway` |
 | Web Console BFF & SPA checks | BFF formatting/vet/race tests/build and SPA unit tests/typecheck/build pass | `cd services/web-console/bff && go vet ./... && go test -race ./...` & `cd services/web-console/web && npm test && npm run build` |
 | Kubernetes manifest rendering | Base, overlays, standalone `db-migrate` job, and addons render cleanly | `kubectl kustomize deploy/k8s/{base,overlays/staging,overlays/prod,jobs/db-migrate,addons/*}` |

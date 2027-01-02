@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"aginix/search-gateway/internal/store/db"
 )
@@ -378,7 +380,7 @@ func clampText(s string, max int) string {
 
 func insertControlPlaneAuditAndRevision(
 	ctx context.Context,
-	tx pgx.Tx,
+	qtx *db.Queries,
 	kind, targetID, operation string,
 	payload any,
 	actor ControlPlaneActor,
@@ -404,32 +406,37 @@ func insertControlPlaneAuditAndRevision(
 	if summary == "" {
 		summary = operation + ":" + targetID
 	}
-	var tenantFP any
+	var tenantFP pgtype.Text
 	if strings.TrimSpace(actor.TenantFP) != "" {
-		tenantFP = clampText(actor.TenantFP, maxAuditFieldBytes)
+		tenantFP = pgtype.Text{String: clampText(actor.TenantFP, maxAuditFieldBytes), Valid: true}
 	}
-	var policyVer any
+	var policyVer pgtype.Text
 	if strings.TrimSpace(actor.PolicyVersion) != "" {
-		policyVer = clampText(actor.PolicyVersion, maxAuditFieldBytes)
+		policyVer = pgtype.Text{String: clampText(actor.PolicyVersion, maxAuditFieldBytes), Valid: true}
 	}
 
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO audit_events (
-			event_id, kind, outcome, request_id, trace_id,
-			tenant_fingerprint, subject_fingerprint, policy_version,
-			operation, reason
-		) VALUES ($1, 'mutation', 'succeeded', $2, $3, $4, $5, $6, $7, $8)
-	`, auditID, reqID, traceID, tenantFP, subFP, policyVer, clampText(operation, maxAuditFieldBytes), summary); err != nil {
+	if err := qtx.InsertControlPlaneAuditEvent(ctx, db.InsertControlPlaneAuditEventParams{
+		EventID:            auditID,
+		RequestID:          reqID,
+		TraceID:            traceID,
+		TenantFingerprint:  tenantFP,
+		SubjectFingerprint: subFP,
+		PolicyVersion:      policyVer,
+		Operation:          clampText(operation, maxAuditFieldBytes),
+		Reason:             summary,
+	}); err != nil {
 		return 0, "", fmt.Errorf("insert control plane audit event: %w", err)
 	}
 
-	var rev int64
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO control_plane_revisions (
-			kind, target_id, payload_json, change_summary, actor_subject_fp, audit_event_id
-		) VALUES ($1, $2, $3::jsonb, $4, $5, $6)
-		RETURNING revision
-	`, kind, targetID, string(encoded), summary, subFP, auditID).Scan(&rev); err != nil {
+	rev, err := qtx.InsertControlPlaneRevision(ctx, db.InsertControlPlaneRevisionParams{
+		Kind:           kind,
+		TargetID:       targetID,
+		PayloadJson:    encoded,
+		ChangeSummary:  summary,
+		ActorSubjectFp: subFP,
+		AuditEventID:   auditID,
+	})
+	if err != nil {
 		return 0, "", fmt.Errorf("insert control plane revision: %w", err)
 	}
 	return rev, auditID, nil
@@ -437,8 +444,8 @@ func insertControlPlaneAuditAndRevision(
 
 // GetControlPlaneSnapshot returns the full control-plane state if newer than sinceRevision.
 func (s *PostgresStore) GetControlPlaneSnapshot(ctx context.Context, sinceRevision int64) (*ControlPlaneSnapshot, bool, error) {
-	var latestRev int64
-	if err := s.pool.QueryRow(ctx, `SELECT COALESCE(MAX(revision), 0) FROM control_plane_revisions`).Scan(&latestRev); err != nil {
+	latestRev, err := s.queries.GetLatestControlPlaneRevision(ctx)
+	if err != nil {
 		return nil, false, fmt.Errorf("query latest revision: %w", err)
 	}
 	if sinceRevision > 0 && latestRev == sinceRevision {
@@ -508,24 +515,21 @@ func (s *PostgresStore) GetControlPlaneSnapshot(ctx context.Context, sinceRevisi
 
 // ListTenants returns all registered tenants ordered by tenant_id.
 func (s *PostgresStore) ListTenants(ctx context.Context) ([]TenantRecord, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT tenant_id, display_name, status, revision, updated_at
-		FROM tenants
-		ORDER BY tenant_id ASC
-	`)
+	rows, err := s.queries.ListTenants(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list tenants: %w", err)
 	}
-	defer rows.Close()
-	out := make([]TenantRecord, 0)
-	for rows.Next() {
-		var r TenantRecord
-		if err := rows.Scan(&r.TenantID, &r.DisplayName, &r.Status, &r.Revision, &r.UpdatedAt); err != nil {
-			return nil, fmt.Errorf("scan tenant: %w", err)
-		}
-		out = append(out, r)
+	out := make([]TenantRecord, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, TenantRecord{
+			TenantID:    r.TenantID,
+			DisplayName: r.DisplayName,
+			Status:      r.Status,
+			Revision:    r.Revision,
+			UpdatedAt:   r.UpdatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // UpsertTenant creates or updates a tenant record with optional optimistic CAS and mandatory audit.
@@ -542,52 +546,53 @@ func (s *PostgresStore) UpsertTenant(ctx context.Context, rec TenantRecord, expe
 		return TenantRecord{}, 0, fmt.Errorf("%w: status must be active or suspended", ErrInvalidControlPlaneInput)
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return TenantRecord{}, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var currentRev int64
-	err = tx.QueryRow(ctx, `SELECT revision FROM tenants WHERE tenant_id = $1 FOR UPDATE`, rec.TenantID).Scan(&currentRev)
-	exists := err == nil
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return TenantRecord{}, 0, err
-	}
-	if expectedRevision != nil {
-		if !exists && *expectedRevision != 0 {
-			return TenantRecord{}, 0, ErrRevisionConflict
+	var (
+		saved     TenantRecord
+		globalRev int64
+	)
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		currentRev, err := qtx.LockTenantRevision(ctx, rec.TenantID)
+		exists := err == nil
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
 		}
-		if exists && currentRev != *expectedRevision {
-			return TenantRecord{}, 0, ErrRevisionConflict
+		if expectedRevision != nil {
+			if !exists && *expectedRevision != 0 {
+				return ErrRevisionConflict
+			}
+			if exists && currentRev != *expectedRevision {
+				return ErrRevisionConflict
+			}
 		}
-	}
 
-	nextRev := int64(1)
-	if exists {
-		nextRev = currentRev + 1
-	}
-	var saved TenantRecord
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO tenants (tenant_id, display_name, status, revision, updated_at)
-		VALUES ($1, $2, $3, $4, NOW())
-		ON CONFLICT (tenant_id) DO UPDATE SET
-			display_name = EXCLUDED.display_name,
-			status = EXCLUDED.status,
-			revision = EXCLUDED.revision,
-			updated_at = NOW()
-		RETURNING tenant_id, display_name, status, revision, updated_at
-	`, rec.TenantID, rec.DisplayName, rec.Status, nextRev).Scan(
-		&saved.TenantID, &saved.DisplayName, &saved.Status, &saved.Revision, &saved.UpdatedAt,
-	); err != nil {
-		return TenantRecord{}, 0, fmt.Errorf("upsert tenant: %w", err)
-	}
+		nextRev := int64(1)
+		if exists {
+			nextRev = currentRev + 1
+		}
+		row, err := qtx.UpsertTenant(ctx, db.UpsertTenantParams{
+			TenantID:    rec.TenantID,
+			DisplayName: rec.DisplayName,
+			Status:      rec.Status,
+			Revision:    nextRev,
+		})
+		if err != nil {
+			return fmt.Errorf("upsert tenant: %w", err)
+		}
+		saved = TenantRecord{
+			TenantID:    row.TenantID,
+			DisplayName: row.DisplayName,
+			Status:      row.Status,
+			Revision:    row.Revision,
+			UpdatedAt:   row.UpdatedAt,
+		}
 
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "tenant", saved.TenantID, "control_plane.tenant.upsert", saved, actor)
-	if err != nil {
-		return TenantRecord{}, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "tenant", saved.TenantID, "control_plane.tenant.upsert", saved, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return TenantRecord{}, 0, err
 	}
 	return saved, globalRev, nil
@@ -595,21 +600,22 @@ func (s *PostgresStore) UpsertTenant(ctx context.Context, rec TenantRecord, expe
 
 // ListOrgMappings returns all organization-to-tenant mappings and the latest mapping revision.
 func (s *PostgresStore) ListOrgMappings(ctx context.Context) ([]OrgTenantMapping, int64, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT provider, organization, tenant_id, permissions, data_scopes, enabled, revision, updated_at
-		FROM org_tenant_mappings
-		ORDER BY provider ASC, organization ASC
-	`)
+	rows, err := s.queries.ListOrgMappings(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list org mappings: %w", err)
 	}
-	defer rows.Close()
-	out := make([]OrgTenantMapping, 0)
+	out := make([]OrgTenantMapping, 0, len(rows))
 	var maxRev int64
-	for rows.Next() {
-		var m OrgTenantMapping
-		if err := rows.Scan(&m.Provider, &m.Organization, &m.TenantID, &m.Permissions, &m.DataScopes, &m.Enabled, &m.Revision, &m.UpdatedAt); err != nil {
-			return nil, 0, fmt.Errorf("scan org mapping: %w", err)
+	for _, r := range rows {
+		m := OrgTenantMapping{
+			Provider:     r.Provider,
+			Organization: r.Organization,
+			TenantID:     r.TenantID,
+			Permissions:  r.Permissions,
+			DataScopes:   r.DataScopes,
+			Enabled:      r.Enabled,
+			Revision:     r.Revision,
+			UpdatedAt:    r.UpdatedAt,
 		}
 		if strings.TrimSpace(m.Provider) == "" {
 			m.Provider = "github"
@@ -619,7 +625,7 @@ func (s *PostgresStore) ListOrgMappings(ctx context.Context) ([]OrgTenantMapping
 		}
 		out = append(out, m)
 	}
-	return out, maxRev, rows.Err()
+	return out, maxRev, nil
 }
 
 // ValidateAndCleanOrgMappings trims, deduplicates, and validates organization-to-tenant mappings.
@@ -685,8 +691,8 @@ func ValidateAndNormalizeTenantPolicy(rec TenantPolicyRecord) (TenantPolicyRecor
 		{"max_candidates", rec.MaxCandidates},
 		{"max_limit", rec.MaxLimit},
 	} {
-		if opt.val != nil && *opt.val < 1 {
-			return TenantPolicyRecord{}, fmt.Errorf("%w: %s must be >= 1", ErrInvalidControlPlaneInput, opt.name)
+		if opt.val != nil && (*opt.val < 1 || *opt.val > math.MaxInt32) {
+			return TenantPolicyRecord{}, fmt.Errorf("%w: %s must be in 1..=%d", ErrInvalidControlPlaneInput, opt.name, math.MaxInt32)
 		}
 	}
 	if rec.MaxSensitivity == "" {
@@ -825,55 +831,62 @@ func (s *PostgresStore) ReplaceOrgMappings(ctx context.Context, mappings []OrgTe
 		return nil, 0, err
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var currentMaxRev int64
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(revision), 0) FROM org_tenant_mappings`).Scan(&currentMaxRev); err != nil {
-		return nil, 0, err
-	}
-	if expectedRevision != nil && currentMaxRev != *expectedRevision {
-		return nil, 0, ErrRevisionConflict
-	}
-	nextRev := currentMaxRev + 1
-
-	// Auto-ensure referenced tenants exist so saving mappings for a brand-new tenant cannot violate FK.
-	for _, m := range cleaned {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO tenants (tenant_id, display_name, status, revision, updated_at)
-			VALUES ($1, $1, 'active', 1, NOW())
-			ON CONFLICT (tenant_id) DO NOTHING
-		`, m.TenantID); err != nil {
-			return nil, 0, fmt.Errorf("ensure tenant %s: %w", m.TenantID, err)
+	var (
+		saved     []OrgTenantMapping
+		globalRev int64
+	)
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		currentMaxRev, err := qtx.GetMaxOrgMappingRevision(ctx)
+		if err != nil {
+			return err
 		}
-	}
-
-	if _, err := tx.Exec(ctx, `DELETE FROM org_tenant_mappings`); err != nil {
-		return nil, 0, fmt.Errorf("clear org mappings: %w", err)
-	}
-	saved := make([]OrgTenantMapping, 0, len(cleaned))
-	for _, m := range cleaned {
-		var row OrgTenantMapping
-		if err := tx.QueryRow(ctx, `
-			INSERT INTO org_tenant_mappings (provider, organization, tenant_id, permissions, data_scopes, enabled, revision, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-			RETURNING provider, organization, tenant_id, permissions, data_scopes, enabled, revision, updated_at
-		`, m.Provider, m.Organization, m.TenantID, m.Permissions, m.DataScopes, m.Enabled, nextRev).Scan(
-			&row.Provider, &row.Organization, &row.TenantID, &row.Permissions, &row.DataScopes, &row.Enabled, &row.Revision, &row.UpdatedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("insert org mapping %s: %w", m.Organization, err)
+		if expectedRevision != nil && currentMaxRev != *expectedRevision {
+			return ErrRevisionConflict
 		}
-		saved = append(saved, row)
-	}
+		nextRev := currentMaxRev + 1
 
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "org_mapping", "global", "control_plane.org_mappings.replace", saved, actor)
-	if err != nil {
-		return nil, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		for _, m := range cleaned {
+			if err := qtx.EnsureTenantExists(ctx, m.TenantID); err != nil {
+				return fmt.Errorf("ensure tenant %s: %w", m.TenantID, err)
+			}
+		}
+
+		if err := qtx.ClearOrgMappings(ctx); err != nil {
+			return fmt.Errorf("clear org mappings: %w", err)
+		}
+		saved = make([]OrgTenantMapping, 0, len(cleaned))
+		for _, m := range cleaned {
+			row, err := qtx.InsertOrgMapping(ctx, db.InsertOrgMappingParams{
+				Provider:     m.Provider,
+				Organization: m.Organization,
+				TenantID:     m.TenantID,
+				Permissions:  m.Permissions,
+				DataScopes:   m.DataScopes,
+				Enabled:      m.Enabled,
+				Revision:     nextRev,
+			})
+			if err != nil {
+				return fmt.Errorf("insert org mapping %s: %w", m.Organization, err)
+			}
+			saved = append(saved, OrgTenantMapping{
+				Provider:     row.Provider,
+				Organization: row.Organization,
+				TenantID:     row.TenantID,
+				Permissions:  row.Permissions,
+				DataScopes:   row.DataScopes,
+				Enabled:      row.Enabled,
+				Revision:     row.Revision,
+				UpdatedAt:    row.UpdatedAt,
+			})
+		}
+
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "org_mapping", "global", "control_plane.org_mappings.replace", saved, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return nil, 0, err
 	}
 	return saved, globalRev, nil
@@ -896,86 +909,73 @@ func dedupTrimmed(items []string) []string {
 	return out
 }
 
+func tenantPolicyFromDB(r db.TenantPolicy) (TenantPolicyRecord, error) {
+	fallbacks, err := decodeChatFallbackModels(r.ChatFallbackModels)
+	if err != nil {
+		return TenantPolicyRecord{}, err
+	}
+	return TenantPolicyRecord{
+		TenantID:               r.TenantID,
+		QuotaWindowSecs:        intPtrFromPgInt4(r.QuotaWindowSecs),
+		QuotaMaxRequests:       intPtrFromPgInt4(r.QuotaMaxRequests),
+		QuotaMaxActive:         intPtrFromPgInt4(r.QuotaMaxActive),
+		MaxIterations:          intPtrFromPgInt4(r.MaxIterations),
+		MaxTasks:               intPtrFromPgInt4(r.MaxTasks),
+		MaxCandidates:          intPtrFromPgInt4(r.MaxCandidates),
+		MaxLimit:               intPtrFromPgInt4(r.MaxLimit),
+		DefaultAnswerMode:      r.DefaultAnswerMode,
+		RequireGrounding:       r.RequireGrounding,
+		MaxSensitivity:         r.MaxSensitivity,
+		AllowedMetadataFields:  r.AllowedMetadataFields,
+		ChatProviderID:         strPtrFromPgText(r.ChatProviderID),
+		ChatModel:              strPtrFromPgText(r.ChatModel),
+		ChatFallbackModels:     fallbacks,
+		PromptProfileID:        strPtrFromPgText(r.PromptProfileID),
+		DailyTokenLimit:        int64PtrFromPgInt8(r.DailyTokenLimit),
+		MonthlyTokenLimit:      int64PtrFromPgInt8(r.MonthlyTokenLimit),
+		DailyCostLimitMicros:   int64PtrFromPgInt8(r.DailyCostLimitMicros),
+		MonthlyCostLimitMicros: int64PtrFromPgInt8(r.MonthlyCostLimitMicros),
+		BudgetWarnPercent:      int(r.BudgetWarnPercent),
+		BudgetExceededAction:   r.BudgetExceededAction,
+		RerankerEnabled:        boolPtrFromPgBool(r.RerankerEnabled),
+		RerankerTopN:           intPtrFromPgInt4(r.RerankerTopN),
+		ChunkMaxChars:          intPtrFromPgInt4(r.ChunkMaxChars),
+		ChunkOverlapChars:      intPtrFromPgInt4(r.ChunkOverlapChars),
+		Revision:               r.Revision,
+		UpdatedAt:              r.UpdatedAt,
+	}, nil
+}
+
 func (s *PostgresStore) listAllTenantPolicies(ctx context.Context) ([]TenantPolicyRecord, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT tenant_id, quota_window_secs, quota_max_requests, quota_max_active,
-		       max_iterations, max_tasks, max_candidates, max_limit,
-		       default_answer_mode, require_grounding, max_sensitivity,
-		       allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id,
-		       daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros,
-		       budget_warn_percent, budget_exceeded_action,
-		       reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars,
-		       revision, updated_at
-		FROM tenant_policies
-		ORDER BY tenant_id ASC
-	`)
+	rows, err := s.queries.ListTenantPolicies(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant policies: %w", err)
 	}
-	defer rows.Close()
-	out := make([]TenantPolicyRecord, 0)
-	for rows.Next() {
-		var r TenantPolicyRecord
-		var rawFallbacks []byte
-		if err := rows.Scan(
-			&r.TenantID, &r.QuotaWindowSecs, &r.QuotaMaxRequests, &r.QuotaMaxActive,
-			&r.MaxIterations, &r.MaxTasks, &r.MaxCandidates, &r.MaxLimit,
-			&r.DefaultAnswerMode, &r.RequireGrounding, &r.MaxSensitivity,
-			&r.AllowedMetadataFields, &r.ChatProviderID, &r.ChatModel, &rawFallbacks, &r.PromptProfileID,
-			&r.DailyTokenLimit, &r.MonthlyTokenLimit, &r.DailyCostLimitMicros, &r.MonthlyCostLimitMicros,
-			&r.BudgetWarnPercent, &r.BudgetExceededAction,
-			&r.RerankerEnabled, &r.RerankerTopN, &r.ChunkMaxChars, &r.ChunkOverlapChars,
-			&r.Revision, &r.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scan tenant policy: %w", err)
-		}
-		fallbacks, err := decodeChatFallbackModels(rawFallbacks)
+	out := make([]TenantPolicyRecord, 0, len(rows))
+	for _, r := range rows {
+		rec, err := tenantPolicyFromDB(r)
 		if err != nil {
 			return nil, err
 		}
-		r.ChatFallbackModels = fallbacks
-		out = append(out, r)
+		out = append(out, rec)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // GetTenantPolicy returns one tenant's policy record, or nil when using global defaults.
 func (s *PostgresStore) GetTenantPolicy(ctx context.Context, tenantID string) (*TenantPolicyRecord, error) {
-	var r TenantPolicyRecord
-	var rawFallbacks []byte
-	err := s.pool.QueryRow(ctx, `
-		SELECT tenant_id, quota_window_secs, quota_max_requests, quota_max_active,
-		       max_iterations, max_tasks, max_candidates, max_limit,
-		       default_answer_mode, require_grounding, max_sensitivity,
-		       allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id,
-		       daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros,
-		       budget_warn_percent, budget_exceeded_action,
-		       reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars,
-		       revision, updated_at
-		FROM tenant_policies
-		WHERE tenant_id = $1
-	`, strings.TrimSpace(tenantID)).Scan(
-		&r.TenantID, &r.QuotaWindowSecs, &r.QuotaMaxRequests, &r.QuotaMaxActive,
-		&r.MaxIterations, &r.MaxTasks, &r.MaxCandidates, &r.MaxLimit,
-		&r.DefaultAnswerMode, &r.RequireGrounding, &r.MaxSensitivity,
-		&r.AllowedMetadataFields, &r.ChatProviderID, &r.ChatModel, &rawFallbacks, &r.PromptProfileID,
-		&r.DailyTokenLimit, &r.MonthlyTokenLimit, &r.DailyCostLimitMicros, &r.MonthlyCostLimitMicros,
-		&r.BudgetWarnPercent, &r.BudgetExceededAction,
-		&r.RerankerEnabled, &r.RerankerTopN, &r.ChunkMaxChars, &r.ChunkOverlapChars,
-		&r.Revision, &r.UpdatedAt,
-	)
+	row, err := s.queries.GetTenantPolicy(ctx, strings.TrimSpace(tenantID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get tenant policy: %w", err)
 	}
-	fallbacks, err := decodeChatFallbackModels(rawFallbacks)
+	rec, err := tenantPolicyFromDB(row)
 	if err != nil {
 		return nil, err
 	}
-	r.ChatFallbackModels = fallbacks
-	return &r, nil
+	return &rec, nil
 }
 
 // UpsertTenantPolicy saves a tenant's dynamic policy with CAS and mandatory audit.
@@ -985,130 +985,81 @@ func (s *PostgresStore) UpsertTenantPolicy(ctx context.Context, rec TenantPolicy
 		return TenantPolicyRecord{}, 0, err
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return TenantPolicyRecord{}, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Auto-ensure tenant exists in registry.
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO tenants (tenant_id, display_name, status, revision, updated_at)
-		VALUES ($1, $1, 'active', 1, NOW())
-		ON CONFLICT (tenant_id) DO NOTHING
-	`, rec.TenantID); err != nil {
-		return TenantPolicyRecord{}, 0, err
-	}
-
-	var currentRev int64
-	err = tx.QueryRow(ctx, `SELECT revision FROM tenant_policies WHERE tenant_id = $1 FOR UPDATE`, rec.TenantID).Scan(&currentRev)
-	exists := err == nil
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return TenantPolicyRecord{}, 0, err
-	}
-	if expectedRevision != nil {
-		if !exists && *expectedRevision != 0 {
-			return TenantPolicyRecord{}, 0, ErrRevisionConflict
-		}
-		if exists && currentRev != *expectedRevision {
-			return TenantPolicyRecord{}, 0, ErrRevisionConflict
-		}
-	}
-	nextRev := int64(1)
-	if exists {
-		nextRev = currentRev + 1
-	}
-
-	var saved TenantPolicyRecord
 	fallbackJSON, err := json.Marshal(rec.ChatFallbackModels)
 	if err != nil {
 		return TenantPolicyRecord{}, 0, fmt.Errorf("marshal chat_fallback_models: %w", err)
 	}
-	var savedRawFallbacks []byte
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO tenant_policies (
-			tenant_id, quota_window_secs, quota_max_requests, quota_max_active,
-			max_iterations, max_tasks, max_candidates, max_limit,
-			default_answer_mode, require_grounding, max_sensitivity,
-			allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id,
-			daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros,
-			budget_warn_percent, budget_exceeded_action,
-			reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars,
-			revision, updated_at
-		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8,
-			$9, $10, $11, $12, $13, $14, $15::jsonb, $16,
-			$17, $18, $19, $20, $21, $22,
-			$23, $24, $25, $26,
-			$27, NOW()
-		)
-		ON CONFLICT (tenant_id) DO UPDATE SET
-			quota_window_secs = EXCLUDED.quota_window_secs,
-			quota_max_requests = EXCLUDED.quota_max_requests,
-			quota_max_active = EXCLUDED.quota_max_active,
-			max_iterations = EXCLUDED.max_iterations,
-			max_tasks = EXCLUDED.max_tasks,
-			max_candidates = EXCLUDED.max_candidates,
-			max_limit = EXCLUDED.max_limit,
-			default_answer_mode = EXCLUDED.default_answer_mode,
-			require_grounding = EXCLUDED.require_grounding,
-			max_sensitivity = EXCLUDED.max_sensitivity,
-			allowed_metadata_fields = EXCLUDED.allowed_metadata_fields,
-			chat_provider_id = EXCLUDED.chat_provider_id,
-			chat_model = EXCLUDED.chat_model,
-			chat_fallback_models = EXCLUDED.chat_fallback_models,
-			prompt_profile_id = EXCLUDED.prompt_profile_id,
-			daily_token_limit = EXCLUDED.daily_token_limit,
-			monthly_token_limit = EXCLUDED.monthly_token_limit,
-			daily_cost_limit_micros = EXCLUDED.daily_cost_limit_micros,
-			monthly_cost_limit_micros = EXCLUDED.monthly_cost_limit_micros,
-			budget_warn_percent = EXCLUDED.budget_warn_percent,
-			budget_exceeded_action = EXCLUDED.budget_exceeded_action,
-			reranker_enabled = EXCLUDED.reranker_enabled,
-			reranker_top_n = EXCLUDED.reranker_top_n,
-			chunk_max_chars = EXCLUDED.chunk_max_chars,
-			chunk_overlap_chars = EXCLUDED.chunk_overlap_chars,
-			revision = EXCLUDED.revision,
-			updated_at = NOW()
-		RETURNING tenant_id, quota_window_secs, quota_max_requests, quota_max_active,
-		          max_iterations, max_tasks, max_candidates, max_limit,
-		          default_answer_mode, require_grounding, max_sensitivity,
-		          allowed_metadata_fields, chat_provider_id, chat_model, chat_fallback_models, prompt_profile_id,
-		          daily_token_limit, monthly_token_limit, daily_cost_limit_micros, monthly_cost_limit_micros,
-		          budget_warn_percent, budget_exceeded_action,
-		          reranker_enabled, reranker_top_n, chunk_max_chars, chunk_overlap_chars,
-		          revision, updated_at
-	`, rec.TenantID, rec.QuotaWindowSecs, rec.QuotaMaxRequests, rec.QuotaMaxActive,
-		rec.MaxIterations, rec.MaxTasks, rec.MaxCandidates, rec.MaxLimit,
-		rec.DefaultAnswerMode, rec.RequireGrounding, rec.MaxSensitivity,
-		rec.AllowedMetadataFields, rec.ChatProviderID, rec.ChatModel, fallbackJSON, rec.PromptProfileID,
-		rec.DailyTokenLimit, rec.MonthlyTokenLimit, rec.DailyCostLimitMicros, rec.MonthlyCostLimitMicros,
-		rec.BudgetWarnPercent, rec.BudgetExceededAction,
-		rec.RerankerEnabled, rec.RerankerTopN, rec.ChunkMaxChars, rec.ChunkOverlapChars,
-		nextRev,
-	).Scan(
-		&saved.TenantID, &saved.QuotaWindowSecs, &saved.QuotaMaxRequests, &saved.QuotaMaxActive,
-		&saved.MaxIterations, &saved.MaxTasks, &saved.MaxCandidates, &saved.MaxLimit,
-		&saved.DefaultAnswerMode, &saved.RequireGrounding, &saved.MaxSensitivity,
-		&saved.AllowedMetadataFields, &saved.ChatProviderID, &saved.ChatModel, &savedRawFallbacks, &saved.PromptProfileID,
-		&saved.DailyTokenLimit, &saved.MonthlyTokenLimit, &saved.DailyCostLimitMicros, &saved.MonthlyCostLimitMicros,
-		&saved.BudgetWarnPercent, &saved.BudgetExceededAction,
-		&saved.RerankerEnabled, &saved.RerankerTopN, &saved.ChunkMaxChars, &saved.ChunkOverlapChars,
-		&saved.Revision, &saved.UpdatedAt,
-	); err != nil {
-		return TenantPolicyRecord{}, 0, fmt.Errorf("upsert tenant policy: %w", err)
-	}
-	fallbacks, err := decodeChatFallbackModels(savedRawFallbacks)
-	if err != nil {
-		return TenantPolicyRecord{}, 0, err
-	}
-	saved.ChatFallbackModels = fallbacks
 
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "tenant_policy", saved.TenantID, "control_plane.tenant_policy.upsert", saved, actor)
-	if err != nil {
-		return TenantPolicyRecord{}, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+	var (
+		saved     TenantPolicyRecord
+		globalRev int64
+	)
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		if err := qtx.EnsureTenantExists(ctx, rec.TenantID); err != nil {
+			return err
+		}
+		currentRev, err := qtx.LockTenantPolicyRevision(ctx, rec.TenantID)
+		exists := err == nil
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if expectedRevision != nil {
+			if !exists && *expectedRevision != 0 {
+				return ErrRevisionConflict
+			}
+			if exists && currentRev != *expectedRevision {
+				return ErrRevisionConflict
+			}
+		}
+		nextRev := int64(1)
+		if exists {
+			nextRev = currentRev + 1
+		}
+
+		row, err := qtx.UpsertTenantPolicy(ctx, db.UpsertTenantPolicyParams{
+			TenantID:               rec.TenantID,
+			QuotaWindowSecs:        pgInt4FromPtr(rec.QuotaWindowSecs),
+			QuotaMaxRequests:       pgInt4FromPtr(rec.QuotaMaxRequests),
+			QuotaMaxActive:         pgInt4FromPtr(rec.QuotaMaxActive),
+			MaxIterations:          pgInt4FromPtr(rec.MaxIterations),
+			MaxTasks:               pgInt4FromPtr(rec.MaxTasks),
+			MaxCandidates:          pgInt4FromPtr(rec.MaxCandidates),
+			MaxLimit:               pgInt4FromPtr(rec.MaxLimit),
+			DefaultAnswerMode:      rec.DefaultAnswerMode,
+			RequireGrounding:       rec.RequireGrounding,
+			MaxSensitivity:         rec.MaxSensitivity,
+			AllowedMetadataFields:  rec.AllowedMetadataFields,
+			ChatProviderID:         pgTextFromPtr(rec.ChatProviderID),
+			ChatModel:              pgTextFromPtr(rec.ChatModel),
+			ChatFallbackModels:     fallbackJSON,
+			PromptProfileID:        pgTextFromPtr(rec.PromptProfileID),
+			DailyTokenLimit:        pgInt8FromPtr(rec.DailyTokenLimit),
+			MonthlyTokenLimit:      pgInt8FromPtr(rec.MonthlyTokenLimit),
+			DailyCostLimitMicros:   pgInt8FromPtr(rec.DailyCostLimitMicros),
+			MonthlyCostLimitMicros: pgInt8FromPtr(rec.MonthlyCostLimitMicros),
+			BudgetWarnPercent:      int32(rec.BudgetWarnPercent),
+			BudgetExceededAction:   rec.BudgetExceededAction,
+			RerankerEnabled:        pgBoolFromPtr(rec.RerankerEnabled),
+			RerankerTopN:           pgInt4FromPtr(rec.RerankerTopN),
+			ChunkMaxChars:          pgInt4FromPtr(rec.ChunkMaxChars),
+			ChunkOverlapChars:      pgInt4FromPtr(rec.ChunkOverlapChars),
+			Revision:               nextRev,
+		})
+		if err != nil {
+			return fmt.Errorf("upsert tenant policy: %w", err)
+		}
+		saved, err = tenantPolicyFromDB(row)
+		if err != nil {
+			return err
+		}
+
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "tenant_policy", saved.TenantID, "control_plane.tenant_policy.upsert", saved, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return TenantPolicyRecord{}, 0, err
 	}
 	return saved, globalRev, nil
@@ -1116,24 +1067,24 @@ func (s *PostgresStore) UpsertTenantPolicy(ctx context.Context, rec TenantPolicy
 
 // ListPromptProfiles lists all registered synthesis prompt profiles.
 func (s *PostgresStore) ListPromptProfiles(ctx context.Context) ([]PromptProfileRecord, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT profile_id, name, system_prompt, temperature, max_context_chars, min_citations, revision, updated_at
-		FROM prompt_profiles
-		ORDER BY profile_id ASC
-	`)
+	rows, err := s.queries.ListPromptProfiles(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list prompt profiles: %w", err)
 	}
-	defer rows.Close()
-	out := make([]PromptProfileRecord, 0)
-	for rows.Next() {
-		var r PromptProfileRecord
-		if err := rows.Scan(&r.ProfileID, &r.Name, &r.SystemPrompt, &r.Temperature, &r.MaxContextChars, &r.MinCitations, &r.Revision, &r.UpdatedAt); err != nil {
-			return nil, fmt.Errorf("scan prompt profile: %w", err)
-		}
-		out = append(out, r)
+	out := make([]PromptProfileRecord, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, PromptProfileRecord{
+			ProfileID:       r.ProfileID,
+			Name:            r.Name,
+			SystemPrompt:    r.SystemPrompt,
+			Temperature:     r.Temperature,
+			MaxContextChars: int(r.MaxContextChars),
+			MinCitations:    int(r.MinCitations),
+			Revision:        r.Revision,
+			UpdatedAt:       r.UpdatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // UpsertPromptProfile creates or updates a prompt profile with bounds validation, CAS, and audit.
@@ -1157,55 +1108,59 @@ func (s *PostgresStore) UpsertPromptProfile(ctx context.Context, rec PromptProfi
 		return PromptProfileRecord{}, 0, fmt.Errorf("%w: min_citations must be in 1..=10", ErrInvalidControlPlaneInput)
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return PromptProfileRecord{}, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var currentRev int64
-	err = tx.QueryRow(ctx, `SELECT revision FROM prompt_profiles WHERE profile_id = $1 FOR UPDATE`, rec.ProfileID).Scan(&currentRev)
-	exists := err == nil
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return PromptProfileRecord{}, 0, err
-	}
-	if expectedRevision != nil {
-		if !exists && *expectedRevision != 0 {
-			return PromptProfileRecord{}, 0, ErrRevisionConflict
+	var (
+		saved     PromptProfileRecord
+		globalRev int64
+	)
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		currentRev, err := qtx.LockPromptProfileRevision(ctx, rec.ProfileID)
+		exists := err == nil
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
 		}
-		if exists && currentRev != *expectedRevision {
-			return PromptProfileRecord{}, 0, ErrRevisionConflict
+		if expectedRevision != nil {
+			if !exists && *expectedRevision != 0 {
+				return ErrRevisionConflict
+			}
+			if exists && currentRev != *expectedRevision {
+				return ErrRevisionConflict
+			}
 		}
-	}
-	nextRev := int64(1)
-	if exists {
-		nextRev = currentRev + 1
-	}
+		nextRev := int64(1)
+		if exists {
+			nextRev = currentRev + 1
+		}
 
-	var saved PromptProfileRecord
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO prompt_profiles (profile_id, name, system_prompt, temperature, max_context_chars, min_citations, revision, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-		ON CONFLICT (profile_id) DO UPDATE SET
-			name = EXCLUDED.name,
-			system_prompt = EXCLUDED.system_prompt,
-			temperature = EXCLUDED.temperature,
-			max_context_chars = EXCLUDED.max_context_chars,
-			min_citations = EXCLUDED.min_citations,
-			revision = EXCLUDED.revision,
-			updated_at = NOW()
-		RETURNING profile_id, name, system_prompt, temperature, max_context_chars, min_citations, revision, updated_at
-	`, rec.ProfileID, rec.Name, rec.SystemPrompt, rec.Temperature, rec.MaxContextChars, rec.MinCitations, nextRev).Scan(
-		&saved.ProfileID, &saved.Name, &saved.SystemPrompt, &saved.Temperature, &saved.MaxContextChars, &saved.MinCitations, &saved.Revision, &saved.UpdatedAt,
-	); err != nil {
-		return PromptProfileRecord{}, 0, fmt.Errorf("upsert prompt profile: %w", err)
-	}
+		row, err := qtx.UpsertPromptProfile(ctx, db.UpsertPromptProfileParams{
+			ProfileID:       rec.ProfileID,
+			Name:            rec.Name,
+			SystemPrompt:    rec.SystemPrompt,
+			Temperature:     rec.Temperature,
+			MaxContextChars: int32(rec.MaxContextChars),
+			MinCitations:    int32(rec.MinCitations),
+			Revision:        nextRev,
+		})
+		if err != nil {
+			return fmt.Errorf("upsert prompt profile: %w", err)
+		}
+		saved = PromptProfileRecord{
+			ProfileID:       row.ProfileID,
+			Name:            row.Name,
+			SystemPrompt:    row.SystemPrompt,
+			Temperature:     row.Temperature,
+			MaxContextChars: int(row.MaxContextChars),
+			MinCitations:    int(row.MinCitations),
+			Revision:        row.Revision,
+			UpdatedAt:       row.UpdatedAt,
+		}
 
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "prompt_profile", saved.ProfileID, "control_plane.prompt_profile.upsert", saved, actor)
-	if err != nil {
-		return PromptProfileRecord{}, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "prompt_profile", saved.ProfileID, "control_plane.prompt_profile.upsert", saved, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return PromptProfileRecord{}, 0, err
 	}
 	return saved, globalRev, nil
@@ -1217,24 +1172,22 @@ func (s *PostgresStore) DeletePromptProfile(ctx context.Context, profileID strin
 	if profileID == "" || profileID == "default-grounded" {
 		return 0, fmt.Errorf("%w: default-grounded profile cannot be deleted", ErrInvalidControlPlaneInput)
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	tag, err := tx.Exec(ctx, `DELETE FROM prompt_profiles WHERE profile_id = $1`, profileID)
-	if err != nil {
-		return 0, err
-	}
-	if tag.RowsAffected() == 0 {
-		return 0, ErrControlPlaneNotFound
-	}
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "prompt_profile", profileID, "control_plane.prompt_profile.delete", map[string]any{"deleted": true, "profile_id": profileID}, actor)
-	if err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+	var globalRev int64
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		affected, err := qtx.DeletePromptProfile(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrControlPlaneNotFound
+		}
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "prompt_profile", profileID, "control_plane.prompt_profile.delete", map[string]any{"deleted": true, "profile_id": profileID}, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return 0, err
 	}
 	return globalRev, nil
@@ -1242,24 +1195,21 @@ func (s *PostgresStore) DeletePromptProfile(ctx context.Context, profileID strin
 
 // ListModelPricing returns all configured per-model pricing rows ordered deterministically.
 func (s *PostgresStore) ListModelPricing(ctx context.Context) ([]ModelPricingRecord, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT provider_id, model, input_cost_per_million_micros, output_cost_per_million_micros, updated_at
-		FROM model_pricing
-		ORDER BY provider_id ASC, model ASC
-	`)
+	rows, err := s.queries.ListModelPricing(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list model pricing: %w", err)
 	}
-	defer rows.Close()
-	out := make([]ModelPricingRecord, 0)
-	for rows.Next() {
-		var r ModelPricingRecord
-		if err := rows.Scan(&r.ProviderID, &r.Model, &r.InputCostPerMillionMicros, &r.OutputCostPerMillionMicros, &r.UpdatedAt); err != nil {
-			return nil, fmt.Errorf("scan model pricing: %w", err)
-		}
-		out = append(out, r)
+	out := make([]ModelPricingRecord, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, ModelPricingRecord{
+			ProviderID:                 r.ProviderID,
+			Model:                      r.Model,
+			InputCostPerMillionMicros:  r.InputCostPerMillionMicros,
+			OutputCostPerMillionMicros: r.OutputCostPerMillionMicros,
+			UpdatedAt:                  r.UpdatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // UpsertModelPricing creates or updates one model's unit pricing with audit and revision tracking.
@@ -1268,32 +1218,34 @@ func (s *PostgresStore) UpsertModelPricing(ctx context.Context, rec ModelPricing
 	if err != nil {
 		return ModelPricingRecord{}, 0, err
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return ModelPricingRecord{}, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var saved ModelPricingRecord
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO model_pricing (provider_id, model, input_cost_per_million_micros, output_cost_per_million_micros, updated_at)
-		VALUES ($1, $2, $3, $4, NOW())
-		ON CONFLICT (provider_id, model) DO UPDATE SET
-			input_cost_per_million_micros = EXCLUDED.input_cost_per_million_micros,
-			output_cost_per_million_micros = EXCLUDED.output_cost_per_million_micros,
-			updated_at = NOW()
-		RETURNING provider_id, model, input_cost_per_million_micros, output_cost_per_million_micros, updated_at
-	`, rec.ProviderID, rec.Model, rec.InputCostPerMillionMicros, rec.OutputCostPerMillionMicros).Scan(
-		&saved.ProviderID, &saved.Model, &saved.InputCostPerMillionMicros, &saved.OutputCostPerMillionMicros, &saved.UpdatedAt,
-	); err != nil {
-		return ModelPricingRecord{}, 0, fmt.Errorf("upsert model pricing: %w", err)
-	}
-
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "model_pricing", saved.ProviderID+"/"+saved.Model, "control_plane.model_pricing.upsert", saved, actor)
-	if err != nil {
-		return ModelPricingRecord{}, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+	var (
+		saved     ModelPricingRecord
+		globalRev int64
+	)
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		row, err := qtx.UpsertModelPricing(ctx, db.UpsertModelPricingParams{
+			ProviderID:                 rec.ProviderID,
+			Model:                      rec.Model,
+			InputCostPerMillionMicros:  rec.InputCostPerMillionMicros,
+			OutputCostPerMillionMicros: rec.OutputCostPerMillionMicros,
+		})
+		if err != nil {
+			return fmt.Errorf("upsert model pricing: %w", err)
+		}
+		saved = ModelPricingRecord{
+			ProviderID:                 row.ProviderID,
+			Model:                      row.Model,
+			InputCostPerMillionMicros:  row.InputCostPerMillionMicros,
+			OutputCostPerMillionMicros: row.OutputCostPerMillionMicros,
+			UpdatedAt:                  row.UpdatedAt,
+		}
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "model_pricing", saved.ProviderID+"/"+saved.Model, "control_plane.model_pricing.upsert", saved, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return ModelPricingRecord{}, 0, err
 	}
 	return saved, globalRev, nil
@@ -1316,7 +1268,7 @@ func (s *PostgresStore) GetObservabilitySettings(ctx context.Context) (RuntimeOb
 		TraceSampleRatio:     row.TraceSampleRatio,
 		SlowQueryThresholdMs: int(row.SlowQueryThresholdMs),
 		Revision:             row.Revision,
-		UpdatedAt:            row.UpdatedAt.Time,
+		UpdatedAt:            row.UpdatedAt,
 	}, nil
 }
 
@@ -1331,49 +1283,49 @@ func (s *PostgresStore) UpsertObservabilitySettings(
 	if err != nil {
 		return RuntimeObservabilitySettings{}, 0, err
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return RuntimeObservabilitySettings{}, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	qtx := s.queries.WithTx(tx)
-	currentRev, err := qtx.LockObservabilitySettingsRevision(ctx)
-	exists := err == nil
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return RuntimeObservabilitySettings{}, 0, err
-	}
-	if expectedRevision != nil {
-		if !exists && *expectedRevision != 0 && *expectedRevision != 1 {
-			return RuntimeObservabilitySettings{}, 0, ErrRevisionConflict
+	var (
+		saved     RuntimeObservabilitySettings
+		globalRev int64
+	)
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		currentRev, err := qtx.LockObservabilitySettingsRevision(ctx)
+		exists := err == nil
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
 		}
-		if exists && currentRev != *expectedRevision {
-			return RuntimeObservabilitySettings{}, 0, ErrRevisionConflict
+		if expectedRevision != nil {
+			if !exists && *expectedRevision != 0 && *expectedRevision != 1 {
+				return ErrRevisionConflict
+			}
+			if exists && currentRev != *expectedRevision {
+				return ErrRevisionConflict
+			}
 		}
-	}
-	nextRev := int64(1)
-	if exists {
-		nextRev = currentRev + 1
-	}
-	savedRow, err := qtx.UpsertObservabilitySettings(ctx, db.UpsertObservabilitySettingsParams{
-		TraceSampleRatio:     rec.TraceSampleRatio,
-		SlowQueryThresholdMs: int32(rec.SlowQueryThresholdMs),
-		Revision:             nextRev,
-	})
-	if err != nil {
-		return RuntimeObservabilitySettings{}, 0, fmt.Errorf("upsert observability settings: %w", err)
-	}
-	saved := RuntimeObservabilitySettings{
-		TraceSampleRatio:     savedRow.TraceSampleRatio,
-		SlowQueryThresholdMs: int(savedRow.SlowQueryThresholdMs),
-		Revision:             savedRow.Revision,
-		UpdatedAt:            savedRow.UpdatedAt.Time,
-	}
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "observability_settings", "global", "control_plane.observability.upsert", saved, actor)
-	if err != nil {
-		return RuntimeObservabilitySettings{}, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		nextRev := int64(1)
+		if exists {
+			nextRev = currentRev + 1
+		}
+		savedRow, err := qtx.UpsertObservabilitySettings(ctx, db.UpsertObservabilitySettingsParams{
+			TraceSampleRatio:     rec.TraceSampleRatio,
+			SlowQueryThresholdMs: int32(rec.SlowQueryThresholdMs),
+			Revision:             nextRev,
+		})
+		if err != nil {
+			return fmt.Errorf("upsert observability settings: %w", err)
+		}
+		saved = RuntimeObservabilitySettings{
+			TraceSampleRatio:     savedRow.TraceSampleRatio,
+			SlowQueryThresholdMs: int(savedRow.SlowQueryThresholdMs),
+			Revision:             savedRow.Revision,
+			UpdatedAt:            savedRow.UpdatedAt,
+		}
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "observability_settings", "global", "control_plane.observability.upsert", saved, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return RuntimeObservabilitySettings{}, 0, err
 	}
 	return saved, globalRev, nil
@@ -1381,21 +1333,23 @@ func (s *PostgresStore) UpsertObservabilitySettings(
 
 // GetRevision returns a single immutable control-plane revision by number, or nil if not found.
 func (s *PostgresStore) GetRevision(ctx context.Context, revision int64) (*ControlPlaneRevision, error) {
-	var r ControlPlaneRevision
-	var raw []byte
-	err := s.pool.QueryRow(ctx, `
-		SELECT revision, kind, target_id, payload_json, change_summary, actor_subject_fp, audit_event_id, created_at
-		FROM control_plane_revisions
-		WHERE revision = $1
-	`, revision).Scan(&r.Revision, &r.Kind, &r.TargetID, &raw, &r.ChangeSummary, &r.ActorSubjectFP, &r.AuditEventID, &r.CreatedAt)
+	row, err := s.queries.GetControlPlaneRevision(ctx, revision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get revision: %w", err)
 	}
-	r.PayloadJSON = json.RawMessage(raw)
-	return &r, nil
+	return &ControlPlaneRevision{
+		Revision:       row.Revision,
+		Kind:           row.Kind,
+		TargetID:       row.TargetID,
+		PayloadJSON:    json.RawMessage(row.PayloadJson),
+		ChangeSummary:  row.ChangeSummary,
+		ActorSubjectFP: row.ActorSubjectFp,
+		AuditEventID:   row.AuditEventID,
+		CreatedAt:      row.CreatedAt,
+	}, nil
 }
 
 // ListRevisions returns recent control-plane revisions for diff & rollback.
@@ -1403,46 +1357,50 @@ func (s *PostgresStore) ListRevisions(ctx context.Context, kind, targetID string
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT revision, kind, target_id, payload_json, change_summary, actor_subject_fp, audit_event_id, created_at
-		FROM control_plane_revisions
-		WHERE ($1 = '' OR kind = $1)
-		  AND ($2 = '' OR target_id = $2)
-		ORDER BY revision DESC
-		LIMIT $3
-	`, strings.TrimSpace(kind), strings.TrimSpace(targetID), limit)
+	rows, err := s.queries.ListControlPlaneRevisions(ctx, db.ListControlPlaneRevisionsParams{
+		Kind:      strings.TrimSpace(kind),
+		TargetID:  strings.TrimSpace(targetID),
+		PageLimit: int32(limit),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("list revisions: %w", err)
 	}
-	defer rows.Close()
-	out := make([]ControlPlaneRevision, 0)
-	for rows.Next() {
-		var r ControlPlaneRevision
-		var raw []byte
-		if err := rows.Scan(&r.Revision, &r.Kind, &r.TargetID, &raw, &r.ChangeSummary, &r.ActorSubjectFP, &r.AuditEventID, &r.CreatedAt); err != nil {
-			return nil, fmt.Errorf("scan revision: %w", err)
-		}
-		r.PayloadJSON = json.RawMessage(raw)
-		out = append(out, r)
+	out := make([]ControlPlaneRevision, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, ControlPlaneRevision{
+			Revision:       row.Revision,
+			Kind:           row.Kind,
+			TargetID:       row.TargetID,
+			PayloadJSON:    json.RawMessage(row.PayloadJson),
+			ChangeSummary:  row.ChangeSummary,
+			ActorSubjectFP: row.ActorSubjectFp,
+			AuditEventID:   row.AuditEventID,
+			CreatedAt:      row.CreatedAt,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // RollbackRevision restores the exact snapshot captured at `revision` as a new forward revision.
 func (s *PostgresStore) RollbackRevision(ctx context.Context, revision int64, actor ControlPlaneActor) (ControlPlaneRevision, error) {
-	var src ControlPlaneRevision
-	var raw []byte
-	err := s.pool.QueryRow(ctx, `
-		SELECT revision, kind, target_id, payload_json, change_summary, actor_subject_fp, audit_event_id, created_at
-		FROM control_plane_revisions
-		WHERE revision = $1
-	`, revision).Scan(&src.Revision, &src.Kind, &src.TargetID, &raw, &src.ChangeSummary, &src.ActorSubjectFP, &src.AuditEventID, &src.CreatedAt)
+	row, err := s.queries.GetControlPlaneRevision(ctx, revision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ControlPlaneRevision{}, ErrControlPlaneNotFound
 	}
 	if err != nil {
 		return ControlPlaneRevision{}, err
 	}
+	src := ControlPlaneRevision{
+		Revision:       row.Revision,
+		Kind:           row.Kind,
+		TargetID:       row.TargetID,
+		PayloadJSON:    json.RawMessage(row.PayloadJson),
+		ChangeSummary:  row.ChangeSummary,
+		ActorSubjectFP: row.ActorSubjectFp,
+		AuditEventID:   row.AuditEventID,
+		CreatedAt:      row.CreatedAt,
+	}
+	raw := row.PayloadJson
 	actor.ChangeSummary = fmt.Sprintf("rollback to revision %d (%s:%s)", revision, src.Kind, src.TargetID)
 	var newRev int64
 	switch src.Kind {
@@ -1502,56 +1460,75 @@ func (s *PostgresStore) RollbackRevision(ctx context.Context, revision int64, ac
 	return *created, nil
 }
 
+func apiKeyFromDB(r db.TenantApiKey) TenantAPIKeyRecord {
+	return TenantAPIKeyRecord{
+		KeyID:       r.KeyID,
+		TenantID:    r.TenantID,
+		Name:        r.Name,
+		KeyPrefix:   r.KeyPrefix,
+		KeyHash:     r.KeyHash,
+		Permissions: r.Permissions,
+		DataScopes:  r.DataScopes,
+		Status:      r.Status,
+		ExpiresAt:   r.ExpiresAt,
+		LastUsedAt:  r.LastUsedAt,
+		CreatedByFP: r.CreatedByFp,
+		RevokedByFP: strPtrFromPgText(r.RevokedByFp),
+		RevokedAt:   r.RevokedAt,
+		Revision:    r.Revision,
+		CreatedAt:   r.CreatedAt,
+	}
+}
+
+func embeddingJobFromDB(r db.EmbeddingJob) EmbeddingJobRecord {
+	return EmbeddingJobRecord{
+		JobID:          r.JobID,
+		TenantID:       r.TenantID,
+		DataScope:      strPtrFromPgText(r.DataScope),
+		Mode:           r.Mode,
+		TargetModel:    r.TargetModel,
+		Status:         r.Status,
+		TotalDocs:      int(r.TotalDocs),
+		ProcessedDocs:  int(r.ProcessedDocs),
+		FailedDocs:     int(r.FailedDocs),
+		LastErrorCode:  strPtrFromPgText(r.LastErrorCode),
+		LeaseOwner:     strPtrFromPgText(r.LeaseOwner),
+		LeaseExpiresAt: r.LeaseExpiresAt,
+		Attempt:        int(r.Attempt),
+		MaxAttempts:    int(r.MaxAttempts),
+		NextRunAt:      r.NextRunAt,
+		CursorChunkID:  r.CursorChunkID,
+		CreatedByFP:    r.CreatedByFp,
+		CreatedAt:      r.CreatedAt,
+		UpdatedAt:      r.UpdatedAt,
+		FinishedAt:     r.FinishedAt,
+	}
+}
+
 // ListAPIKeys returns tenant API key metadata and HMAC hashes (never plaintext), optionally filtered by tenant_id.
 func (s *PostgresStore) ListAPIKeys(ctx context.Context, tenantID string) ([]TenantAPIKeyRecord, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT key_id, tenant_id, name, key_prefix, key_hash,
-		       permissions, data_scopes, status, expires_at, last_used_at,
-		       created_by_fp, revoked_by_fp, revoked_at, revision, created_at
-		FROM tenant_api_keys
-		WHERE ($1 = '' OR tenant_id = $1)
-		ORDER BY created_at DESC, key_id ASC
-	`, strings.TrimSpace(tenantID))
+	rows, err := s.queries.ListAPIKeys(ctx, strings.TrimSpace(tenantID))
 	if err != nil {
 		return nil, fmt.Errorf("list api keys: %w", err)
 	}
-	defer rows.Close()
-	out := make([]TenantAPIKeyRecord, 0)
-	for rows.Next() {
-		var r TenantAPIKeyRecord
-		if err := rows.Scan(
-			&r.KeyID, &r.TenantID, &r.Name, &r.KeyPrefix, &r.KeyHash,
-			&r.Permissions, &r.DataScopes, &r.Status, &r.ExpiresAt, &r.LastUsedAt,
-			&r.CreatedByFP, &r.RevokedByFP, &r.RevokedAt, &r.Revision, &r.CreatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scan api key: %w", err)
-		}
-		out = append(out, r)
+	out := make([]TenantAPIKeyRecord, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, apiKeyFromDB(r))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // GetAPIKey returns one tenant API key metadata record by key_id, or nil if not found.
 func (s *PostgresStore) GetAPIKey(ctx context.Context, keyID string) (*TenantAPIKeyRecord, error) {
-	var r TenantAPIKeyRecord
-	err := s.pool.QueryRow(ctx, `
-		SELECT key_id, tenant_id, name, key_prefix, key_hash,
-		       permissions, data_scopes, status, expires_at, last_used_at,
-		       created_by_fp, revoked_by_fp, revoked_at, revision, created_at
-		FROM tenant_api_keys
-		WHERE key_id = $1
-	`, strings.TrimSpace(keyID)).Scan(
-		&r.KeyID, &r.TenantID, &r.Name, &r.KeyPrefix, &r.KeyHash,
-		&r.Permissions, &r.DataScopes, &r.Status, &r.ExpiresAt, &r.LastUsedAt,
-		&r.CreatedByFP, &r.RevokedByFP, &r.RevokedAt, &r.Revision, &r.CreatedAt,
-	)
+	row, err := s.queries.GetAPIKey(ctx, strings.TrimSpace(keyID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get api key: %w", err)
 	}
-	return &r, nil
+	rec := apiKeyFromDB(row)
+	return &rec, nil
 }
 
 // CreateAPIKey atomically persists a new tenant API key (prefix + HMAC hash only) and records
@@ -1576,47 +1553,44 @@ func (s *PostgresStore) CreateAPIKey(ctx context.Context, rec TenantAPIKeyRecord
 		createdBy = "unknown"
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return TenantAPIKeyRecord{}, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	var (
+		saved     TenantAPIKeyRecord
+		globalRev int64
+	)
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		tenantStatus, err := qtx.LockTenantStatusForShare(ctx, tid)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrControlPlaneNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("check tenant for api key: %w", err)
+		}
+		if tenantStatus != "active" {
+			return fmt.Errorf("%w: cannot create API key for suspended tenant", ErrInvalidControlPlaneInput)
+		}
 
-	var tenantStatus string
-	err = tx.QueryRow(ctx, `SELECT status FROM tenants WHERE tenant_id = $1 FOR SHARE`, tid).Scan(&tenantStatus)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return TenantAPIKeyRecord{}, 0, ErrControlPlaneNotFound
-	}
-	if err != nil {
-		return TenantAPIKeyRecord{}, 0, fmt.Errorf("check tenant for api key: %w", err)
-	}
-	if tenantStatus != "active" {
-		return TenantAPIKeyRecord{}, 0, fmt.Errorf("%w: cannot create API key for suspended tenant", ErrInvalidControlPlaneInput)
-	}
-
-	var saved TenantAPIKeyRecord
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO tenant_api_keys (
-			key_id, tenant_id, name, key_prefix, key_hash,
-			permissions, data_scopes, status, expires_at,
-			created_by_fp, revision, created_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $9, 1, NOW())
-		RETURNING key_id, tenant_id, name, key_prefix, key_hash,
-		          permissions, data_scopes, status, expires_at, last_used_at,
-		          created_by_fp, revoked_by_fp, revoked_at, revision, created_at
-	`, keyID, tid, name, rec.KeyPrefix, rec.KeyHash, perms, scopes, rec.ExpiresAt, createdBy).Scan(
-		&saved.KeyID, &saved.TenantID, &saved.Name, &saved.KeyPrefix, &saved.KeyHash,
-		&saved.Permissions, &saved.DataScopes, &saved.Status, &saved.ExpiresAt, &saved.LastUsedAt,
-		&saved.CreatedByFP, &saved.RevokedByFP, &saved.RevokedAt, &saved.Revision, &saved.CreatedAt,
-	); err != nil {
-		return TenantAPIKeyRecord{}, 0, fmt.Errorf("insert tenant api key: %w", err)
-	}
-
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "api_key", saved.KeyID, "control_plane.api_key.create", saved, actor)
-	if err != nil {
-		return TenantAPIKeyRecord{}, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		row, err := qtx.InsertAPIKey(ctx, db.InsertAPIKeyParams{
+			KeyID:       keyID,
+			TenantID:    tid,
+			Name:        name,
+			KeyPrefix:   rec.KeyPrefix,
+			KeyHash:     rec.KeyHash,
+			Permissions: perms,
+			DataScopes:  scopes,
+			ExpiresAt:   rec.ExpiresAt,
+			CreatedByFp: createdBy,
+		})
+		if err != nil {
+			return fmt.Errorf("insert tenant api key: %w", err)
+		}
+		saved = apiKeyFromDB(row)
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "api_key", saved.KeyID, "control_plane.api_key.create", saved, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return TenantAPIKeyRecord{}, 0, err
 	}
 	return saved, globalRev, nil
@@ -1640,129 +1614,107 @@ func (s *PostgresStore) RotateAPIKey(
 		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, fmt.Errorf("%w: invalid replacement key_prefix or key_hash", ErrInvalidControlPlaneInput)
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var existing TenantAPIKeyRecord
-	err = tx.QueryRow(ctx, `
-		SELECT key_id, tenant_id, name, key_prefix, key_hash,
-		       permissions, data_scopes, status, expires_at, last_used_at,
-		       created_by_fp, revoked_by_fp, revoked_at, revision, created_at
-		FROM tenant_api_keys
-		WHERE key_id = $1
-		FOR UPDATE
-	`, keyID).Scan(
-		&existing.KeyID, &existing.TenantID, &existing.Name, &existing.KeyPrefix, &existing.KeyHash,
-		&existing.Permissions, &existing.DataScopes, &existing.Status, &existing.ExpiresAt, &existing.LastUsedAt,
-		&existing.CreatedByFP, &existing.RevokedByFP, &existing.RevokedAt, &existing.Revision, &existing.CreatedAt,
+	var (
+		revokedOld TenantAPIKeyRecord
+		createdNew TenantAPIKeyRecord
+		globalRev  int64
 	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, ErrControlPlaneNotFound
-	}
-	if err != nil {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, err
-	}
-	if requiredTenantID != "" && existing.TenantID != requiredTenantID {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, ErrControlPlaneForbidden
-	}
-	if expectedRevision != nil && existing.Revision != *expectedRevision {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, ErrRevisionConflict
-	}
-	if existing.Status != "active" {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, fmt.Errorf("%w: cannot rotate a revoked API key", ErrInvalidControlPlaneInput)
-	}
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		existingRow, err := qtx.LockAPIKeyForUpdate(ctx, keyID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrControlPlaneNotFound
+		}
+		if err != nil {
+			return err
+		}
+		existing := apiKeyFromDB(existingRow)
+		if requiredTenantID != "" && existing.TenantID != requiredTenantID {
+			return ErrControlPlaneForbidden
+		}
+		if expectedRevision != nil && existing.Revision != *expectedRevision {
+			return ErrRevisionConflict
+		}
+		if existing.Status != "active" {
+			return fmt.Errorf("%w: cannot rotate a revoked API key", ErrInvalidControlPlaneInput)
+		}
 
-	var tenantStatus string
-	err = tx.QueryRow(ctx, `SELECT status FROM tenants WHERE tenant_id = $1 FOR SHARE`, existing.TenantID).Scan(&tenantStatus)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, ErrControlPlaneNotFound
-	}
-	if err != nil {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, fmt.Errorf("check tenant for api key rotation: %w", err)
-	}
-	if tenantStatus != "active" {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, fmt.Errorf("%w: cannot rotate API key for suspended tenant", ErrInvalidControlPlaneInput)
-	}
+		tenantStatus, err := qtx.LockTenantStatusForShare(ctx, existing.TenantID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrControlPlaneNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("check tenant for api key rotation: %w", err)
+		}
+		if tenantStatus != "active" {
+			return fmt.Errorf("%w: cannot rotate API key for suspended tenant", ErrInvalidControlPlaneInput)
+		}
 
-	actorFP := clampText(actor.SubjectFP, maxAuditFieldBytes)
-	if actorFP == "" {
-		actorFP = "unknown"
-	}
+		actorFP := clampText(actor.SubjectFP, maxAuditFieldBytes)
+		if actorFP == "" {
+			actorFP = "unknown"
+		}
 
-	targetName := strings.TrimSpace(newKey.Name)
-	if targetName == "" {
-		targetName = existing.Name
-	}
-	targetPerms := newKey.Permissions
-	if len(targetPerms) == 0 {
-		targetPerms = existing.Permissions
-	}
-	targetScopes := newKey.DataScopes
-	if len(targetScopes) == 0 {
-		targetScopes = existing.DataScopes
-	}
-	targetExp := newKey.ExpiresAt
-	if targetExp == nil {
-		targetExp = existing.ExpiresAt
-	}
-	tid, cleanName, cleanPerms, cleanScopes, err := ValidateTenantAPIKeyInput(existing.TenantID, targetName, targetPerms, targetScopes, targetExp)
-	if err != nil {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, err
-	}
+		targetName := strings.TrimSpace(newKey.Name)
+		if targetName == "" {
+			targetName = existing.Name
+		}
+		targetPerms := newKey.Permissions
+		if len(targetPerms) == 0 {
+			targetPerms = existing.Permissions
+		}
+		targetScopes := newKey.DataScopes
+		if len(targetScopes) == 0 {
+			targetScopes = existing.DataScopes
+		}
+		targetExp := newKey.ExpiresAt
+		if targetExp == nil {
+			targetExp = existing.ExpiresAt
+		}
+		tid, cleanName, cleanPerms, cleanScopes, err := ValidateTenantAPIKeyInput(existing.TenantID, targetName, targetPerms, targetScopes, targetExp)
+		if err != nil {
+			return err
+		}
 
-	var revokedOld TenantAPIKeyRecord
-	if err := tx.QueryRow(ctx, `
-		UPDATE tenant_api_keys
-		SET status = 'revoked',
-		    revoked_by_fp = $2,
-		    revoked_at = NOW(),
-		    revision = revision + 1
-		WHERE key_id = $1
-		RETURNING key_id, tenant_id, name, key_prefix, key_hash,
-		          permissions, data_scopes, status, expires_at, last_used_at,
-		          created_by_fp, revoked_by_fp, revoked_at, revision, created_at
-	`, existing.KeyID, actorFP).Scan(
-		&revokedOld.KeyID, &revokedOld.TenantID, &revokedOld.Name, &revokedOld.KeyPrefix, &revokedOld.KeyHash,
-		&revokedOld.Permissions, &revokedOld.DataScopes, &revokedOld.Status, &revokedOld.ExpiresAt, &revokedOld.LastUsedAt,
-		&revokedOld.CreatedByFP, &revokedOld.RevokedByFP, &revokedOld.RevokedAt, &revokedOld.Revision, &revokedOld.CreatedAt,
-	); err != nil {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, fmt.Errorf("revoke old api key during rotation: %w", err)
-	}
+		revokedRow, err := qtx.RevokeAPIKeyOnRotate(ctx, db.RevokeAPIKeyOnRotateParams{
+			KeyID:       existing.KeyID,
+			RevokedByFp: actorFP,
+		})
+		if err != nil {
+			return fmt.Errorf("revoke old api key during rotation: %w", err)
+		}
+		revokedOld = apiKeyFromDB(revokedRow)
 
-	newKeyID := strings.TrimSpace(newKey.KeyID)
-	if newKeyID == "" {
-		newKeyID = randomHexID("key")
-	}
-	var createdNew TenantAPIKeyRecord
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO tenant_api_keys (
-			key_id, tenant_id, name, key_prefix, key_hash,
-			permissions, data_scopes, status, expires_at,
-			created_by_fp, revision, created_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $9, 1, NOW())
-		RETURNING key_id, tenant_id, name, key_prefix, key_hash,
-		          permissions, data_scopes, status, expires_at, last_used_at,
-		          created_by_fp, revoked_by_fp, revoked_at, revision, created_at
-	`, newKeyID, tid, cleanName, newKey.KeyPrefix, newKey.KeyHash, cleanPerms, cleanScopes, targetExp, actorFP).Scan(
-		&createdNew.KeyID, &createdNew.TenantID, &createdNew.Name, &createdNew.KeyPrefix, &createdNew.KeyHash,
-		&createdNew.Permissions, &createdNew.DataScopes, &createdNew.Status, &createdNew.ExpiresAt, &createdNew.LastUsedAt,
-		&createdNew.CreatedByFP, &createdNew.RevokedByFP, &createdNew.RevokedAt, &createdNew.Revision, &createdNew.CreatedAt,
-	); err != nil {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, fmt.Errorf("insert rotated api key: %w", err)
-	}
+		newKeyID := strings.TrimSpace(newKey.KeyID)
+		if newKeyID == "" {
+			newKeyID = randomHexID("key")
+		}
+		createdRow, err := qtx.InsertAPIKey(ctx, db.InsertAPIKeyParams{
+			KeyID:       newKeyID,
+			TenantID:    tid,
+			Name:        cleanName,
+			KeyPrefix:   newKey.KeyPrefix,
+			KeyHash:     newKey.KeyHash,
+			Permissions: cleanPerms,
+			DataScopes:  cleanScopes,
+			ExpiresAt:   targetExp,
+			CreatedByFp: actorFP,
+		})
+		if err != nil {
+			return fmt.Errorf("insert rotated api key: %w", err)
+		}
+		createdNew = apiKeyFromDB(createdRow)
 
-	payload := map[string]any{
-		"revoked_key_id": revokedOld.KeyID,
-		"new_key":        createdNew,
-	}
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "api_key", createdNew.KeyID, "control_plane.api_key.rotate", payload, actor)
-	if err != nil {
-		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		payload := map[string]any{
+			"revoked_key_id": revokedOld.KeyID,
+			"new_key":        createdNew,
+		}
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "api_key", createdNew.KeyID, "control_plane.api_key.rotate", payload, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return TenantAPIKeyRecord{}, TenantAPIKeyRecord{}, 0, err
 	}
 	return revokedOld, createdNew, globalRev, nil
@@ -1781,62 +1733,44 @@ func (s *PostgresStore) RevokeAPIKey(
 		return TenantAPIKeyRecord{}, 0, fmt.Errorf("%w: key_id is required", ErrInvalidControlPlaneInput)
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return TenantAPIKeyRecord{}, 0, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	var (
+		saved     TenantAPIKeyRecord
+		globalRev int64
+	)
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		locked, err := qtx.LockAPIKeyTenantAndRevision(ctx, keyID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrControlPlaneNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if requiredTenantID != "" && locked.TenantID != requiredTenantID {
+			return ErrControlPlaneForbidden
+		}
+		if expectedRevision != nil && locked.Revision != *expectedRevision {
+			return ErrRevisionConflict
+		}
 
-	var existingTenant string
-	var existingRev int64
-	err = tx.QueryRow(ctx, `
-		SELECT tenant_id, revision
-		FROM tenant_api_keys
-		WHERE key_id = $1
-		FOR UPDATE
-	`, keyID).Scan(&existingTenant, &existingRev)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return TenantAPIKeyRecord{}, 0, ErrControlPlaneNotFound
-	}
-	if err != nil {
-		return TenantAPIKeyRecord{}, 0, err
-	}
-	if requiredTenantID != "" && existingTenant != requiredTenantID {
-		return TenantAPIKeyRecord{}, 0, ErrControlPlaneForbidden
-	}
-	if expectedRevision != nil && existingRev != *expectedRevision {
-		return TenantAPIKeyRecord{}, 0, ErrRevisionConflict
-	}
-
-	actorFP := clampText(actor.SubjectFP, maxAuditFieldBytes)
-	if actorFP == "" {
-		actorFP = "unknown"
-	}
-
-	var saved TenantAPIKeyRecord
-	if err := tx.QueryRow(ctx, `
-		UPDATE tenant_api_keys
-		SET status = 'revoked',
-		    revoked_by_fp = $2,
-		    revoked_at = COALESCE(revoked_at, NOW()),
-		    revision = revision + 1
-		WHERE key_id = $1
-		RETURNING key_id, tenant_id, name, key_prefix, key_hash,
-		          permissions, data_scopes, status, expires_at, last_used_at,
-		          created_by_fp, revoked_by_fp, revoked_at, revision, created_at
-	`, keyID, actorFP).Scan(
-		&saved.KeyID, &saved.TenantID, &saved.Name, &saved.KeyPrefix, &saved.KeyHash,
-		&saved.Permissions, &saved.DataScopes, &saved.Status, &saved.ExpiresAt, &saved.LastUsedAt,
-		&saved.CreatedByFP, &saved.RevokedByFP, &saved.RevokedAt, &saved.Revision, &saved.CreatedAt,
-	); err != nil {
-		return TenantAPIKeyRecord{}, 0, fmt.Errorf("revoke tenant api key: %w", err)
-	}
-
-	globalRev, _, err := insertControlPlaneAuditAndRevision(ctx, tx, "api_key", saved.KeyID, "control_plane.api_key.revoke", saved, actor)
-	if err != nil {
-		return TenantAPIKeyRecord{}, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
+		actorFP := clampText(actor.SubjectFP, maxAuditFieldBytes)
+		if actorFP == "" {
+			actorFP = "unknown"
+		}
+		row, err := qtx.RevokeAPIKey(ctx, db.RevokeAPIKeyParams{
+			KeyID:       keyID,
+			RevokedByFp: actorFP,
+		})
+		if err != nil {
+			return fmt.Errorf("revoke tenant api key: %w", err)
+		}
+		saved = apiKeyFromDB(row)
+		rev, _, err := insertControlPlaneAuditAndRevision(ctx, qtx, "api_key", saved.KeyID, "control_plane.api_key.revoke", saved, actor)
+		if err != nil {
+			return err
+		}
+		globalRev = rev
+		return nil
+	}); err != nil {
 		return TenantAPIKeyRecord{}, 0, err
 	}
 	return saved, globalRev, nil
@@ -1850,53 +1784,34 @@ func (s *PostgresStore) CreateEmbeddingJob(ctx context.Context, job EmbeddingJob
 	if job.MaxAttempts <= 0 {
 		job.MaxAttempts = 5
 	}
-	var saved EmbeddingJobRecord
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO embedding_jobs (
-			job_id, tenant_id, data_scope, mode, target_model, status,
-			total_docs, processed_docs, failed_docs,
-			attempt, max_attempts, next_run_at, cursor_chunk_id,
-			created_by_fp, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, 0, $8, NOW(), '', $9, NOW(), NOW())
-		RETURNING job_id, tenant_id, data_scope, mode, target_model, status,
-		          total_docs, processed_docs, failed_docs, last_error_code,
-		          lease_owner, lease_expires_at, attempt, max_attempts, next_run_at, cursor_chunk_id,
-		          created_by_fp, created_at, updated_at, finished_at
-	`, job.JobID, job.TenantID, job.DataScope, job.Mode, job.TargetModel, job.Status, job.TotalDocs, job.MaxAttempts, job.CreatedByFP).Scan(
-		&saved.JobID, &saved.TenantID, &saved.DataScope, &saved.Mode, &saved.TargetModel, &saved.Status,
-		&saved.TotalDocs, &saved.ProcessedDocs, &saved.FailedDocs, &saved.LastErrorCode,
-		&saved.LeaseOwner, &saved.LeaseExpiresAt, &saved.Attempt, &saved.MaxAttempts, &saved.NextRunAt, &saved.CursorChunkID,
-		&saved.CreatedByFP, &saved.CreatedAt, &saved.UpdatedAt, &saved.FinishedAt,
-	)
+	row, err := s.queries.CreateEmbeddingJob(ctx, db.CreateEmbeddingJobParams{
+		JobID:       job.JobID,
+		TenantID:    job.TenantID,
+		DataScope:   pgTextFromPtr(job.DataScope),
+		Mode:        job.Mode,
+		TargetModel: job.TargetModel,
+		Status:      job.Status,
+		TotalDocs:   int32(job.TotalDocs),
+		MaxAttempts: int32(job.MaxAttempts),
+		CreatedByFp: job.CreatedByFP,
+	})
 	if err != nil {
 		return EmbeddingJobRecord{}, fmt.Errorf("create embedding job: %w", err)
 	}
-	return saved, nil
+	return embeddingJobFromDB(row), nil
 }
 
 // GetEmbeddingJob fetches one embedding job by ID.
 func (s *PostgresStore) GetEmbeddingJob(ctx context.Context, jobID string) (*EmbeddingJobRecord, error) {
-	var r EmbeddingJobRecord
-	err := s.pool.QueryRow(ctx, `
-		SELECT job_id, tenant_id, data_scope, mode, target_model, status,
-		       total_docs, processed_docs, failed_docs, last_error_code,
-		       lease_owner, lease_expires_at, attempt, max_attempts, next_run_at, cursor_chunk_id,
-		       created_by_fp, created_at, updated_at, finished_at
-		FROM embedding_jobs
-		WHERE job_id = $1
-	`, strings.TrimSpace(jobID)).Scan(
-		&r.JobID, &r.TenantID, &r.DataScope, &r.Mode, &r.TargetModel, &r.Status,
-		&r.TotalDocs, &r.ProcessedDocs, &r.FailedDocs, &r.LastErrorCode,
-		&r.LeaseOwner, &r.LeaseExpiresAt, &r.Attempt, &r.MaxAttempts, &r.NextRunAt, &r.CursorChunkID,
-		&r.CreatedByFP, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt,
-	)
+	row, err := s.queries.GetEmbeddingJob(ctx, strings.TrimSpace(jobID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &r, nil
+	rec := embeddingJobFromDB(row)
+	return &rec, nil
 }
 
 // ListEmbeddingJobs lists recent embedding jobs, optionally filtered by tenant_id.
@@ -1904,66 +1819,33 @@ func (s *PostgresStore) ListEmbeddingJobs(ctx context.Context, tenantID string, 
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT job_id, tenant_id, data_scope, mode, target_model, status,
-		       total_docs, processed_docs, failed_docs, last_error_code,
-		       lease_owner, lease_expires_at, attempt, max_attempts, next_run_at, cursor_chunk_id,
-		       created_by_fp, created_at, updated_at, finished_at
-		FROM embedding_jobs
-		WHERE ($1 = '' OR tenant_id = $1)
-		ORDER BY created_at DESC
-		LIMIT $2
-	`, strings.TrimSpace(tenantID), limit)
+	rows, err := s.queries.ListEmbeddingJobs(ctx, db.ListEmbeddingJobsParams{
+		TenantID:  strings.TrimSpace(tenantID),
+		PageLimit: int32(limit),
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := make([]EmbeddingJobRecord, 0)
-	for rows.Next() {
-		var r EmbeddingJobRecord
-		if err := rows.Scan(
-			&r.JobID, &r.TenantID, &r.DataScope, &r.Mode, &r.TargetModel, &r.Status,
-			&r.TotalDocs, &r.ProcessedDocs, &r.FailedDocs, &r.LastErrorCode,
-			&r.LeaseOwner, &r.LeaseExpiresAt, &r.Attempt, &r.MaxAttempts, &r.NextRunAt, &r.CursorChunkID,
-			&r.CreatedByFP, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
+	out := make([]EmbeddingJobRecord, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, embeddingJobFromDB(r))
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // CancelEmbeddingJob transitions a queued or running embedding job to cancelled while preserving progress counters.
 func (s *PostgresStore) CancelEmbeddingJob(ctx context.Context, jobID string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE embedding_jobs
-		SET status = 'cancelled',
-		    lease_owner = NULL,
-		    lease_expires_at = NULL,
-		    updated_at = NOW(),
-		    finished_at = NOW()
-		WHERE job_id = $1 AND status IN ('queued', 'running')
-	`, jobID)
-	return err
+	return s.queries.CancelEmbeddingJob(ctx, jobID)
 }
 
 // RecoverInterruptedEmbeddingJobs safely re-queues legacy running rows that have no lease timestamp
 // without disturbing queued jobs or active leased jobs owned by live replicas.
 func (s *PostgresStore) RecoverInterruptedEmbeddingJobs(ctx context.Context) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE embedding_jobs
-		SET status = 'queued',
-		    lease_owner = NULL,
-		    lease_expires_at = NULL,
-		    next_run_at = NOW(),
-		    updated_at = NOW()
-		WHERE status = 'running' AND lease_expires_at IS NULL
-	`)
+	affected, err := s.queries.RecoverInterruptedEmbeddingJobs(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("recover interrupted embedding jobs: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	return affected, nil
 }
 
 // ClaimNextEmbeddingJob atomically claims one queued (due) or stale-leased running embedding job
@@ -1979,90 +1861,33 @@ func (s *PostgresStore) ClaimNextEmbeddingJob(ctx context.Context, workerID stri
 		leaseMs = 30000
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			rbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_ = tx.Rollback(rbCtx)
+	var claimed *EmbeddingJobRecord
+	if err := s.execTx(ctx, func(qtx *db.Queries) error {
+		if err := qtx.FailExpiredMaxAttemptEmbeddingJobs(ctx); err != nil {
+			return err
 		}
-	}()
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE embedding_jobs
-		SET status = 'failed',
-		    lease_owner = NULL,
-		    lease_expires_at = NULL,
-		    last_error_code = COALESCE(NULLIF(last_error_code, ''), 'lease_expired_max_attempts'),
-		    finished_at = NOW(),
-		    updated_at = NOW()
-		WHERE job_id IN (
-			SELECT job_id
-			FROM embedding_jobs
-			WHERE status = 'running'
-			  AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
-			  AND attempt >= max_attempts
-			FOR UPDATE SKIP LOCKED
-		)
-	`); err != nil {
-		return nil, err
-	}
-
-	var jobID string
-	err = tx.QueryRow(ctx, `
-		SELECT job_id
-		FROM embedding_jobs
-		WHERE (
-			(status = 'queued' AND next_run_at <= NOW())
-			OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < NOW()))
-		)
-		  AND attempt < max_attempts
-		ORDER BY created_at ASC, job_id ASC
-		FOR UPDATE SKIP LOCKED
-		LIMIT 1
-	`).Scan(&jobID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if err := tx.Commit(ctx); err != nil {
-			return nil, err
+		jobID, err := qtx.PickNextClaimableEmbeddingJob(ctx)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
 		}
-		committed = true
-		return nil, nil
-	}
-	if err != nil {
+		if err != nil {
+			return err
+		}
+		row, err := qtx.ClaimEmbeddingJob(ctx, db.ClaimEmbeddingJobParams{
+			JobID:    jobID,
+			WorkerID: workerID,
+			LeaseMs:  leaseMs,
+		})
+		if err != nil {
+			return err
+		}
+		rec := embeddingJobFromDB(row)
+		claimed = &rec
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-
-	var r EmbeddingJobRecord
-	err = tx.QueryRow(ctx, `
-		UPDATE embedding_jobs
-		SET status = 'running',
-		    lease_owner = $2,
-		    lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 millisecond'),
-		    attempt = attempt + 1,
-		    updated_at = NOW()
-		WHERE job_id = $1
-		RETURNING job_id, tenant_id, data_scope, mode, target_model, status,
-		          total_docs, processed_docs, failed_docs, last_error_code,
-		          lease_owner, lease_expires_at, attempt, max_attempts, next_run_at, cursor_chunk_id,
-		          created_by_fp, created_at, updated_at, finished_at
-	`, jobID, workerID, leaseMs).Scan(
-		&r.JobID, &r.TenantID, &r.DataScope, &r.Mode, &r.TargetModel, &r.Status,
-		&r.TotalDocs, &r.ProcessedDocs, &r.FailedDocs, &r.LastErrorCode,
-		&r.LeaseOwner, &r.LeaseExpiresAt, &r.Attempt, &r.MaxAttempts, &r.NextRunAt, &r.CursorChunkID,
-		&r.CreatedByFP, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	committed = true
-	return &r, nil
+	return claimed, nil
 }
 
 // RenewEmbeddingJobLease extends lease_expires_at if and only if (workerID, attempt) still owns an active lease.
@@ -2071,33 +1896,26 @@ func (s *PostgresStore) RenewEmbeddingJobLease(ctx context.Context, jobID, worke
 	if leaseMs < 100 {
 		leaseMs = 30000
 	}
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE embedding_jobs
-		SET lease_expires_at = NOW() + ($4::bigint * INTERVAL '1 millisecond'),
-		    updated_at = NOW()
-		WHERE job_id = $1
-		  AND status = 'running'
-		  AND lease_owner = $2
-		  AND attempt = $3
-		  AND lease_expires_at > NOW()
-	`, jobID, workerID, attempt, leaseMs)
+	affected, err := s.queries.RenewEmbeddingJobLease(ctx, db.RenewEmbeddingJobLeaseParams{
+		JobID:    jobID,
+		WorkerID: workerID,
+		Attempt:  int32(attempt),
+		LeaseMs:  leaseMs,
+	})
 	if err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() > 0, nil
+	return affected > 0, nil
 }
 
 // CountChunksForEmbedding counts document_chunks targeted by a backfill/reindex job.
 func (s *PostgresStore) CountChunksForEmbedding(ctx context.Context, tenantID, dataScope, mode string) (int, error) {
-	var count int
-	err := s.pool.QueryRow(ctx, `
-		SELECT COUNT(*)
-		FROM document_chunks
-		WHERE tenant_id = $1
-		  AND ($2 = '' OR data_scope = $2)
-		  AND ($3 = 'reindex_all' OR embedding IS NULL)
-	`, strings.TrimSpace(tenantID), strings.TrimSpace(dataScope), mode).Scan(&count)
-	return count, err
+	count, err := s.queries.CountChunksForEmbedding(ctx, db.CountChunksForEmbeddingParams{
+		TenantID:  strings.TrimSpace(tenantID),
+		DataScope: strings.TrimSpace(dataScope),
+		Mode:      mode,
+	})
+	return int(count), err
 }
 
 // ListChunksForEmbeddingBatch keyset-paginates document_chunks to embed after cursorChunkID.
@@ -2105,30 +1923,28 @@ func (s *PostgresStore) ListChunksForEmbeddingBatch(ctx context.Context, tenantI
 	if batchSize <= 0 || batchSize > 64 {
 		batchSize = 16
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT c.id, c.document_id, c.chunk_index, c.heading_path, d.title, c.content
-		FROM document_chunks c
-		JOIN documents d ON d.id = c.document_id AND d.tenant_id = c.tenant_id
-		WHERE c.tenant_id = $1
-		  AND ($2 = '' OR c.data_scope = $2)
-		  AND ($3 = 'reindex_all' OR c.embedding IS NULL)
-		  AND c.id > $4
-		ORDER BY c.id ASC
-		LIMIT $5
-	`, strings.TrimSpace(tenantID), strings.TrimSpace(dataScope), mode, cursorChunkID, batchSize)
+	rows, err := s.queries.ListChunksForEmbeddingBatch(ctx, db.ListChunksForEmbeddingBatchParams{
+		TenantID:      strings.TrimSpace(tenantID),
+		DataScope:     strings.TrimSpace(dataScope),
+		Mode:          mode,
+		CursorChunkID: cursorChunkID,
+		BatchSize:     int32(batchSize),
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := make([]EmbeddingChunkItem, 0, batchSize)
-	for rows.Next() {
-		var item EmbeddingChunkItem
-		if err := rows.Scan(&item.ChunkID, &item.DocumentID, &item.ChunkIndex, &item.HeadingPath, &item.Title, &item.Content); err != nil {
-			return nil, err
-		}
-		out = append(out, item)
+	out := make([]EmbeddingChunkItem, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, EmbeddingChunkItem{
+			ChunkID:     r.ID,
+			DocumentID:  r.DocumentID,
+			ChunkIndex:  int(r.ChunkIndex),
+			HeadingPath: r.HeadingPath,
+			Title:       r.Title,
+			Content:     r.Content,
+		})
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // CommitEmbeddingBatchAndAdvance atomically validates the worker's lease fence (status, owner, attempt, expiry),
@@ -2151,130 +1967,94 @@ func (s *PostgresStore) CommitEmbeddingBatchAndAdvance(
 		}
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			rbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_ = tx.Rollback(rbCtx)
-		}
-	}()
-
-	var lockedJobID string
-	err = tx.QueryRow(ctx, `
-		SELECT job_id
-		FROM embedding_jobs
-		WHERE job_id = $1
-		  AND status = 'running'
-		  AND lease_owner = $2
-		  AND attempt = $3
-		  AND lease_expires_at > NOW()
-		FOR UPDATE
-	`, jobID, workerID, attempt).Scan(&lockedJobID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrJobLeaseLost
-	}
-	if err != nil {
-		return err
-	}
-
-	ordered := make([]ChunkEmbeddingUpdate, len(updates))
-	copy(ordered, updates)
-	sort.Slice(ordered, func(i, j int) bool {
-		if ordered[i].DocumentID != ordered[j].DocumentID {
-			return ordered[i].DocumentID < ordered[j].DocumentID
-		}
-		if ordered[i].ChunkIndex != ordered[j].ChunkIndex {
-			return ordered[i].ChunkIndex < ordered[j].ChunkIndex
-		}
-		return ordered[i].ChunkID < ordered[j].ChunkID
-	})
-	syncedParents := make(map[string]struct{}, len(ordered))
-	for _, u := range ordered {
-		docID := strings.TrimSpace(u.DocumentID)
-		if docID != "" {
-			if _, alreadySynced := syncedParents[docID]; !alreadySynced {
-				if u.ChunkIndex == 0 {
-					if _, err := tx.Exec(ctx, `
-						UPDATE documents
-						SET embedding = $3::vector, updated_at = NOW()
-						WHERE tenant_id = $1 AND id = $2
-					`, u.TenantID, docID, u.VectorLiteral); err != nil {
-						return err
-					}
-				} else {
-					if _, err := tx.Exec(ctx, `
-						UPDATE documents
-						SET embedding = $3::vector, updated_at = NOW()
-						WHERE tenant_id = $1 AND id = $2 AND embedding IS NULL
-					`, u.TenantID, docID, u.VectorLiteral); err != nil {
-						return err
-					}
-				}
-				syncedParents[docID] = struct{}{}
+	return s.execTx(ctx, func(qtx *db.Queries) error {
+		if _, err := qtx.LockActiveEmbeddingJobForUpdate(ctx, db.LockActiveEmbeddingJobForUpdateParams{
+			JobID:    jobID,
+			WorkerID: workerID,
+			Attempt:  int32(attempt),
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrJobLeaseLost
 			}
-		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE document_chunks
-			SET embedding = $3::vector, updated_at = NOW()
-			WHERE tenant_id = $1 AND id = $2
-		`, u.TenantID, u.ChunkID, u.VectorLiteral); err != nil {
 			return err
 		}
-	}
 
-	tag, err := tx.Exec(ctx, `
-		UPDATE embedding_jobs
-		SET processed_docs = processed_docs + $4,
-		    failed_docs = failed_docs + $5,
-		    total_docs = GREATEST(total_docs, processed_docs + $4 + failed_docs + $5),
-		    cursor_chunk_id = $6,
-		    last_error_code = COALESCE($7, last_error_code),
-		    updated_at = NOW()
-		WHERE job_id = $1
-		  AND status = 'running'
-		  AND lease_owner = $2
-		  AND attempt = $3
-		  AND lease_expires_at > NOW()
-	`, jobID, workerID, attempt, processedDelta, failedDelta, nextCursor, lastErrCode)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrJobLeaseLost
-	}
+		ordered := make([]ChunkEmbeddingUpdate, len(updates))
+		copy(ordered, updates)
+		sort.Slice(ordered, func(i, j int) bool {
+			if ordered[i].DocumentID != ordered[j].DocumentID {
+				return ordered[i].DocumentID < ordered[j].DocumentID
+			}
+			if ordered[i].ChunkIndex != ordered[j].ChunkIndex {
+				return ordered[i].ChunkIndex < ordered[j].ChunkIndex
+			}
+			return ordered[i].ChunkID < ordered[j].ChunkID
+		})
+		syncedParents := make(map[string]struct{}, len(ordered))
+		for _, u := range ordered {
+			docID := strings.TrimSpace(u.DocumentID)
+			if docID != "" {
+				if _, alreadySynced := syncedParents[docID]; !alreadySynced {
+					if u.ChunkIndex == 0 {
+						if err := qtx.UpdateDocumentEmbedding(ctx, db.UpdateDocumentEmbeddingParams{
+							TenantID:  u.TenantID,
+							ID:        docID,
+							Embedding: u.VectorLiteral,
+						}); err != nil {
+							return err
+						}
+					} else {
+						if err := qtx.UpdateDocumentEmbeddingIfNull(ctx, db.UpdateDocumentEmbeddingIfNullParams{
+							TenantID:  u.TenantID,
+							ID:        docID,
+							Embedding: u.VectorLiteral,
+						}); err != nil {
+							return err
+						}
+					}
+					syncedParents[docID] = struct{}{}
+				}
+			}
+			if err := qtx.UpdateChunkEmbedding(ctx, db.UpdateChunkEmbeddingParams{
+				TenantID:  u.TenantID,
+				ID:        u.ChunkID,
+				Embedding: u.VectorLiteral,
+			}); err != nil {
+				return err
+			}
+		}
 
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
-	committed = true
-	return nil
+		affected, err := qtx.AdvanceEmbeddingJobProgress(ctx, db.AdvanceEmbeddingJobProgressParams{
+			JobID:          jobID,
+			WorkerID:       workerID,
+			Attempt:        int32(attempt),
+			ProcessedDelta: int32(processedDelta),
+			FailedDelta:    int32(failedDelta),
+			CursorChunkID:  nextCursor,
+			LastErrorCode:  pgTextFromPtr(lastErrCode),
+		})
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrJobLeaseLost
+		}
+		return nil
+	})
 }
 
 // CompleteEmbeddingJob marks a running job owned by (workerID, attempt) with an active lease as completed (or failed if all failed)
 // and releases its lease.
 func (s *PostgresStore) CompleteEmbeddingJob(ctx context.Context, jobID, workerID string, attempt int) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE embedding_jobs
-		SET status = CASE WHEN failed_docs > 0 AND processed_docs = 0 THEN 'failed' ELSE 'completed' END,
-		    lease_owner = NULL,
-		    lease_expires_at = NULL,
-		    updated_at = NOW(),
-		    finished_at = NOW()
-		WHERE job_id = $1
-		  AND status = 'running'
-		  AND lease_owner = $2
-		  AND attempt = $3
-		  AND lease_expires_at > NOW()
-	`, jobID, workerID, attempt)
+	affected, err := s.queries.CompleteEmbeddingJob(ctx, db.CompleteEmbeddingJobParams{
+		JobID:    jobID,
+		WorkerID: workerID,
+		Attempt:  int32(attempt),
+	})
 	if err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() > 0, nil
+	return affected > 0, nil
 }
 
 // RescheduleOrFailEmbeddingJob transitions a running job owned by (workerID, attempt) with an active lease either back to 'queued'
@@ -2290,23 +2070,15 @@ func (s *PostgresStore) RescheduleOrFailEmbeddingJob(
 	if backoffMs < 0 {
 		backoffMs = 0
 	}
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE embedding_jobs
-		SET status = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'queued' END,
-		    last_error_code = $4,
-		    lease_owner = NULL,
-		    lease_expires_at = NULL,
-		    next_run_at = CASE WHEN attempt >= max_attempts THEN next_run_at ELSE NOW() + ($5::bigint * INTERVAL '1 millisecond') END,
-		    finished_at = CASE WHEN attempt >= max_attempts THEN NOW() ELSE NULL END,
-		    updated_at = NOW()
-		WHERE job_id = $1
-		  AND status = 'running'
-		  AND lease_owner = $2
-		  AND attempt = $3
-		  AND lease_expires_at > NOW()
-	`, jobID, workerID, attempt, lastErrCode, backoffMs)
+	affected, err := s.queries.RescheduleOrFailEmbeddingJob(ctx, db.RescheduleOrFailEmbeddingJobParams{
+		JobID:         jobID,
+		WorkerID:      workerID,
+		Attempt:       int32(attempt),
+		LastErrorCode: lastErrCode,
+		BackoffMs:     backoffMs,
+	})
 	if err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() > 0, nil
+	return affected > 0, nil
 }

@@ -254,8 +254,8 @@ func (s *PostgresStore) ListEvalDatasets(ctx context.Context, tenantID string, l
 			CaseCount:   int(row.CaseCount),
 			Revision:    row.Revision,
 			CreatedByFP: row.CreatedByFp,
-			CreatedAt:   row.CreatedAt.Time,
-			UpdatedAt:   row.UpdatedAt.Time,
+			CreatedAt:   row.CreatedAt,
+			UpdatedAt:   row.UpdatedAt,
 		})
 	}
 	return items, int(total32), nil
@@ -271,50 +271,70 @@ func (s *PostgresStore) UpsertEvalDataset(ctx context.Context, rec EvalDatasetRe
 	if err != nil {
 		return EvalDatasetRecord{}, err
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return EvalDatasetRecord{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	qtx := s.queries.WithTx(tx)
-
-	locked, err := qtx.LockEvalDataset(ctx, validated.DatasetID)
-	exists := true
-	if errors.Is(err, pgx.ErrNoRows) {
-		exists = false
-	} else if err != nil {
-		return EvalDatasetRecord{}, err
-	}
-	if exists && locked.TenantID != validated.TenantID {
-		return EvalDatasetRecord{}, ErrControlPlaneNotFound
-	}
-	if !exists {
-		count, err := qtx.CountEvalDatasetsByTenant(ctx, validated.TenantID)
-		if err != nil {
-			return EvalDatasetRecord{}, err
+	var result EvalDatasetRecord
+	err = s.execTx(ctx, func(qtx *db.Queries) error {
+		locked, err := qtx.LockEvalDataset(ctx, validated.DatasetID)
+		exists := true
+		if errors.Is(err, pgx.ErrNoRows) {
+			exists = false
+		} else if err != nil {
+			return err
 		}
-		if int(count) >= MaxEvalDatasetsPerTenant {
-			return EvalDatasetRecord{}, fmt.Errorf("%w: tenant dataset limit (%d) reached", ErrInvalidControlPlaneInput, MaxEvalDatasetsPerTenant)
+		if exists && locked.TenantID != validated.TenantID {
+			return ErrControlPlaneNotFound
 		}
-		if expectedRev != nil && *expectedRev != 0 {
-			return EvalDatasetRecord{}, ErrRevisionConflict
+		if !exists {
+			count, err := qtx.CountEvalDatasetsByTenant(ctx, validated.TenantID)
+			if err != nil {
+				return err
+			}
+			if int(count) >= MaxEvalDatasetsPerTenant {
+				return fmt.Errorf("%w: tenant dataset limit (%d) reached", ErrInvalidControlPlaneInput, MaxEvalDatasetsPerTenant)
+			}
+			if expectedRev != nil && *expectedRev != 0 {
+				return ErrRevisionConflict
+			}
+			row, err := qtx.InsertEvalDataset(ctx, db.InsertEvalDatasetParams{
+				DatasetID:   validated.DatasetID,
+				TenantID:    validated.TenantID,
+				Name:        validated.Name,
+				Description: validated.Description,
+				CasesJson:   casesRaw,
+				CaseCount:   int32(validated.CaseCount),
+				CreatedByFp: validated.CreatedByFP,
+			})
+			if err != nil {
+				return err
+			}
+			result = EvalDatasetRecord{
+				DatasetID:   row.DatasetID,
+				TenantID:    row.TenantID,
+				Name:        row.Name,
+				Description: row.Description,
+				Cases:       validated.Cases,
+				CaseCount:   int(row.CaseCount),
+				Revision:    row.Revision,
+				CreatedByFP: row.CreatedByFp,
+				CreatedAt:   row.CreatedAt,
+				UpdatedAt:   row.UpdatedAt,
+			}
+			return nil
 		}
-		row, err := qtx.InsertEvalDataset(ctx, db.InsertEvalDatasetParams{
+		if expectedRev != nil && *expectedRev != locked.Revision {
+			return ErrRevisionConflict
+		}
+		row, err := qtx.UpdateEvalDataset(ctx, db.UpdateEvalDatasetParams{
 			DatasetID:   validated.DatasetID,
 			TenantID:    validated.TenantID,
 			Name:        validated.Name,
 			Description: validated.Description,
 			CasesJson:   casesRaw,
 			CaseCount:   int32(validated.CaseCount),
-			CreatedByFp: validated.CreatedByFP,
 		})
 		if err != nil {
-			return EvalDatasetRecord{}, err
+			return err
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return EvalDatasetRecord{}, err
-		}
-		return EvalDatasetRecord{
+		result = EvalDatasetRecord{
 			DatasetID:   row.DatasetID,
 			TenantID:    row.TenantID,
 			Name:        row.Name,
@@ -323,39 +343,15 @@ func (s *PostgresStore) UpsertEvalDataset(ctx context.Context, rec EvalDatasetRe
 			CaseCount:   int(row.CaseCount),
 			Revision:    row.Revision,
 			CreatedByFP: row.CreatedByFp,
-			CreatedAt:   row.CreatedAt.Time,
-			UpdatedAt:   row.UpdatedAt.Time,
-		}, nil
-	}
-	if expectedRev != nil && *expectedRev != locked.Revision {
-		return EvalDatasetRecord{}, ErrRevisionConflict
-	}
-	row, err := qtx.UpdateEvalDataset(ctx, db.UpdateEvalDatasetParams{
-		DatasetID:   validated.DatasetID,
-		TenantID:    validated.TenantID,
-		Name:        validated.Name,
-		Description: validated.Description,
-		CasesJson:   casesRaw,
-		CaseCount:   int32(validated.CaseCount),
+			CreatedAt:   row.CreatedAt,
+			UpdatedAt:   row.UpdatedAt,
+		}
+		return nil
 	})
 	if err != nil {
 		return EvalDatasetRecord{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return EvalDatasetRecord{}, err
-	}
-	return EvalDatasetRecord{
-		DatasetID:   row.DatasetID,
-		TenantID:    row.TenantID,
-		Name:        row.Name,
-		Description: row.Description,
-		Cases:       validated.Cases,
-		CaseCount:   int(row.CaseCount),
-		Revision:    row.Revision,
-		CreatedByFP: row.CreatedByFp,
-		CreatedAt:   row.CreatedAt.Time,
-		UpdatedAt:   row.UpdatedAt.Time,
-	}, nil
+	return result, nil
 }
 
 // DeleteEvalDataset deletes a tenant-scoped evaluation dataset.
@@ -421,7 +417,7 @@ func (s *PostgresStore) ListEvalRuns(ctx context.Context, tenantID, datasetID st
 			Summary:          summary,
 			Status:           row.Status,
 			CreatedByFP:      row.CreatedByFp,
-			CreatedAt:        row.CreatedAt.Time,
+			CreatedAt:        row.CreatedAt,
 		})
 	}
 	return items, int(total32), nil
@@ -457,7 +453,7 @@ func (s *PostgresStore) GetEvalRun(ctx context.Context, tenantID, runID string) 
 		CaseOutcomes:     outcomes,
 		Status:           row.Status,
 		CreatedByFP:      row.CreatedByFp,
-		CreatedAt:        row.CreatedAt.Time,
+		CreatedAt:        row.CreatedAt,
 	}, nil
 }
 
@@ -510,7 +506,7 @@ func (s *PostgresStore) CreateEvalRun(ctx context.Context, rec EvalRunRecord) (E
 		CaseOutcomes:     validated.CaseOutcomes,
 		Status:           row.Status,
 		CreatedByFP:      row.CreatedByFp,
-		CreatedAt:        row.CreatedAt.Time,
+		CreatedAt:        row.CreatedAt,
 	}, nil
 }
 

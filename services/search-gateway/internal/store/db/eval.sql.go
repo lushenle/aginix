@@ -7,6 +7,7 @@ package db
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -32,8 +33,8 @@ WHERE tenant_id = $1::text
 `
 
 type CountEvalRunsByTenantParams struct {
-	TenantID  string
-	DatasetID pgtype.Text
+	TenantID  string      `json:"tenant_id"`
+	DatasetID pgtype.Text `json:"dataset_id"`
 }
 
 func (q *Queries) CountEvalRunsByTenant(ctx context.Context, arg CountEvalRunsByTenantParams) (int32, error) {
@@ -50,8 +51,8 @@ WHERE dataset_id = $1::text
 `
 
 type DeleteEvalDatasetParams struct {
-	DatasetID string
-	TenantID  string
+	DatasetID string `json:"dataset_id"`
+	TenantID  string `json:"tenant_id"`
 }
 
 func (q *Queries) DeleteEvalDataset(ctx context.Context, arg DeleteEvalDatasetParams) (int64, error) {
@@ -69,8 +70,8 @@ WHERE run_id = $1::text
 `
 
 type DeleteEvalRunParams struct {
-	RunID    string
-	TenantID string
+	RunID    string `json:"run_id"`
+	TenantID string `json:"tenant_id"`
 }
 
 func (q *Queries) DeleteEvalRun(ctx context.Context, arg DeleteEvalRunParams) (int64, error) {
@@ -112,21 +113,21 @@ WHERE run_id = $1::text
 `
 
 type GetEvalRunByTenantParams struct {
-	RunID    string
-	TenantID string
+	RunID    string `json:"run_id"`
+	TenantID string `json:"tenant_id"`
 }
 
 type GetEvalRunByTenantRow struct {
-	RunID                string
-	DatasetID            string
-	TenantID             string
-	Label                string
-	ExperimentConfigJson []byte
-	SummaryJson          []byte
-	CaseOutcomesJson     []byte
-	Status               string
-	CreatedByFp          string
-	CreatedAt            pgtype.Timestamptz
+	RunID                string    `json:"run_id"`
+	DatasetID            string    `json:"dataset_id"`
+	TenantID             string    `json:"tenant_id"`
+	Label                string    `json:"label"`
+	ExperimentConfigJson []byte    `json:"experiment_config_json"`
+	SummaryJson          []byte    `json:"summary_json"`
+	CaseOutcomesJson     []byte    `json:"case_outcomes_json"`
+	Status               string    `json:"status"`
+	CreatedByFp          string    `json:"created_by_fp"`
+	CreatedAt            time.Time `json:"created_at"`
 }
 
 func (q *Queries) GetEvalRunByTenant(ctx context.Context, arg GetEvalRunByTenantParams) (GetEvalRunByTenantRow, error) {
@@ -176,25 +177,25 @@ RETURNING dataset_id, tenant_id, name, description, case_count, revision, create
 `
 
 type InsertEvalDatasetParams struct {
-	DatasetID   string
-	TenantID    string
-	Name        string
-	Description string
-	CasesJson   []byte
-	CaseCount   int32
-	CreatedByFp string
+	DatasetID   string `json:"dataset_id"`
+	TenantID    string `json:"tenant_id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	CasesJson   []byte `json:"cases_json"`
+	CaseCount   int32  `json:"case_count"`
+	CreatedByFp string `json:"created_by_fp"`
 }
 
 type InsertEvalDatasetRow struct {
-	DatasetID   string
-	TenantID    string
-	Name        string
-	Description string
-	CaseCount   int32
-	Revision    int64
-	CreatedByFp string
-	CreatedAt   pgtype.Timestamptz
-	UpdatedAt   pgtype.Timestamptz
+	DatasetID   string    `json:"dataset_id"`
+	TenantID    string    `json:"tenant_id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	CaseCount   int32     `json:"case_count"`
+	Revision    int64     `json:"revision"`
+	CreatedByFp string    `json:"created_by_fp"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 func (q *Queries) InsertEvalDataset(ctx context.Context, arg InsertEvalDatasetParams) (InsertEvalDatasetRow, error) {
@@ -251,25 +252,25 @@ RETURNING run_id, COALESCE(dataset_id, '')::text AS dataset_id, tenant_id, label
 `
 
 type InsertEvalRunParams struct {
-	RunID                string
-	DatasetID            pgtype.Text
-	TenantID             string
-	Label                string
-	ExperimentConfigJson []byte
-	SummaryJson          []byte
-	CaseOutcomesJson     []byte
-	Status               string
-	CreatedByFp          string
+	RunID                string      `json:"run_id"`
+	DatasetID            pgtype.Text `json:"dataset_id"`
+	TenantID             string      `json:"tenant_id"`
+	Label                string      `json:"label"`
+	ExperimentConfigJson []byte      `json:"experiment_config_json"`
+	SummaryJson          []byte      `json:"summary_json"`
+	CaseOutcomesJson     []byte      `json:"case_outcomes_json"`
+	Status               string      `json:"status"`
+	CreatedByFp          string      `json:"created_by_fp"`
 }
 
 type InsertEvalRunRow struct {
-	RunID       string
-	DatasetID   string
-	TenantID    string
-	Label       string
-	Status      string
-	CreatedByFp string
-	CreatedAt   pgtype.Timestamptz
+	RunID       string    `json:"run_id"`
+	DatasetID   string    `json:"dataset_id"`
+	TenantID    string    `json:"tenant_id"`
+	Label       string    `json:"label"`
+	Status      string    `json:"status"`
+	CreatedByFp string    `json:"created_by_fp"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 func (q *Queries) InsertEvalRun(ctx context.Context, arg InsertEvalRunParams) (InsertEvalRunRow, error) {
@@ -316,9 +317,9 @@ LIMIT $2::int OFFSET $3::int
 `
 
 type ListEvalDatasetsByTenantParams struct {
-	TenantID   string
-	PageLimit  int32
-	PageOffset int32
+	TenantID   string `json:"tenant_id"`
+	PageLimit  int32  `json:"page_limit"`
+	PageOffset int32  `json:"page_offset"`
 }
 
 func (q *Queries) ListEvalDatasetsByTenant(ctx context.Context, arg ListEvalDatasetsByTenantParams) ([]EvalDataset, error) {
@@ -371,22 +372,22 @@ LIMIT $3::int OFFSET $4::int
 `
 
 type ListEvalRunsByTenantParams struct {
-	TenantID   string
-	DatasetID  pgtype.Text
-	PageLimit  int32
-	PageOffset int32
+	TenantID   string      `json:"tenant_id"`
+	DatasetID  pgtype.Text `json:"dataset_id"`
+	PageLimit  int32       `json:"page_limit"`
+	PageOffset int32       `json:"page_offset"`
 }
 
 type ListEvalRunsByTenantRow struct {
-	RunID                string
-	DatasetID            string
-	TenantID             string
-	Label                string
-	ExperimentConfigJson []byte
-	SummaryJson          []byte
-	Status               string
-	CreatedByFp          string
-	CreatedAt            pgtype.Timestamptz
+	RunID                string    `json:"run_id"`
+	DatasetID            string    `json:"dataset_id"`
+	TenantID             string    `json:"tenant_id"`
+	Label                string    `json:"label"`
+	ExperimentConfigJson []byte    `json:"experiment_config_json"`
+	SummaryJson          []byte    `json:"summary_json"`
+	Status               string    `json:"status"`
+	CreatedByFp          string    `json:"created_by_fp"`
+	CreatedAt            time.Time `json:"created_at"`
 }
 
 func (q *Queries) ListEvalRunsByTenant(ctx context.Context, arg ListEvalRunsByTenantParams) ([]ListEvalRunsByTenantRow, error) {
@@ -432,8 +433,8 @@ FOR UPDATE
 `
 
 type LockEvalDatasetRow struct {
-	TenantID string
-	Revision int64
+	TenantID string `json:"tenant_id"`
+	Revision int64  `json:"revision"`
 }
 
 func (q *Queries) LockEvalDataset(ctx context.Context, datasetID string) (LockEvalDatasetRow, error) {
@@ -458,24 +459,24 @@ RETURNING dataset_id, tenant_id, name, description, case_count, revision, create
 `
 
 type UpdateEvalDatasetParams struct {
-	Name        string
-	Description string
-	CasesJson   []byte
-	CaseCount   int32
-	DatasetID   string
-	TenantID    string
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	CasesJson   []byte `json:"cases_json"`
+	CaseCount   int32  `json:"case_count"`
+	DatasetID   string `json:"dataset_id"`
+	TenantID    string `json:"tenant_id"`
 }
 
 type UpdateEvalDatasetRow struct {
-	DatasetID   string
-	TenantID    string
-	Name        string
-	Description string
-	CaseCount   int32
-	Revision    int64
-	CreatedByFp string
-	CreatedAt   pgtype.Timestamptz
-	UpdatedAt   pgtype.Timestamptz
+	DatasetID   string    `json:"dataset_id"`
+	TenantID    string    `json:"tenant_id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	CaseCount   int32     `json:"case_count"`
+	Revision    int64     `json:"revision"`
+	CreatedByFp string    `json:"created_by_fp"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 func (q *Queries) UpdateEvalDataset(ctx context.Context, arg UpdateEvalDatasetParams) (UpdateEvalDatasetRow, error) {
