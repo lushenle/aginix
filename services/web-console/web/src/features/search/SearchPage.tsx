@@ -22,11 +22,13 @@ import {
   ApiError,
   executeSearch,
   fetchAdminModels,
+  fetchKBFolders,
   fetchKBSpaces,
   streamSearch,
 } from "../../lib/api";
 import type {
   GroundingStatus,
+  KnowledgeFolderRecord,
   KnowledgeSpaceRecord,
   PublicSearchHit,
   SearchBudgetOverride,
@@ -90,6 +92,8 @@ export function SearchPage() {
   const [selectedScopes, setSelectedScopes] = useState<string[] | null>(null);
   const [spaces, setSpaces] = useState<KnowledgeSpaceRecord[]>([]);
   const [selectedSpaceId, setSelectedSpaceId] = useState("");
+  const [spaceFolders, setSpaceFolders] = useState<KnowledgeFolderRecord[]>([]);
+  const [selectedFolderPrefix, setSelectedFolderPrefix] = useState("");
   const [showSnippetModal, setShowSnippetModal] = useState(false);
   const [snippetLang, setSnippetLang] = useState<ApiSnippetLang>("curl");
 
@@ -139,6 +143,25 @@ export function SearchPage() {
       .then(setSpaces)
       .catch(() => setSpaces([]));
   }, []);
+
+  useEffect(() => {
+    setSelectedFolderPrefix("");
+    setSpaceFolders([]);
+    if (!selectedSpaceId) {
+      return;
+    }
+    let cancelled = false;
+    void fetchKBFolders(selectedSpaceId)
+      .then((folders) => {
+        if (!cancelled) setSpaceFolders(folders);
+      })
+      .catch(() => {
+        if (!cancelled) setSpaceFolders([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSpaceId]);
 
   const availableScopes = useMemo(() => identity?.data_scopes ?? [], [identity?.data_scopes]);
   const effectiveScopes = useMemo(() => {
@@ -209,6 +232,7 @@ export function SearchPage() {
         answer_mode: answerMode,
         data_scopes: narrowedScopes,
         space_id: selectedSpaceId || undefined,
+        folder_path_prefix: selectedFolderPrefix.trim() || undefined,
         budget: buildBudgetOverride(),
       };
 
@@ -741,7 +765,7 @@ export function SearchPage() {
         {showAdvanced && (
           <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4">
             {spaces.length > 0 && (
-              <div className="mb-3">
+              <div className="mb-3 flex flex-wrap gap-3">
                 <label className="text-xs font-medium text-slate-700">
                   {t("kb.spacesTitle")}
                   <select
@@ -758,6 +782,24 @@ export function SearchPage() {
                     ))}
                   </select>
                 </label>
+                {selectedSpaceId && spaceFolders.length > 0 && (
+                  <label className="text-xs font-medium text-slate-700">
+                    {t("search.folderPrefixLabel")}
+                    <select
+                      aria-label={t("search.folderPrefixLabel")}
+                      value={selectedFolderPrefix}
+                      onChange={(e) => setSelectedFolderPrefix(e.target.value)}
+                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-900 sm:w-64"
+                    >
+                      <option value="">{t("search.folderPrefixAll")}</option>
+                      {spaceFolders.map((fld) => (
+                        <option key={fld.folder_id} value={fld.path}>
+                          {fld.path}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
               </div>
             )}
             <div className="grid gap-3 sm:grid-cols-3">

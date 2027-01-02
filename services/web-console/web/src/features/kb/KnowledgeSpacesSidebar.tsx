@@ -13,6 +13,16 @@ interface KnowledgeSpacesSidebarProps {
   onSelectSpace: (spaceId: string) => void;
   onSelectFolder: (folderId: string) => void;
   onCreateSpace: (payload: { data_scope: string; name: string }) => Promise<void>;
+  onUpdateSpace?: (
+    spaceId: string,
+    payload: {
+      name: string;
+      description?: string;
+      default_sensitivity?: string;
+      default_chunk_max_chars?: number | null;
+      default_chunk_overlap_chars?: number | null;
+    },
+  ) => Promise<void>;
   onDeleteSpace: (spaceId: string) => Promise<void>;
   onCreateFolder: (spaceId: string, name: string, parentId: string | null) => Promise<void>;
   onRenameFolder: (spaceId: string, folderId: string, newName: string) => Promise<void>;
@@ -29,6 +39,7 @@ export function KnowledgeSpacesSidebar({
   onSelectSpace,
   onSelectFolder,
   onCreateSpace,
+  onUpdateSpace,
   onDeleteSpace,
   onCreateFolder,
   onRenameFolder,
@@ -38,6 +49,10 @@ export function KnowledgeSpacesSidebar({
   const [creatingSpace, setCreatingSpace] = useState(false);
   const [newSpaceName, setNewSpaceName] = useState("");
   const [newSpaceScope, setNewSpaceScope] = useState(scopes[0] ?? "docs");
+  const [editingSpaceId, setEditingSpaceId] = useState<string | null>(null);
+  const [editSpaceName, setEditSpaceName] = useState("");
+  const [editSpaceDesc, setEditSpaceDesc] = useState("");
+  const [savingSpaceId, setSavingSpaceId] = useState<string | null>(null);
 
   const [creatingFolderParent, setCreatingFolderParent] = useState<string | null | undefined>(
     undefined,
@@ -54,6 +69,23 @@ export function KnowledgeSpacesSidebar({
     await onCreateSpace({ data_scope: newSpaceScope || scopes[0] || "docs", name: clean });
     setNewSpaceName("");
     setCreatingSpace(false);
+  };
+
+  const submitEditSpace = async (space: KnowledgeSpaceRecord) => {
+    const clean = editSpaceName.trim();
+    if (!clean || !onUpdateSpace || savingSpaceId !== null) return;
+    setSavingSpaceId(space.space_id);
+    try {
+      await onUpdateSpace(space.space_id, {
+        name: clean,
+        description: editSpaceDesc.trim(),
+      });
+      setEditingSpaceId((current) => (current === space.space_id ? null : current));
+    } catch {
+      // Keep edit form open with user's draft so they can retry.
+    } finally {
+      setSavingSpaceId(null);
+    }
   };
 
   const submitCreateFolder = async () => {
@@ -144,29 +176,83 @@ export function KnowledgeSpacesSidebar({
                 : "text-slate-700 hover:bg-slate-50"
             }`}
           >
-            <button
-              type="button"
-              onClick={() => {
-                onSelectSpace(sp.space_id);
-                onSelectFolder("");
-              }}
-              className="min-w-0 flex-1 truncate text-left font-medium"
-            >
-              {sp.name}
-              <span className="ml-1.5 font-mono text-[10px] text-slate-400">
-                ({sp.data_scope})
-              </span>
-            </button>
-            <span className="font-mono text-[10px] text-slate-400">{sp.document_count}</span>
-            {canWrite && !sp.is_default && (
-              <button
-                type="button"
-                aria-label={t("kb.deleteSpace")}
-                onClick={() => void onDeleteSpace(sp.space_id)}
-                className="rounded p-0.5 text-slate-400 hover:text-rose-600"
-              >
-                <Trash2 className="h-3 w-3" />
-              </button>
+            {editingSpaceId === sp.space_id ? (
+              <div className="flex w-full flex-col gap-1 py-0.5">
+                <input
+                  type="text"
+                  value={editSpaceName}
+                  onChange={(e) => setEditSpaceName(e.target.value)}
+                  placeholder={t("kb.spaceNamePlaceholder")}
+                  className="w-full rounded border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-900"
+                />
+                <input
+                  type="text"
+                  value={editSpaceDesc}
+                  onChange={(e) => setEditSpaceDesc(e.target.value)}
+                  placeholder={t("kb.spaceDescPlaceholder")}
+                  className="w-full rounded border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-900"
+                />
+                <div className="flex justify-end gap-1">
+                  <button
+                    type="button"
+                    disabled={savingSpaceId !== null}
+                    onClick={() => void submitEditSpace(sp)}
+                    className="rounded bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    {t("kb.saveSpace")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingSpaceId !== null}
+                    onClick={() => setEditingSpaceId(null)}
+                    className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 disabled:opacity-50"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectSpace(sp.space_id);
+                    onSelectFolder("");
+                  }}
+                  className="min-w-0 flex-1 truncate text-left font-medium"
+                >
+                  {sp.name}
+                  <span className="ml-1.5 font-mono text-[10px] text-slate-400">
+                    ({sp.data_scope})
+                  </span>
+                </button>
+                <span className="font-mono text-[10px] text-slate-400">{sp.document_count}</span>
+                {canWrite && onUpdateSpace && (
+                  <button
+                    type="button"
+                    disabled={savingSpaceId !== null}
+                    aria-label={t("kb.editSpace")}
+                    onClick={() => {
+                      setEditingSpaceId(sp.space_id);
+                      setEditSpaceName(sp.name);
+                      setEditSpaceDesc(sp.description ?? "");
+                    }}
+                    className="rounded p-0.5 text-slate-400 hover:text-indigo-600 disabled:opacity-40"
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                )}
+                {canWrite && !sp.is_default && (
+                  <button
+                    type="button"
+                    aria-label={t("kb.deleteSpace")}
+                    onClick={() => void onDeleteSpace(sp.space_id)}
+                    className="rounded p-0.5 text-slate-400 hover:text-rose-600"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                )}
+              </>
             )}
           </div>
         ))}

@@ -40,6 +40,7 @@ import {
   MAX_LIST_OFFSET,
   moveKBDocumentLocation,
   renameKBFolder,
+  updateKBSpace,
   uploadKBDocument,
   upsertKBDocuments,
 } from "../../lib/api";
@@ -950,6 +951,17 @@ export function KnowledgeBasePage() {
               } catch (err) {
                 const code = err instanceof ApiError ? err.code : "network_error";
                 setErrorBanner(t("kb.errorGeneric", { code }));
+              }
+            }}
+            onUpdateSpace={async (spaceId, payload) => {
+              setErrorBanner(null);
+              try {
+                await updateKBSpace(spaceId, payload);
+                await loadSpacesAndFolders();
+              } catch (err) {
+                const code = err instanceof ApiError ? err.code : "network_error";
+                setErrorBanner(t("kb.errorGeneric", { code }));
+                throw err;
               }
             }}
             onDeleteSpace={async (spaceId) => {

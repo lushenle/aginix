@@ -835,6 +835,17 @@ export const zhCN = {
   "kb.batchUploadHint": "一次选择多个文档或上传 .zip 压缩包（按压缩包目录自动映射业务域子目录，最多 50 个文件）。",
   "kb.batchUploadSubmit": "开始批量导入",
   "kb.batchUploadSummary": "共处理 {total} 个文件（成功 {uploaded}，跳过 {skipped}，失败 {failed}）。",
+  "kb.editSpace": "编辑业务域",
+  "kb.saveSpace": "保存",
+  "kb.spaceDescPlaceholder": "业务域描述（可选）",
+  "kb.sourcesEdit": "编辑",
+  "kb.sourcesSaveEdit": "保存修改",
+  "kb.sourcesEnabled": "启用自动同步",
+  "kb.sourcesWebUrlPrefix": "URL 前缀过滤（可选）",
+  "kb.sourcesWebMaxPages": "最大抓取页数（1-200）",
+  "kb.sourcesGithubExtensions": "文件扩展名过滤（逗号分隔，可选）",
+  "search.folderPrefixLabel": "目录路径前缀（可选）",
+  "search.folderPrefixAll": "全部目录",
 } as const;
 
 export type MessageKey = keyof typeof zhCN;

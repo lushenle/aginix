@@ -920,6 +920,22 @@ export interface IngestSourceCreateInput {
   enabled?: boolean;
 }
 
+export interface IngestSourceUpdateInput {
+  space_id?: string;
+  data_scope?: string;
+  target_folder_id?: string | null;
+  name?: string;
+  config?: Record<string, unknown>;
+  credentials?: string;
+  extraction_mode?: IngestExtractionMode;
+  llm_endpoint?: string | null;
+  llm_model?: string | null;
+  llm_api_key?: string;
+  sync_interval_secs?: number;
+  delete_policy?: IngestDeletePolicy;
+  enabled?: boolean;
+}
+
 export interface IngestSyncJobRecord {
   job_id: string;
   source_id: string;

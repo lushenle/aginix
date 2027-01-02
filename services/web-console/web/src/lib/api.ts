@@ -32,6 +32,7 @@ import type {
   IngestProbeResult,
   IngestSourceCreateInput,
   IngestSourceRecord,
+  IngestSourceUpdateInput,
   IngestSyncJobRecord,
   ModelPricingRecord,
   ModelsOverviewResponse,
@@ -608,6 +609,28 @@ export async function createKBSpace(payload: {
 }): Promise<KnowledgeSpaceRecord> {
   const resp = await fetch("/api/kb/spaces", {
     method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  return (await resp.json()) as KnowledgeSpaceRecord;
+}
+
+export async function updateKBSpace(
+  spaceId: string,
+  payload: {
+    name: string;
+    description?: string;
+    default_sensitivity?: string;
+    default_chunk_max_chars?: number | null;
+    default_chunk_overlap_chars?: number | null;
+  },
+): Promise<KnowledgeSpaceRecord> {
+  const resp = await fetch(`/api/kb/spaces/${encodeURIComponent(spaceId)}`, {
+    method: "PATCH",
     credentials: "same-origin",
     headers: buildWriteHeaders(),
     body: JSON.stringify(payload),
@@ -1547,6 +1570,20 @@ export async function createKBSource(
 ): Promise<IngestSourceRecord> {
   const resp = await fetch("/api/kb/sources", {
     method: "POST",
+    credentials: "same-origin",
+    headers: buildWriteHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as IngestSourceRecord;
+}
+
+export async function updateKBSource(
+  sourceId: string,
+  payload: IngestSourceUpdateInput,
+): Promise<IngestSourceRecord> {
+  const resp = await fetch(`/api/kb/sources/${encodeURIComponent(sourceId)}`, {
+    method: "PATCH",
     credentials: "same-origin",
     headers: buildWriteHeaders(),
     body: JSON.stringify(payload),

@@ -96,4 +96,66 @@ describe("KnowledgeSpacesSidebar", () => {
       expect(onCreateSpace).toHaveBeenCalledWith({ data_scope: "docs", name: "SRE" });
     });
   });
+
+  it("edits a space by sending only name and description and keeps draft on save error", async () => {
+    const onUpdateSpace = vi.fn().mockResolvedValue(undefined);
+    const confidentialSpace: KnowledgeSpaceRecord = {
+      ...sampleSpaces[1],
+      default_sensitivity: "confidential",
+      default_chunk_max_chars: 1200,
+      default_chunk_overlap_chars: 150,
+    };
+
+    render(
+      <I18nProvider>
+        <KnowledgeSpacesSidebar
+          scopes={["docs"]}
+          spaces={[sampleSpaces[0], confidentialSpace]}
+          folders={sampleFolders}
+          selectedSpaceId="sp_backend"
+          selectedFolderId=""
+          canWrite={true}
+          onSelectSpace={vi.fn()}
+          onSelectFolder={vi.fn()}
+          onCreateSpace={vi.fn().mockResolvedValue(undefined)}
+          onUpdateSpace={onUpdateSpace}
+          onDeleteSpace={vi.fn().mockResolvedValue(undefined)}
+          onCreateFolder={vi.fn().mockResolvedValue(undefined)}
+          onRenameFolder={vi.fn().mockResolvedValue(undefined)}
+          onDeleteFolder={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nProvider>,
+    );
+
+    const editButtons = screen.getAllByRole("button", { name: /编辑业务域|Edit Space/ });
+    fireEvent.click(editButtons[1]);
+
+    fireEvent.change(screen.getByPlaceholderText(/业务域名称|Space name/), {
+      target: { value: "Backend Core" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/业务域描述|Space description/), {
+      target: { value: "Sensitive backend docs" },
+    });
+    fireEvent.click(screen.getByText(/保存|Save/));
+
+    await waitFor(() => {
+      expect(onUpdateSpace).toHaveBeenCalledWith("sp_backend", {
+        name: "Backend Core",
+        description: "Sensitive backend docs",
+      });
+    });
+
+    // When save rejects, draft remains open for retry.
+    onUpdateSpace.mockRejectedValueOnce(new Error("save_failed"));
+    const editButtonsRetry = screen.getAllByRole("button", { name: /编辑业务域|Edit Space/ });
+    fireEvent.click(editButtonsRetry[1]);
+    fireEvent.change(screen.getByPlaceholderText(/业务域名称|Space name/), {
+      target: { value: "Draft Name" },
+    });
+    fireEvent.click(screen.getByText(/保存|Save/));
+    await waitFor(() => expect(onUpdateSpace).toHaveBeenCalledTimes(2));
+    expect((screen.getByPlaceholderText(/业务域名称|Space name/) as HTMLInputElement).value).toBe(
+      "Draft Name",
+    );
+  });
 });

@@ -10,7 +10,7 @@ from app.models import IngestSourceRecord
 from app.safe_http import SafeHTTPClient
 from app.sink import SearchGatewaySink
 from app.store import InMemoryIngestStore
-from app.worker import SyncWorker
+from app.worker import SyncWorker, _source_sync_fingerprint
 
 
 class TestSinkAndWorker(unittest.TestCase):
@@ -43,6 +43,7 @@ class TestSinkAndWorker(unittest.TestCase):
             updated_at=now,
         )
         store.create_source(src)
+        current_fp = _source_sync_fingerprint(src)
 
         # Scheduler enqueues once and deduplicates active jobs.
         self.assertEqual(store.enqueue_due_scheduled_sources(now=now), 1)
@@ -59,8 +60,19 @@ class TestSinkAndWorker(unittest.TestCase):
                     200,
                     json={
                         "items": [
-                            {"id": "doc_old", "external_id": "removed.md", "metadata": {}},
-                            {"id": "doc_keep", "external_id": "guide/intro.md", "metadata": {"github_sha": "sha_1"}},
+                            {"id": "doc_old", "space_id": "sp_1", "external_id": "removed.md", "metadata": {}},
+                            {
+                                "id": "doc_keep",
+                                "space_id": "sp_1",
+                                "external_id": "guide/intro.md",
+                                "metadata": {"github_sha": "sha_1", "sync_config_fingerprint": current_fp},
+                            },
+                            {
+                                "id": "doc_moved",
+                                "space_id": "sp_1",
+                                "external_id": "guide/moved.md",
+                                "metadata": {"github_sha": "sha_3", "sync_config_fingerprint": "stale_fp"},
+                            },
                         ]
                     },
                 )
@@ -86,11 +98,14 @@ class TestSinkAndWorker(unittest.TestCase):
                         "tree": [
                             {"type": "blob", "path": "guide/intro.md", "sha": "sha_1"},
                             {"type": "blob", "path": "guide/new.md", "sha": "sha_2"},
+                            {"type": "blob", "path": "guide/moved.md", "sha": "sha_3"},
                         ],
                     },
                 )
             if "/git/blobs/sha_2" in u:
                 return httpx.Response(200, json={"content": base64.b64encode(b"# New\nContent").decode()})
+            if "/git/blobs/sha_3" in u:
+                return httpx.Response(200, json={"content": base64.b64encode(b"# Moved\nContent").decode()})
             return httpx.Response(404)
 
         sink = SearchGatewaySink("https://gw.local", "gw-key", transport=httpx.MockTransport(gw_handler))
@@ -104,11 +119,15 @@ class TestSinkAndWorker(unittest.TestCase):
         jobs = store.list_sync_jobs("t1", "src_1")
         self.assertEqual(jobs[0].status, "completed")
         self.assertEqual(jobs[0].added_docs, 1)
+        self.assertEqual(jobs[0].updated_docs, 1)
         self.assertEqual(jobs[0].skipped_docs, 1)
         self.assertEqual(jobs[0].deleted_docs, 1)
         self.assertEqual(ensured_paths, ["/guide"])
         self.assertEqual(deleted_ids, ["doc_old"])
-        self.assertEqual(len(upserted), 1)
+        self.assertEqual(len(upserted), 2)
+        for batch_payload in upserted:
+            for doc_payload in batch_payload["documents"]:
+                self.assertEqual(doc_payload["metadata"]["sync_config_fingerprint"], current_fp)
 
     def test_lease_renewal_and_finish_job_fencing(self) -> None:
         store = InMemoryIngestStore()
