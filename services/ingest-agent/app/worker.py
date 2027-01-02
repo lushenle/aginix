@@ -10,6 +10,7 @@ from app.crypto import SecretBox, build_credential_aad
 from app.extractors.base import DocumentExtractor
 from app.extractors.deterministic import DeterministicExtractor
 from app.extractors.llm import OpenAILLMExtractor
+from app.metrics import IngestMetrics
 from app.models import IngestSourceRecord, SyncJobRecord, SyncStatus
 from app.safe_http import SafeHTTPClient
 from app.sink import SearchGatewaySink
@@ -30,11 +31,13 @@ class SyncWorker:
         lease_ttl_secs: int = 60,
         poll_secs: float = 2.0,
         scheduler_poll_secs: float = 30.0,
+        metrics: IngestMetrics | None = None,
     ) -> None:
         self._store = store
         self._sink = sink
         self._http = http
         self._secret_box = secret_box
+        self._metrics = metrics
         self._worker_id = worker_id or f"ingest-{socket.gethostname()}"
         self._lease_ttl_secs = lease_ttl_secs
         self._poll_secs = poll_secs
@@ -100,6 +103,8 @@ class SyncWorker:
         return False, f"unsupported kind: {source.kind}"
 
     def execute_job(self, job: SyncJobRecord) -> None:
+        if self._metrics is not None:
+            self._metrics.inc_active_jobs()
         stop_hb = threading.Event()
         lease_lost = threading.Event()
         hb_thread: threading.Thread | None = None
@@ -134,6 +139,8 @@ class SyncWorker:
                     error_code="source_not_found",
                     lease_owner=job.lease_owner,
                 )
+                if self._metrics is not None:
+                    self._metrics.record_job_finished("failed")
                 return
 
             existing_docs = self._sink.list_source_documents(
@@ -237,6 +244,15 @@ class SyncWorker:
                 error_code=err_code,
                 lease_owner=job.lease_owner,
             )
+            if self._metrics is not None:
+                self._metrics.record_job_finished(
+                    status,
+                    added=added,
+                    updated=updated,
+                    skipped=skipped,
+                    deleted=deleted,
+                    failed=failed,
+                )
         except Exception:
             if lease_lost.is_set():
                 return
@@ -252,7 +268,18 @@ class SyncWorker:
                 error_code="sync_execution_failed",
                 lease_owner=job.lease_owner,
             )
+            if self._metrics is not None:
+                self._metrics.record_job_finished(
+                    "failed",
+                    added=added,
+                    updated=updated,
+                    skipped=skipped,
+                    deleted=deleted,
+                    failed=failed + 1,
+                )
         finally:
             stop_hb.set()
             if hb_thread is not None:
                 hb_thread.join(timeout=1.0)
+            if self._metrics is not None:
+                self._metrics.dec_active_jobs()

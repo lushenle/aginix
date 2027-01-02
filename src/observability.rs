@@ -1345,6 +1345,13 @@ pub struct OperationalMetrics {
     search_hits_returned: Histogram,
     control_plane_sync: Family<OutcomeLabel, Counter>,
     trace_spans_exported: Family<TraceExportLabel, Counter>,
+    process_resident_memory_bytes: Gauge,
+    process_virtual_memory_bytes: Gauge,
+    process_open_fds: Gauge,
+    process_threads: Gauge,
+    process_cpu_seconds_total: Gauge<f64, AtomicU64>,
+    process_uptime_seconds: Gauge,
+    started_at: std::time::Instant,
     request_latency: LatencyHistogram,
 }
 
@@ -1378,6 +1385,12 @@ impl Default for OperationalMetrics {
         let search_hits_returned = Histogram::new(HITS_RETURNED_BUCKETS);
         let control_plane_sync = Family::<OutcomeLabel, Counter>::default();
         let trace_spans_exported = Family::<TraceExportLabel, Counter>::default();
+        let process_resident_memory_bytes = Gauge::default();
+        let process_virtual_memory_bytes = Gauge::default();
+        let process_open_fds = Gauge::default();
+        let process_threads = Gauge::default();
+        let process_cpu_seconds_total: Gauge<f64, AtomicU64> = Gauge::default();
+        let process_uptime_seconds = Gauge::default();
 
         for label in REQUEST_OUTCOME_LABELS {
             let _ = request_outcomes.get_or_create(&OutcomeLabel::new(label));
@@ -1531,6 +1544,36 @@ impl Default for OperationalMetrics {
             "Non-blocking trace span export outcomes by sink",
             trace_spans_exported.clone(),
         );
+        registry.register(
+            "process_resident_memory_bytes",
+            "Resident memory size in bytes",
+            process_resident_memory_bytes.clone(),
+        );
+        registry.register(
+            "process_virtual_memory_bytes",
+            "Virtual memory size in bytes",
+            process_virtual_memory_bytes.clone(),
+        );
+        registry.register(
+            "process_open_fds",
+            "Number of open file descriptors",
+            process_open_fds.clone(),
+        );
+        registry.register(
+            "process_threads",
+            "Number of OS threads in this process",
+            process_threads.clone(),
+        );
+        registry.register(
+            "process_cpu_seconds_total",
+            "Total user and system CPU time spent in seconds",
+            process_cpu_seconds_total.clone(),
+        );
+        registry.register(
+            "process_uptime_seconds",
+            "Process uptime in seconds",
+            process_uptime_seconds.clone(),
+        );
 
         Self {
             registry,
@@ -1559,6 +1602,13 @@ impl Default for OperationalMetrics {
             search_hits_returned,
             control_plane_sync,
             trace_spans_exported,
+            process_resident_memory_bytes,
+            process_virtual_memory_bytes,
+            process_open_fds,
+            process_threads,
+            process_cpu_seconds_total,
+            process_uptime_seconds,
+            started_at: std::time::Instant::now(),
             request_latency: LatencyHistogram::default(),
         }
     }
@@ -1784,8 +1834,20 @@ impl OperationalMetrics {
             .inc();
     }
 
+    fn refresh_process_metrics(&self) {
+        let uptime = i64::try_from(self.started_at.elapsed().as_secs()).unwrap_or(i64::MAX);
+        self.process_uptime_seconds.set(uptime);
+        let stats = read_linux_proc_self_stats();
+        self.process_resident_memory_bytes.set(stats.rss_bytes);
+        self.process_virtual_memory_bytes.set(stats.vsize_bytes);
+        self.process_open_fds.set(stats.open_fds);
+        self.process_threads.set(stats.threads);
+        self.process_cpu_seconds_total.set(stats.cpu_seconds);
+    }
+
     /// Renders all metrics in OpenMetrics 1.0 text exposition format.
     pub fn render_openmetrics(&self) -> String {
+        self.refresh_process_metrics();
         let mut out = String::new();
         let _ = openmetrics_text::encode(&mut out, &self.registry);
         out
@@ -1847,6 +1909,7 @@ impl OperationalMetrics {
     /// values must never be added here because they can expose protected data or create unbounded
     /// series cardinality.
     pub fn prometheus_text(&self) -> String {
+        self.refresh_process_metrics();
         let mut output = String::new();
         let _ = prometheus_text::encode(&mut output, &self.registry);
         output
@@ -1855,6 +1918,71 @@ impl OperationalMetrics {
     fn release_request(&self) {
         self.active_requests.dec();
     }
+}
+
+struct ProcSelfStats {
+    rss_bytes: i64,
+    vsize_bytes: i64,
+    open_fds: i64,
+    threads: i64,
+    cpu_seconds: f64,
+}
+
+fn read_linux_proc_self_stats() -> ProcSelfStats {
+    let mut stats = ProcSelfStats {
+        rss_bytes: 0,
+        vsize_bytes: 0,
+        open_fds: 0,
+        threads: 0,
+        cpu_seconds: 0.0,
+    };
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    stats.rss_bytes = kb.saturating_mul(1024);
+                }
+            } else if let Some(rest) = line.strip_prefix("VmSize:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    stats.vsize_bytes = kb.saturating_mul(1024);
+                }
+            } else if let Some(rest) = line.strip_prefix("Threads:") {
+                if let Some(t) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    stats.threads = t;
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+        stats.open_fds = i64::try_from(entries.count()).unwrap_or(i64::MAX);
+    }
+    if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
+        // Skip comm field wrapped in parentheses (which may contain spaces).
+        if let Some(after_comm) = stat.rfind(')').and_then(|idx| stat.get(idx + 2..)) {
+            let fields: Vec<&str> = after_comm.split_whitespace().collect();
+            // utime is field 14 overall (index 11 after state at index 0), stime is index 12.
+            if let (Some(utime), Some(stime)) = (
+                fields.get(11).and_then(|s| s.parse::<u64>().ok()),
+                fields.get(12).and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                // Standard Linux USER_HZ is 100 ticks/sec.
+                stats.cpu_seconds = (utime.saturating_add(stime) as f64) / 100.0;
+            }
+        }
+    }
+    stats
 }
 
 /// RAII guard that releases the active request metric on every completion path.

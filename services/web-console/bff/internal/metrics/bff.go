@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
@@ -23,6 +24,10 @@ type BFFMetrics struct {
 // NewBFFMetrics allocates an isolated Prometheus registry and registers all web-console BFF metrics.
 func NewBFFMetrics() *BFFMetrics {
 	reg := prometheus.NewRegistry()
+	reg.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
 
 	requestsTotal := prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "aginix_web_console_requests_total",

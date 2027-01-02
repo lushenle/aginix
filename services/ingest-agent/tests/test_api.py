@@ -24,6 +24,12 @@ class TestIngestAgentAPI(unittest.TestCase):
     def test_auth_and_health(self) -> None:
         self.assertEqual(self.client.get("/healthz").status_code, 200)
         self.assertEqual(self.client.get("/readyz").status_code, 200)
+        m = self.client.get("/metrics")
+        self.assertEqual(m.status_code, 200)
+        self.assertIn("python_gc_collections_total", m.text)
+        self.assertIn("python_info", m.text)
+        self.assertIn("python_threads_active", m.text)
+        self.assertIn("ingest_agent_sync_jobs_total", m.text)
         self.assertEqual(self.client.get("/v1/sources?tenant_id=t1").status_code, 401)
         self.assertEqual(
             self.client.get("/v1/sources?tenant_id=t1", headers={"Authorization": "Bearer wrong"}).status_code,

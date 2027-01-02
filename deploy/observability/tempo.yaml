@@ -19,6 +19,12 @@ storage:
     wal:
       path: /var/tempo/wal
 
+ingester:
+  trace_idle_period: 10s
+  max_block_bytes: 1000000
+  max_block_duration: 5m
+
 compactor:
   compaction:
-    block_retention: 168h
+    block_retention: 48h
+    compacted_block_retention: 1h

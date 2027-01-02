@@ -8,7 +8,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import anyio
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from app.config import AgentConfig
@@ -25,6 +26,7 @@ def _validate_space_id(raw: str) -> str:
         raise HTTPException(status_code=400, detail="invalid_space_id")
     return cleaned
 from app.crypto import SecretBox, build_credential_aad
+from app.metrics import IngestMetrics
 from app.models import (
     ALLOWED_DELETE_POLICIES,
     ALLOWED_EXTRACTION_MODES,
@@ -100,6 +102,7 @@ def create_app(
             config.search_gateway_api_key,
             ca_cert_path=config.search_gateway_ca_cert,
         )
+    metrics = IngestMetrics()
     worker = SyncWorker(
         store=store,
         sink=sink,
@@ -108,6 +111,7 @@ def create_app(
         lease_ttl_secs=config.lease_ttl_secs,
         poll_secs=config.worker_poll_secs,
         scheduler_poll_secs=config.scheduler_poll_secs,
+        metrics=metrics,
     )
 
     @asynccontextmanager
@@ -125,6 +129,18 @@ def create_app(
 
     app = FastAPI(title="Aginix Ingest Agent", version="0.1.0", lifespan=lifespan)
 
+    @app.middleware("http")
+    async def _metrics_middleware(request: Request, call_next):
+        try:
+            resp = await call_next(request)
+        except Exception:
+            if request.url.path != "/metrics":
+                metrics.record_http_request(request.method, 500)
+            raise
+        if request.url.path != "/metrics":
+            metrics.record_http_request(request.method, resp.status_code)
+        return resp
+
     def require_auth(authorization: str | None = Header(default=None)) -> None:
         if not config.api_key:
             raise HTTPException(status_code=503, detail="ingest_api_key_not_configured")
@@ -141,6 +157,13 @@ def create_app(
         if not store.ping():
             raise HTTPException(status_code=503, detail="store_unavailable")
         return {"status": "ready"}
+
+    @app.get("/metrics")
+    def prometheus_metrics() -> PlainTextResponse:
+        return PlainTextResponse(
+            content=metrics.render_prometheus_text(),
+            media_type=metrics.content_type,
+        )
 
     @app.get("/v1/sources", dependencies=[Depends(require_auth)])
     def list_sources(

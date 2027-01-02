@@ -23,3 +23,18 @@ scrape_configs:
       ca_file: /certs/ca.pem
     static_configs:
       - targets: ["search-gateway:8443"]
+
+  - job_name: ingest-agent
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["ingest-agent:8090"]
+
+  - job_name: redis
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+  - job_name: postgres
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
